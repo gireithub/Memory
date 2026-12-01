@@ -159,12 +159,14 @@ export const WarmupView: React.FC = () => {
   const startedAtRef = useRef<number>(Date.now());
   const sessionLoggedRef = useRef<boolean>(false);
   const handledNonceRef = useRef<number>(0);
+  const isMistakeRetryRef = useRef<boolean>(false);
 
   const current = deck[idx];
   const finished = idx >= deck.length;
 
   const startQuestDeck = useCallback((stage: DailyQuestStage, customCards?: WarmupCard[]) => {
     const subMode = stage.warmupSubMode ?? 'digit-to-sound';
+    isMistakeRetryRef.current = Boolean(customCards);
     setActiveQuest(stage);
     setQuestResult(null);
     setMode(subMode);
@@ -205,6 +207,7 @@ export const WarmupView: React.FC = () => {
         void completeDailyQuest(activeQuest, {
           totalItems: passed + missed,
           correctItems: passed,
+          isMistakeRetry: isMistakeRetryRef.current,
         }).then((res) => setQuestResult(res));
       }
     }

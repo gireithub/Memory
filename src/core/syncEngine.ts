@@ -222,6 +222,7 @@ export function mergeSyncBundles(
       updatedDailyNotes,
       updatedDailyQuests,
       rebuiltCards: Object.keys(rebuiltCards).length,
+      sourceExportedAt: incoming.exportedAt,
     },
   };
 }

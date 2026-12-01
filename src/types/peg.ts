@@ -135,6 +135,7 @@ export interface MergeSummary {
   updatedDailyNotes?: number;
   updatedDailyQuests?: number;
   rebuiltCards: number;
+  sourceExportedAt?: number;
 }
 
 export interface BackupSnapshotMeta {

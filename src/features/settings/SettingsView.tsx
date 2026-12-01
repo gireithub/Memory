@@ -303,9 +303,27 @@ export const SettingsView: React.FC = () => {
           <div className="flex items-center gap-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200 px-3.5 py-2.5 text-xs">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
             <span>
-              最近合并结果：合入 <strong>{lastMerge.addedLogs}</strong> 条新复习记录（累计{' '}
-              {lastMerge.totalLogs} 条）、更新 {lastMerge.updatedOverrides} 条桩配置、重建{' '}
-              {lastMerge.rebuiltCards} 张 FSRS 调度卡。
+              最近合并结果
+              {lastMerge.sourceExportedAt
+                ? `（源文件时间 ${new Date(lastMerge.sourceExportedAt).toLocaleString()}）`
+                : ''}
+              ：合入 <strong>{lastMerge.addedLogs}</strong> 条复习（累计 {lastMerge.totalLogs} 条）
+              {(lastMerge.updatedDailyQuests ?? 0) > 0 && (
+                <>
+                  、同步 <strong>{lastMerge.updatedDailyQuests}</strong> 个闯关小关
+                </>
+              )}
+              {(lastMerge.addedSessions ?? 0) > 0 && (
+                <>
+                  、新增 <strong>{lastMerge.addedSessions}</strong> 轮热身/实战
+                </>
+              )}
+              {(lastMerge.updatedDailyNotes ?? 0) > 0 && (
+                <>
+                  、更新 <strong>{lastMerge.updatedDailyNotes}</strong> 篇复盘笔记
+                </>
+              )}
+              、更新 {lastMerge.updatedOverrides} 条桩配置。
             </span>
           </div>
         )}

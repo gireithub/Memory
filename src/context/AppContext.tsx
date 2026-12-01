@@ -197,7 +197,12 @@ interface AppContextValue {
   launchNextDailyQuest: (track: Track, afterQuestId?: string) => boolean;
   completeDailyQuest: (
     stage: DailyQuestStage,
-    stats: { totalItems: number; correctItems: number; medianMs?: number | null }
+    stats: {
+      totalItems: number;
+      correctItems: number;
+      medianMs?: number | null;
+      isMistakeRetry?: boolean;
+    }
   ) => Promise<DailyQuestCompletion>;
   editingPegNum: string | null;
   setEditingPegNum: (num: string | null) => void;
@@ -905,15 +910,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const completeDailyQuest = useCallback(
     async (
       stage: DailyQuestStage,
-      stats: { totalItems: number; correctItems: number; medianMs?: number | null }
+      stats: {
+        totalItems: number;
+        correctItems: number;
+        medianMs?: number | null;
+        isMistakeRetry?: boolean;
+      }
     ): Promise<DailyQuestCompletion> => {
       const snap = stateRef.current;
       const now = Date.now();
       const date = formatLocalDate(new Date(now));
-      const accuracy =
-        stats.totalItems > 0 ? Math.round((stats.correctItems / stats.totalItems) * 100) : 100;
-      const stars = computeQuestStars(accuracy, stats.medianMs, snap.settings.targetResponseMs);
       const key = makeDailyQuestKey(date, stage.track, stage.id);
+      const existing = snap.dailyQuests[key];
+
+      let totalItems = stats.totalItems;
+      let correctItems = stats.correctItems;
+      let medianMs = stats.medianMs ?? null;
+
+      if (stats.isMistakeRetry && existing) {
+        // Keep full stage question count and credit newly corrected mistakes
+        totalItems = Math.max(existing.totalItems, stage.questionCount);
+        correctItems = Math.min(totalItems, existing.correctItems + stats.correctItems);
+        medianMs = existing.medianMs ?? medianMs;
+      }
+
+      const accuracy = totalItems > 0 ? Math.round((correctItems / totalItems) * 100) : 100;
+      const stars = computeQuestStars(accuracy, medianMs, snap.settings.targetResponseMs);
 
       const record: DailyQuestCompletion = {
         key,
@@ -923,10 +945,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         mode: stage.category,
         title: stage.title,
         completedAt: now,
-        totalItems: stats.totalItems,
-        correctItems: stats.correctItems,
+        totalItems,
+        correctItems,
         accuracy,
-        medianMs: stats.medianMs ?? null,
+        medianMs,
         stars,
       };
 
@@ -1176,10 +1198,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const summary = await runMacSyncCycle({ reason: 'manual' });
-    toast(
-      `iCloud 双向同步成功：合入 ${summary.addedLogs} 条记录，更新 ${summary.updatedOverrides} 条备注`,
-      'success'
-    );
+    const parts: string[] = [`合入 ${summary.addedLogs} 条复习`];
+    if ((summary.updatedDailyQuests ?? 0) > 0) parts.push(`${summary.updatedDailyQuests} 个闯关小关`);
+    if ((summary.addedSessions ?? 0) > 0) parts.push(`${summary.addedSessions} 轮热身/实战`);
+    if ((summary.updatedDailyNotes ?? 0) > 0) parts.push(`${summary.updatedDailyNotes} 篇笔记`);
+    if (summary.updatedOverrides > 0) parts.push(`${summary.updatedOverrides} 条自定义桩`);
+    toast(`iCloud 双向同步成功：${parts.join('、')}`, 'success');
     return summary;
   }, [runMacSyncCycle, toast]);
 
@@ -1359,10 +1383,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           'info'
         );
       } else {
-        toast(
-          `导入合并成功：新增 ${merged.summary.addedLogs} 条复习记录，更新 ${merged.summary.updatedOverrides} 条自定义桩${merged.summary.pegsMarkdownUpdated ? '，已同步私有词库' : ''}`,
-          'success'
-        );
+        const parts: string[] = [`新增 ${merged.summary.addedLogs} 条复习`];
+        if ((merged.summary.updatedDailyQuests ?? 0) > 0) {
+          parts.push(`同步 ${merged.summary.updatedDailyQuests} 个闯关小关`);
+        }
+        if ((merged.summary.addedSessions ?? 0) > 0) {
+          parts.push(`新增 ${merged.summary.addedSessions} 轮热身/实战`);
+        }
+        if ((merged.summary.updatedDailyNotes ?? 0) > 0) {
+          parts.push(`更新 ${merged.summary.updatedDailyNotes} 篇笔记`);
+        }
+        if (merged.summary.updatedOverrides > 0) {
+          parts.push(`更新 ${merged.summary.updatedOverrides} 条自定义桩`);
+        }
+        if (merged.summary.pegsMarkdownUpdated) {
+          parts.push('已同步私有词库');
+        }
+        toast(`导入合并成功：${parts.join('，')}`, 'success');
       }
       scheduleAutoSave();
       void refreshBackups();

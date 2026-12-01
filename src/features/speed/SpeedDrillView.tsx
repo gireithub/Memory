@@ -52,6 +52,7 @@ export const SpeedDrillView: React.FC = () => {
 
   const shownAtRef = useRef<number>(performance.now());
   const handledNonceRef = useRef<number>(0);
+  const isMistakeRetryRef = useRef<boolean>(false);
 
   const startRound = useCallback(
     (items: MergedPeg[], nextTrack = track, nextDir = direction) => {
@@ -78,6 +79,7 @@ export const SpeedDrillView: React.FC = () => {
     setTrack(t);
     setDirection(d);
     if (trainIntent.questStage && trainIntent.questStage.category === 'speed') {
+      isMistakeRetryRef.current = false;
       setActiveQuest(trainIntent.questStage);
       setQuestResult(null);
       const nums = trainIntent.questStage.targetNums ?? [];
@@ -175,6 +177,7 @@ export const SpeedDrillView: React.FC = () => {
             totalItems: nextResults.length,
             correctItems: passedCount,
             medianMs,
+            isMistakeRetry: isMistakeRetryRef.current,
           }).then((res) => setQuestResult(res));
         }
       } else {
@@ -356,6 +359,7 @@ export const SpeedDrillView: React.FC = () => {
             onRetryMistakes={
               failedPegs.length > 0
                 ? () => {
+                    isMistakeRetryRef.current = true;
                     setQuestResult(null);
                     startRound(failedPegs, activeQuest.track, activeQuest.direction ?? 'forward');
                   }
@@ -365,6 +369,7 @@ export const SpeedDrillView: React.FC = () => {
               const nums = new Set(activeQuest.targetNums ?? []);
               const selected = pegs.filter((p) => nums.has(p.num));
               if (selected.length > 0) {
+                isMistakeRetryRef.current = false;
                 setQuestResult(null);
                 startRound(selected, activeQuest.track, activeQuest.direction ?? 'forward');
               }

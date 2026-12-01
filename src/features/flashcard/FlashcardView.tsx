@@ -108,6 +108,7 @@ export const FlashcardView: React.FC = () => {
   const handledIntentNonceRef = useRef<number>(0);
   const questPassedRef = useRef<number>(0);
   const questResponseTimesRef = useRef<number[]>([]);
+  const isMistakeRetryRef = useRef<boolean>(false);
 
   const buildQueue = useCallback(
     (
@@ -187,6 +188,7 @@ export const FlashcardView: React.FC = () => {
         .filter((p): p is MergedPeg => Boolean(p))
         .map((peg) => ({ peg, direction: dir }));
 
+      isMistakeRetryRef.current = Boolean(overrideNums);
       setActiveQuest(stage);
       setQuestResult(null);
       setQuestMissedNums([]);
@@ -297,6 +299,7 @@ export const FlashcardView: React.FC = () => {
             totalItems: queue.length,
             correctItems: questPassedRef.current,
             medianMs,
+            isMistakeRetry: isMistakeRetryRef.current,
           });
           setQuestResult(completion);
         }
