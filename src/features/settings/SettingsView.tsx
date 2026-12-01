@@ -1,0 +1,531 @@
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  CheckCircle2,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
+  Moon,
+  RefreshCw,
+  Smartphone,
+  Sparkles,
+  Sun,
+  Trash2,
+  Volume2,
+} from 'lucide-react';
+import { useApp } from '../../context/AppContext';
+import {
+  applyPwaUpdate,
+  checkForPwaUpdate,
+  getAppBuildTime,
+  getPwaUpdateState,
+  subscribePwaUpdate,
+} from '../../core/pwaUpdater';
+import { listEnglishVoices, speakEnglishWord, type VoiceOption } from '../../core/tts';
+import type { MergeSummary } from '../../types/peg';
+
+function formatBuildTime(iso: string): string {
+  if (!iso) return '本地开发版本';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString();
+}
+
+export const SettingsView: React.FC = () => {
+  const {
+    settings,
+    reviewLogs,
+    overrides,
+    lastSyncedAt,
+    localBridge,
+    autoSaveState,
+    updateSettings,
+    syncWithMacICloud,
+    retryAutoSave,
+    importSyncFile,
+    exportSyncFile,
+    resetAllProgress,
+    toast,
+  } = useApp();
+
+  const pwaState = useSyncExternalStore(subscribePwaUpdate, getPwaUpdateState);
+  const buildTimeLabel = formatBuildTime(getAppBuildTime());
+
+  const [voices, setVoices] = useState<VoiceOption[]>([]);
+  const [syncPathInput, setSyncPathInput] = useState(settings.icloudSyncPath);
+  const [syncing, setSyncing] = useState(false);
+  const [lastMerge, setLastMerge] = useState<MergeSummary | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  useEffect(() => {
+    setSyncPathInput(settings.icloudSyncPath);
+  }, [settings.icloudSyncPath]);
+
+  useEffect(() => {
+    const load = () => setVoices(listEnglishVoices());
+    load();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.onvoiceschanged = load;
+    }
+  }, []);
+
+  const handleMacSync = async () => {
+    setSyncing(true);
+    try {
+      if (syncPathInput.trim() !== settings.icloudSyncPath) {
+        await updateSettings({ icloudSyncPath: syncPathInput.trim() });
+      }
+      const summary = await syncWithMacICloud();
+      setLastMerge(summary);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Mac 同步失败', 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleImportFile = async (file: File) => {
+    setSyncing(true);
+    try {
+      const summary = await importSyncFile(file);
+      setLastMerge(summary);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '导入失败', 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleExport = async () => {
+    try {
+      await exportSyncFile();
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        toast(err instanceof Error ? err.message : '导出失败', 'error');
+      }
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    try {
+      const result = await checkForPwaUpdate();
+      if (result === 'update-available') {
+        toast('已发现新版本，点击「立即更新」即可刷新生效', 'success');
+      } else if (result === 'up-to-date') {
+        toast('当前已是最新版本', 'info');
+      } else {
+        toast('当前为本地开发模式，直接刷新页面即可加载最新代码', 'info');
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '检查更新失败，请确认网络已连接', 'error');
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h2 className="text-xl font-extrabold">iCloud 跨端同步与设置</h2>
+        <p className="text-xs text-slate-500">
+          当前本机存储 {reviewLogs.length} 条复习事件 · {Object.keys(overrides).length} 条自定义桩/笔记
+        </p>
+      </div>
+
+      {/* iCloud Sync Center */}
+      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="w-10 h-10 rounded-xl bg-sky-100 dark:bg-sky-950/60 text-sky-600 dark:text-sky-400 flex items-center justify-center">
+              <Cloud className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="font-bold text-base">iCloud Drive 无冲突同步中心</h3>
+              <p className="text-xs text-slate-500">
+                {lastSyncedAt
+                  ? `上次同步：${new Date(lastSyncedAt).toLocaleString()}`
+                  : '尚未同步过 · 采用事件日志并集合并，Mac 与 iPhone 离线各刷不冲突'}
+              </p>
+            </div>
+          </div>
+          <span
+            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${
+              localBridge.available
+                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                : 'bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300'
+            }`}
+          >
+            {localBridge.available ? 'Mac 本地直连模式' : 'PWA 独立离线模式'}
+          </span>
+        </div>
+
+        {/* Mac Local Bridge Panel */}
+        {localBridge.available && (
+          <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-4 space-y-3">
+            <label className="flex items-start justify-between gap-3 cursor-pointer pb-2.5 border-b border-slate-200/70 dark:border-slate-700/70">
+              <div>
+                <div className="text-sm font-semibold">Mac 本地自动保存与同步</div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  打开或切回页面自动拉取 <code className="font-mono">sync.json</code>；刷卡/笔记/设置防抖 1.5 秒自动合并写回，改桩词同步安全回写{' '}
+                  <code className="font-mono">数字桩.md</code>
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.autoSaveEnabled}
+                onChange={(e) => updateSettings({ autoSaveEnabled: e.target.checked })}
+                className="w-4 h-4 mt-1 accent-indigo-600 shrink-0"
+              />
+            </label>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-500 mb-1">
+                同步文件路径（默认直接存在当前 Memory 文件夹下，随 iCloud 自动同步）
+              </label>
+              <input
+                type="text"
+                value={syncPathInput}
+                onChange={(e) => setSyncPathInput(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono"
+              />
+              {localBridge.pathError && (
+                <p className="text-xs text-rose-500 mt-1">{localBridge.pathError}</p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={handleMacSync}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-bold hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? '正在拉取合并并写回…' : '立即双向同步 iCloud Drive'}
+              </button>
+
+              {settings.autoSaveEnabled && (
+                <span className="text-xs text-slate-500">
+                  {autoSaveState.status === 'error' ? (
+                    <button
+                      type="button"
+                      onClick={() => void retryAutoSave().catch(() => {})}
+                      className="text-rose-600 dark:text-rose-400 font-semibold hover:underline cursor-pointer"
+                    >
+                      自动保存失败：{autoSaveState.errorMessage || '点击重试'}
+                    </button>
+                  ) : autoSaveState.status === 'saving' || autoSaveState.status === 'pending' ? (
+                    '自动保存中…'
+                  ) : autoSaveState.lastSavedAt ? (
+                    `最近自动保存：${new Date(autoSaveState.lastSavedAt).toLocaleTimeString()}`
+                  ) : (
+                    '已就绪，变更将自动保存'
+                  )}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Universal / iPhone 17 Import & Export */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label className="flex items-center justify-center gap-2 py-3.5 px-4 rounded-2xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-sm font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950/70 transition cursor-pointer">
+            <CloudDownload className="w-4 h-4" />
+            <span>从 iCloud 导入并合并 (sync.json)</span>
+            <input
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) handleImportFile(file);
+                e.target.value = '';
+              }}
+            />
+          </label>
+
+          <button
+            type="button"
+            onClick={handleExport}
+            className="flex items-center justify-center gap-2 py-3.5 px-4 rounded-2xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-bold hover:opacity-90 transition cursor-pointer"
+          >
+            <CloudUpload className="w-4 h-4" />
+            <span>导出保存到 iCloud (sync.json)</span>
+          </button>
+        </div>
+
+        {lastMerge && (
+          <div className="flex items-center gap-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200 px-3.5 py-2.5 text-xs">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>
+              最近合并结果：合入 <strong>{lastMerge.addedLogs}</strong> 条新复习记录（累计{' '}
+              {lastMerge.totalLogs} 条）、更新 {lastMerge.updatedOverrides} 条桩配置、重建{' '}
+              {lastMerge.rebuiltCards} 张 FSRS 调度卡。
+            </span>
+          </div>
+        )}
+
+        {/* iPhone 17 Tips */}
+        <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/50 p-3.5 text-xs text-slate-600 dark:text-slate-300 space-y-1.5">
+          <div className="font-bold flex items-center gap-1.5 text-slate-800 dark:text-slate-100">
+            <Smartphone className="w-4 h-4 text-indigo-500" /> iPhone 17 最佳实践（3 秒同步）
+          </div>
+          <p>
+            1. 在 iPhone Safari 打开部署后的 HTTPS 网址 → 点底部「分享」→「添加到主屏幕」，即可全屏离线使用。
+          </p>
+          <p>
+            2. 在 iOS「文件」App 中把 <code className="font-mono">iCloud 云盘 → 文稿 → Code → Memory</code> 文件夹设为「个人收藏」。
+          </p>
+          <p>
+            3. 换设备刷卡前点「从 iCloud 导入并合并」，刷完点「导出保存到 iCloud」覆盖该目录下的 <code className="font-mono">sync.json</code>，私有词库、进度、笔记、配图完整同步（均不上传 GitHub）。
+          </p>
+        </div>
+      </div>
+
+      {/* Learning & 21-day Plan Settings */}
+      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+        <h3 className="font-bold text-base">21 天计划与训练参数</h3>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+              21 天计划首选起步体系
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                { id: 'zh', label: '先攻中文桩' },
+                { id: 'en', label: '先攻英文 Major' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => updateSettings({ primaryTrack: opt.id as 'zh' | 'en' })}
+                  className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                    settings.primaryTrack === opt.id
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 mb-1.5">21 天计划起始日期</label>
+            <input
+              type="date"
+              value={settings.planStartDate}
+              onChange={(e) => updateSettings({ planStartDate: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+              每日新学数字桩上限：{settings.dailyNewLimit} 个
+            </label>
+            <input
+              type="range"
+              min={5}
+              max={30}
+              step={5}
+              value={settings.dailyNewLimit}
+              onChange={(e) => updateSettings({ dailyNewLimit: Number(e.target.value) })}
+              className="w-full accent-indigo-600"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+              条件反射反应时目标（绿灯阈值）：{(settings.targetResponseMs / 1000).toFixed(1)}s
+            </label>
+            <div className="grid grid-cols-4 gap-1.5">
+              {[1000, 1200, 1500, 2000].map((ms) => (
+                <button
+                  key={ms}
+                  type="button"
+                  onClick={() => updateSettings({ targetResponseMs: ms })}
+                  className={`py-1.5 rounded-xl font-mono text-xs font-bold border cursor-pointer ${
+                    settings.targetResponseMs === ms
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {(ms / 1000).toFixed(1)}s
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <label className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 cursor-pointer">
+          <span className="text-sm">卡片正面实时显示计时器（关闭后仍后台统计反应时）</span>
+          <input
+            type="checkbox"
+            checked={settings.showTimerDuringCard}
+            onChange={(e) => updateSettings({ showTimerDuringCard: e.target.checked })}
+            className="w-4 h-4 accent-indigo-600"
+          />
+        </label>
+      </div>
+
+      {/* TTS & Appearance */}
+      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="font-bold text-base flex items-center gap-2">
+            <Volume2 className="w-4 h-4 text-indigo-500" /> 美式发音 TTS 与外观
+          </h3>
+          <button
+            type="button"
+            onClick={() =>
+              speakEnglishWord('memory', { rate: settings.ttsRate, voiceName: settings.ttsVoiceName })
+            }
+            className="px-3 py-1 rounded-lg bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 text-xs font-semibold cursor-pointer"
+          >
+            试听 "memory"
+          </button>
+        </div>
+
+        <label className="flex items-center justify-between cursor-pointer">
+          <span className="text-sm">英文 / 双语卡片翻面自动朗读发音</span>
+          <input
+            type="checkbox"
+            checked={settings.ttsAutoPlay}
+            onChange={(e) => updateSettings({ ttsAutoPlay: e.target.checked })}
+            className="w-4 h-4 accent-indigo-600"
+          />
+        </label>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 mb-1.5">英文发音人</label>
+            <select
+              value={settings.ttsVoiceName}
+              onChange={(e) => updateSettings({ ttsVoiceName: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs"
+            >
+              <option value="">自动优选美式英语 (en-US)</option>
+              {voices.map((v) => (
+                <option key={v.name} value={v.name}>
+                  {v.name} ({v.lang})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+              朗读语速：{settings.ttsRate.toFixed(2)}x
+            </label>
+            <input
+              type="range"
+              min={0.7}
+              max={1.3}
+              step={0.05}
+              value={settings.ttsRate}
+              onChange={(e) => updateSettings({ ttsRate: Number(e.target.value) })}
+              className="w-full accent-indigo-600"
+            />
+          </div>
+        </div>
+
+        <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <span className="text-sm font-medium">界面主题</span>
+          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5 text-xs">
+            {[
+              { id: 'system', label: '跟随系统' },
+              { id: 'light', label: '浅色', icon: Sun },
+              { id: 'dark', label: '深色', icon: Moon },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => updateSettings({ theme: t.id as 'system' | 'light' | 'dark' })}
+                className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
+                  settings.theme === t.id
+                    ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                    : 'text-slate-500'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* App Version & PWA Update */}
+      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1">
+          <h4 className="text-sm font-bold flex items-center gap-1.5">
+            <Sparkles className="w-4 h-4 text-indigo-500" /> 应用版本与离线更新
+          </h4>
+          <p className="text-xs text-slate-500">
+            当前构建：<span className="font-mono">{buildTimeLabel}</span>
+          </p>
+          <p className="text-[11px] text-slate-400">
+            通过 GitHub 推送更新后约 1 分钟部署完成，iPhone 联网打开会自动检测，也可点此手动刷新。
+          </p>
+        </div>
+
+        {pwaState.needRefresh ? (
+          <button
+            type="button"
+            disabled={pwaState.updating}
+            onClick={() => void applyPwaUpdate()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${pwaState.updating ? 'animate-spin' : ''}`} />
+            {pwaState.updating ? '正在更新…' : '发现新版本 · 立即更新'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={pwaState.checking}
+            onClick={handleCheckUpdate}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 hover:border-indigo-400 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${pwaState.checking ? 'animate-spin' : ''}`} />
+            {pwaState.checking ? '检查中…' : '检查应用更新'}
+          </button>
+        )}
+      </div>
+
+      {/* Danger Zone */}
+      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-rose-200/70 dark:border-rose-900/60 p-5 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h4 className="text-sm font-bold text-rose-700 dark:text-rose-400">重置本机复习进度</h4>
+          <p className="text-xs text-slate-500">清空本机 FSRS 调度与反应时日志（保留个人笔记、配图和桩词修改）</p>
+        </div>
+        {confirmReset ? (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmReset(false)}
+              className="px-3 py-1.5 rounded-xl text-xs bg-slate-100 dark:bg-slate-800 cursor-pointer"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await resetAllProgress();
+                setConfirmReset(false);
+              }}
+              className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-rose-600 text-white cursor-pointer"
+            >
+              确认清空
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setConfirmReset(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-rose-600 border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> 清空进度
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};

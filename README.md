@@ -1,0 +1,171 @@
+# 数字桩记忆训练系统（110 × 2）
+
+以本地私有 [`数字桩.md`](./数字桩.md)（110 个数字 `0～9` & `00～99` × 中文桩 & 英文 Major System 两套编码）为**本地私有数据源**，打造的跨端交互式记忆训练 PWA。支持 **Mac 桌面端全键盘快刷** 与 **iPhone 17 主屏幕全屏离线使用**，**代码与私有词库彻底解耦**（`数字桩.md` 与 `sync.json` 均不上传 GitHub，也不打包进公开网页），并通过项目根目录的 `sync.json` 配合 **iCloud Drive + 无冲突合并算法** 实现跨端词库、进度、笔记与配图私有同步。
+
+---
+
+## 一、核心设计与四阶记忆闭环
+
+数字桩的核心目标不是“慢慢想出来”，而是把「数字 ↔ 图像」练成 **1.5 秒内的条件反射**。工具按认知规律设计了完整四阶闭环，全程采用**纯粹「翻面自评」交互**（零打字阻力，精准记录从出题到大脑浮现画面翻面的毫秒级耗时）：
+
+1. **① 规则热身（Warmup）**
+   - Major System `0～9` 辅音速查表与双向快闪（数字 → 辅音 / 辅音 → 数字 / 双辅音组合解码，如 `n-m → 23`）。
+2. **② 分组学习 + FSRS-5 间隔重复闪卡（Flashcard）**
+   - 按 11 组（`0～9`、`00～09`、…、`90～99`）渐进建桩，内置 `ts-fsrs` v5 间隔重复调度。
+   - **双语独立切换 + 双向训练**：支持「中文」「英文 Major System」「双语联觉」与「正向（数字→桩）」「反向（桩→数字）」「双向混合」，每个 `数字 × 体系 × 方向` 独立追踪调度状态。
+3. **③ 条件反射竞速 + `00～99` 反应时热力图（Speed & Heatmap）**
+   - 极速二选一翻面流，单轮输出中位反应时、P90 反应时、秒出率与最慢 Top 10 桩，支持一键对 Top 10 或全部红/橙慢桩发起专项轰炸。
+   - 矩阵热力图按 5 级实时显色：**条件反射绿（≤1.5s）** / **基本熟练黄（1.5～3.0s）** / **思考较慢橙（>3.0s）** / **易忘弱桩红** / **未学灰**。
+4. **④ 长数字串实战（Digit Practice）**
+   - 支持随机 8/12/20/40 位数字、内置圆周率 π 前 100 位小数、自定义数字（手机号/日期等）。
+   - 自动两位拆桩（奇数长度末位自动落到 `0～9` 单位数桩），提供「拆桩编故事 → 盲测逐段回忆 → 复盘并把卡壳数字一键标为弱桩」闭环。
+
+### 多模态辅助与弱桩迭代
+- **美式发音 TTS**：集成浏览器 Web Speech API，英文/双语翻面自动朗读，解决 Major System「只看发音不看拼写」的痛点。
+- **Major System 辅音高亮与实时校验**：英文单词自动高亮有效辅音字母并拆成 `数字 → 辅音` 徽章；修改英文桩时实时校验辅音编码合规性。
+- **个人画面笔记 & 压缩配图**：支持为每个桩撰写生动画面联想、上传或直接 `Cmd+V` 粘贴配图（Canvas 自动压缩至 ≤400px / ~35KB 存入同步包）。
+- **无损回写 `数字桩.md`**：在词库页替换难记弱桩后，可一键导出兼容原格式的 `数字桩.md`，Mac 本地模式支持安全校验后直接写回项目根目录。
+
+### 稳健 21 天学习计划（通关标准：110 桩正确率 ≥ 95% 且中位反应时 ≤ 1.5s）
+
+| 阶段 | 天数 | 每日主线任务 | 阶段目标 |
+| :--- | :---: | :--- | :--- |
+| **规则启蒙** | Day 1 | 刷 3 分钟 Major System 辅音热身 + 新学 `0～9` 单位数桩 | 辅音速记热身正确率 ≥ 95% |
+| **建桩筑基** | Day 2～11 | 每天新学 1 组（10 桩：`00～09` → `90～99`）+ 清空 FSRS 到期复习 | 110 桩正向全部点亮 |
+| **反向提速** | Day 12～16 | 开启反向训练（桩 → 数字）+ 竞速体检消灭红/橙慢桩 + 弱桩加图/替换 | 110 桩正向正确率 ≥ 95%，中位 ≤ 1.8s |
+| **实战双语** | Day 17～21 | 长数字串 & π 拆桩盲测 + 启动第二套体系 + 第 21 天全量验收 | **首选体系通关（≥95% 且 ≤1.5s）** |
+
+### 桌面端快捷流
+- `Space`：翻面核对（在热身/竞速翻面后再按 `Space` 可直接判过关）
+- `1 / 2 / 3 / 4`：闪卡四档自评（`1` 忘了 / `2` 卡顿 / `3` 想起 / `4` 秒出）
+- `R`：重播当前英文单词美式发音
+- `N`：快速弹出当前数字桩的笔记/配图/弱桩编辑窗
+
+---
+
+## 二、Mac 本地一键启动与同步菜单
+
+在任意终端目录直接输入下面一行命令，即可进入交互菜单（**直接回车默认选 `1` 启动项目，输入 `2` 自动校验并同步到 GitHub**）：
+
+```bash
+~/Documents/Code/Memory/start.sh
+```
+
+也支持直接传参跳过菜单：
+- `~/Documents/Code/Memory/start.sh 1`（或 `start`）：启动本地服务并打开浏览器
+- `~/Documents/Code/Memory/start.sh 2`（或 `sync`）：运行 `typecheck` + `test` → 自动生成提交说明并推送到 GitHub
+
+`start.sh` 特性说明：
+- 自动定位到项目目录，不依赖当前所在路径；自动兼容加载 `fnm` / `nvm` / Homebrew Node 环境。
+- 首次运行若缺少 `node_modules` 会自动执行 `npm install`。
+- 通过无终端快捷键/脚本工具调用时自动默认执行 `1`（启动本地项目），不会卡在交互等待。
+- 如果 `5173` 端口已在运行，不报错冲突，直接打开 `http://localhost:5173/`。
+- 默认开启 `--host`，同 Wi-Fi 下 iPhone 17 也可直接用局域网 IP 访问；如需换端口可运行 `PORT=5174 ~/Documents/Code/Memory/start.sh`。
+
+Mac 本地打开 `http://localhost:5173/` 会自动识别为 **Mac 本地直连模式（默认开启自动保存）**：
+- 打开页面或切回标签页时自动从 `~/Documents/Code/Memory/sync.json` 拉取合并最新进度；
+- 刷卡、写笔记、传配图、改设置后防抖 1.5 秒自动合并写回 `sync.json`，侧边栏静默显示保存状态（设置页可关闭/开启）；
+- 修改桩词并保存时自动安全校验（110 条完整性）并直接写回项目根目录的 [`数字桩.md`](./数字桩.md)。
+
+（如需手动启动，也可在项目目录运行 `npm install && npm run dev`。）
+
+---
+
+## 三、一步步部署到 GitHub Pages（推荐给 iPhone 17 随时离线使用）
+
+iOS 要求 PWA 必须通过 **HTTPS** 才能添加到主屏幕并启用离线缓存。按以下 5 步即可免费发布到 GitHub Pages：
+
+### 第 1 步：在 GitHub 网页新建空仓库
+1. 打开 <https://github.com/new> 登录你的 GitHub 账号。
+2. **Repository name** 填 `Memory`（或其他英文名）。
+3. **可见性**：免费 GitHub 账号选 **Public**（GitHub Pages 免费支持公开仓库；你的私有词库 `数字桩.md` 以及个人复习记录、笔记、配图 `sync.json` 均已在 `.gitignore` 中忽略，且构建时不会打包进网页 JS，不会泄露到公开仓库或网页）；GitHub Pro 账号也可选 **Private**。
+4. **不要勾选** "Add a README file"、".gitignore" 或 "license"，直接点 **Create repository**。
+5. 复制创建后的仓库地址（如 `https://github.com/你的用户名/Memory.git` 或 SSH 地址 `git@github.com:你的用户名/Memory.git`）。
+
+### 第 2 步：在 Mac 终端把项目推送到 GitHub
+```bash
+cd ~/Documents/Code/Memory
+
+# 若本机首次使用 Git，先配置身份（已配置可跳过这两行）
+git config --global user.name "你的名字"
+git config --global user.email "你的GitHub邮箱"
+
+# 初始化仓库并首次提交（node_modules、dist、sync.json 会被自动忽略）
+git init
+git branch -M main
+git add .
+git commit -m "feat: 初始化数字桩记忆训练 PWA"
+
+# 关联远程仓库并推送（替换为第 1 步复制的地址）
+git remote add origin https://github.com/你的用户名/Memory.git
+git push -u origin main
+```
+> 若 HTTPS 推送要求输入密码，请使用 GitHub Personal Access Token（勾选 `repo` 与 `workflow` 权限），或改用 SSH 密钥地址。
+
+### 第 3 步：开启 GitHub Pages
+1. 打开你的 GitHub 仓库 → 点击顶部 **Settings** → 左侧栏选择 **Pages**。
+2. 在 **Build and deployment → Source** 下拉框中选择 **GitHub Actions**（不要选 "Deploy from a branch"）。
+
+### 第 4 步：等待自动构建并获取 HTTPS 地址
+1. 点击仓库顶部 **Actions** 标签页，查看工作流 **Deploy PWA to GitHub Pages**（对应 [`.github/workflows/deploy.yml`](./.github/workflows/deploy.yml)）。
+2. 若开启 Pages 前已完成推送且未自动触发，点进工作流后点击右上角 **Run workflow** 手动触发一次。
+3. 约 1 分钟变绿 ✅ 后，即可获得专属 HTTPS 网址：`https://你的用户名.github.io/Memory/`。
+
+### 第 5 步：在 iPhone 17 上安装为离线 App 并导入私有词库
+1. 用 **iPhone 17 自带 Safari**（勿用微信内置浏览器）打开 `https://你的用户名.github.io/Memory/`。
+2. 点击底部 **分享** → 下滑选择 **添加到主屏幕** → 点 **添加**。
+3. 从桌面图标启动，首次打开会看到 **「导入你的私有数字桩词库」** 引导页：点 **从 iCloud 导入 `sync.json`（推荐）**（先在 Mac 启动一次即自动写入含词库的 `sync.json`）或直接导入 `数字桩.md`。导入一次后永久保存在本机离线使用（飞行模式亦可正常刷卡）。
+
+### 后续更新词库或代码
+- **更新代码**：运行 `~/Documents/Code/Memory/start.sh` 并选择 **`2`**（或直接运行 `~/Documents/Code/Memory/start.sh 2`），脚本会自动跑测试、校验未包含隐私文件、生成提交说明并推送到 GitHub。
+  - GitHub Actions 会在约 1 分钟内自动重新构建并发布到 GitHub Pages，**无需手动构建或部署**。
+  - 部署完成后，**iPhone 17** 联网打开主屏幕 App 时顶部会自动弹出 **「发现新版本 · 立即更新」** 横幅（也可在「同步」页底部查看构建时间并点击 **「检查应用更新」**），点一下即可刷新生效，无需删除重装桌面图标。
+- **更新私有词库（`数字桩.md`）**：因为 `数字桩.md` 与 `sync.json` 均不上传 GitHub，在 Mac 修改 `数字桩.md`（或在 App 词库页修改后自动写回）会自动同步进 `sync.json` 走 iCloud Drive；iPhone 在「同步」页点一次 **从 iCloud 导入并合并 (`sync.json`)**（或在「词库」页点 **导入 `数字桩.md`**）即可同步新版词库。
+
+---
+
+## 四、Mac 与 iPhone 17 的 iCloud Drive 无冲突同步
+
+因为整个 `~/Documents/Code/Memory` 文件夹位于 iCloud 文稿同步范围内，跨端同步包默认直接保存在项目根目录：
+
+```text
+~/Documents/Code/Memory/sync.json
+```
+
+### 为什么不会冲突或互相覆盖？
+- **复习记录（`reviewLogs`）**：采用不可变事件日志，每条记录带唯一 `deviceId + timestamp` ID；合并时取集合并集，再按时间序确定性重放 FSRS-5 调度状态。即使 Mac 和 iPhone 离线各自刷了一天，合并后所有记录完整保留。
+- **个人笔记 / 配图 / 弱桩修改（`overrides`）与设置（`settings`）**：按字段级 `updatedAt` 时间戳自动保留最新修改。
+- **隐私保护**：`数字桩.md` 与 `sync.json` 均已列入 `.gitignore` 且不会打进前端构建包，仅走本地与 iCloud Drive 私有同步，不会随 `git push` 上传到 GitHub 公开仓库。
+
+### 日常同步操作
+- **Mac 端**：默认已开启**自动保存与同步**（打开/切回自动拉取 `sync.json`，刷卡与修改防抖 1.5 秒自动合并写回）；也可随时在「同步」页点击 **立即双向同步 iCloud Drive** 手动触发。
+- **iPhone 17 端**：
+  1. 在 iOS「文件」App 中进入 `iCloud 云盘 → 文稿 → Code → Memory`，长按设为「个人收藏」。
+  2. 开刷前在 App「同步」页点 **从 iCloud 导入并合并 (sync.json)**；刷完后点 **导出保存到 iCloud (sync.json)** 覆盖同一文件即可（3 秒完成）。
+
+---
+
+## 五、项目结构与常用开发命令
+
+```text
+Memory/
+├── 数字桩.md                  # 110×2 单一数据源（解析/回写核心）
+├── sync.json                 # 跨端 iCloud 同步包（本地生成，.gitignore 忽略）
+├── start.sh                  # Mac 一键启动并打开浏览器脚本
+├── vite.config.ts            # 虚拟模块 virtual:pegs-md + Mac 本地同步 API + PWA 配置
+├── .github/workflows/
+│   └── deploy.yml            # GitHub Pages 自动测试与部署工作流
+└── src/
+    ├── core/                 # 解析器、Major 校验器、FSRS-5 引擎、IndexedDB、无冲突同步、TTS、图片压缩、拆桩与 21 天课程表
+    ├── context/AppContext.tsx
+    ├── components/           # Major 辅音高亮徽章、桩编辑弹窗
+    └── features/             # 路线看板 / 四阶训练（热身、闪卡、竞速、实战）/ 热力图 / 词库 / 同步设置
+```
+
+常用验证命令：
+
+```bash
+npm run typecheck   # TypeScript 严格类型检查
+npm test            # 运行 Vitest 单元测试（解析往返、110 条 Major 校验、FSRS、无冲突合并、拆桩）
+npm run build       # 构建生产包与 PWA Service Worker
+```

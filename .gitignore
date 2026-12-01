@@ -1,0 +1,7 @@
+node_modules/
+dist/
+data/
+sync.json
+数字桩.md
+.DS_Store
+*.local
