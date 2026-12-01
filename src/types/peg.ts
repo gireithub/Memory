@@ -79,6 +79,38 @@ export interface UserSettings {
   updatedAt: number;
 }
 
+export interface StudySessionEvent {
+  id: string;
+  mode: 'warmup' | 'practice';
+  track?: Track;
+  ts: number;          // Epoch ms when completed
+  durationMs: number;
+  totalItems: number;
+  correctItems: number;
+  detail: string;      // e.g. "数字 → 辅音" or "随机 12 位"
+}
+
+export interface DailyStudyNote {
+  date: string;        // Local YYYY-MM-DD
+  content: string;
+  updatedAt: number;
+}
+
+export interface DailyQuestCompletion {
+  key: string;         // `${date}:${track}:${questId}`
+  date: string;        // Local YYYY-MM-DD
+  track: Track;
+  questId: string;
+  mode: DrillMode;
+  title: string;
+  completedAt: number;
+  totalItems: number;
+  correctItems: number;
+  accuracy: number;    // 0..100
+  medianMs?: number | null;
+  stars: 1 | 2 | 3;
+}
+
 export interface SyncBundleV1 {
   version: 1;
   exportedAt: number;
@@ -88,6 +120,9 @@ export interface SyncBundleV1 {
   settings: UserSettings;
   pegsMarkdown?: string;
   pegsMarkdownUpdatedAt?: number;
+  studySessions?: StudySessionEvent[];
+  dailyNotes?: Record<string, DailyStudyNote>;
+  dailyQuests?: Record<string, DailyQuestCompletion>;
 }
 
 export interface MergeSummary {
@@ -96,7 +131,31 @@ export interface MergeSummary {
   updatedOverrides: number;
   settingsUpdated: boolean;
   pegsMarkdownUpdated?: boolean;
+  addedSessions?: number;
+  updatedDailyNotes?: number;
+  updatedDailyQuests?: number;
   rebuiltCards: number;
+}
+
+export interface BackupSnapshotMeta {
+  id: string;
+  source: 'mac-file' | 'browser-local';
+  kind: 'daily' | 'recent' | 'pre-restore';
+  filename: string;
+  savedAt: number;
+  sizeBytes?: number;
+  reviewLogsCount: number;
+  overridesCount: number;
+  sessionsCount: number;
+  dailyNotesCount: number;
+  hasPegsMarkdown: boolean;
+}
+
+export interface LocalSnapshotRecord {
+  id: string;
+  kind: 'daily' | 'pre-restore';
+  savedAt: number;
+  bundle: SyncBundleV1;
 }
 
 export type MasteryStatus = 'unseen' | 'weak' | 'slow' | 'familiar' | 'reflex';

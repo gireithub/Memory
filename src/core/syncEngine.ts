@@ -1,10 +1,15 @@
 import { replayLogsToCardStates } from './fsrsEngine';
 import type {
+  BackupSnapshotMeta,
   CardKey,
+  DailyQuestCompletion,
+  DailyStudyNote,
+  LocalSnapshotRecord,
   MergeSummary,
   PegOverride,
   ReviewLogEvent,
   StoredCardState,
+  StudySessionEvent,
   SyncBundleV1,
   UserSettings,
 } from '../types/peg';
@@ -16,6 +21,9 @@ export function buildSyncBundle(params: {
   settings: UserSettings;
   pegsMarkdown?: string | null;
   pegsMarkdownUpdatedAt?: number;
+  studySessions?: StudySessionEvent[];
+  dailyNotes?: Record<string, DailyStudyNote>;
+  dailyQuests?: Record<string, DailyQuestCompletion>;
   exportedAt?: number;
 }): SyncBundleV1 {
   const bundle: SyncBundleV1 = {
@@ -29,6 +37,15 @@ export function buildSyncBundle(params: {
   if (typeof params.pegsMarkdown === 'string' && params.pegsMarkdown.trim()) {
     bundle.pegsMarkdown = params.pegsMarkdown;
     bundle.pegsMarkdownUpdatedAt = params.pegsMarkdownUpdatedAt ?? bundle.exportedAt;
+  }
+  if (params.studySessions && params.studySessions.length > 0) {
+    bundle.studySessions = [...params.studySessions].sort((a, b) => a.ts - b.ts);
+  }
+  if (params.dailyNotes && Object.keys(params.dailyNotes).length > 0) {
+    bundle.dailyNotes = params.dailyNotes;
+  }
+  if (params.dailyQuests && Object.keys(params.dailyQuests).length > 0) {
+    bundle.dailyQuests = params.dailyQuests;
   }
   return bundle;
 }
@@ -46,11 +63,27 @@ export function isValidSyncBundle(data: unknown): data is SyncBundleV1 {
   );
 }
 
+export function snapshotRecordToMeta(rec: LocalSnapshotRecord): BackupSnapshotMeta {
+  const b = rec.bundle;
+  return {
+    id: rec.id,
+    source: 'browser-local',
+    kind: rec.kind,
+    filename: rec.id,
+    savedAt: rec.savedAt,
+    reviewLogsCount: b.reviewLogs.length,
+    overridesCount: Object.keys(b.overrides).length,
+    sessionsCount: Array.isArray(b.studySessions) ? b.studySessions.length : 0,
+    dailyNotesCount: b.dailyNotes ? Object.keys(b.dailyNotes).length : 0,
+    hasPegsMarkdown: Boolean(b.pegsMarkdown && b.pegsMarkdown.trim()),
+  };
+}
+
 /**
  * Conflict-free merge between local state and an incoming SyncBundleV1:
- * - reviewLogs: set union by unique event id, sorted chronologically, then deterministic FSRS replay.
- * - overrides: per-peg Last-Write-Wins by updatedAt.
- * - settings: Last-Write-Wins by updatedAt.
+ * - reviewLogs & studySessions: set union by unique event id, sorted chronologically.
+ * - overrides & dailyNotes: per-key Last-Write-Wins by updatedAt.
+ * - settings & pegsMarkdown: Last-Write-Wins by updatedAt.
  */
 export function mergeSyncBundles(
   local: SyncBundleV1,
@@ -77,14 +110,52 @@ export function mergeSyncBundles(
     (a, b) => a.ts - b.ts || a.id.localeCompare(b.id)
   );
 
+  // Merge immutable study sessions (warmup & digit practice)
+  const sessionMap = new Map<string, StudySessionEvent>();
+  for (const s of local.studySessions ?? []) {
+    sessionMap.set(s.id, s);
+  }
+  let addedSessions = 0;
+  for (const s of incoming.studySessions ?? []) {
+    if (!sessionMap.has(s.id)) {
+      sessionMap.set(s.id, s);
+      addedSessions += 1;
+    }
+  }
+  const mergedSessions = Array.from(sessionMap.values()).sort(
+    (a, b) => a.ts - b.ts || a.id.localeCompare(b.id)
+  );
+
+  // Merge overrides (LWW by updatedAt)
   const mergedOverrides: Record<string, PegOverride> = { ...local.overrides };
   let updatedOverrides = 0;
-
   for (const [num, inOv] of Object.entries(incoming.overrides)) {
     const localOv = mergedOverrides[num];
     if (!localOv || (inOv.updatedAt ?? 0) > (localOv.updatedAt ?? 0)) {
       mergedOverrides[num] = inOv;
       updatedOverrides += 1;
+    }
+  }
+
+  // Merge daily study notes (LWW by updatedAt)
+  const mergedDailyNotes: Record<string, DailyStudyNote> = { ...(local.dailyNotes ?? {}) };
+  let updatedDailyNotes = 0;
+  for (const [date, inNote] of Object.entries(incoming.dailyNotes ?? {})) {
+    const localNote = mergedDailyNotes[date];
+    if (!localNote || (inNote.updatedAt ?? 0) > (localNote.updatedAt ?? 0)) {
+      mergedDailyNotes[date] = inNote;
+      updatedDailyNotes += 1;
+    }
+  }
+
+  // Merge daily quest completions (LWW by completedAt)
+  const mergedDailyQuests: Record<string, DailyQuestCompletion> = { ...(local.dailyQuests ?? {}) };
+  let updatedDailyQuests = 0;
+  for (const [key, inQuest] of Object.entries(incoming.dailyQuests ?? {})) {
+    const localQuest = mergedDailyQuests[key];
+    if (!localQuest || (inQuest.completedAt ?? 0) > (localQuest.completedAt ?? 0)) {
+      mergedDailyQuests[key] = inQuest;
+      updatedDailyQuests += 1;
     }
   }
 
@@ -101,7 +172,9 @@ export function mergeSyncBundles(
   const hasLocalMd = Boolean(local.pegsMarkdown && local.pegsMarkdown.trim());
   const hasIncomingMd = Boolean(incoming.pegsMarkdown && incoming.pegsMarkdown.trim());
   const localMdTs = hasLocalMd ? (local.pegsMarkdownUpdatedAt ?? 0) : -1;
-  const incomingMdTs = hasIncomingMd ? (incoming.pegsMarkdownUpdatedAt ?? incoming.exportedAt ?? 0) : -1;
+  const incomingMdTs = hasIncomingMd
+    ? (incoming.pegsMarkdownUpdatedAt ?? incoming.exportedAt ?? 0)
+    : -1;
   const pegsMarkdownUpdated =
     hasIncomingMd &&
     (!hasLocalMd ||
@@ -131,6 +204,9 @@ export function mergeSyncBundles(
           pegsMarkdownUpdatedAt: mergedPegsMarkdownUpdatedAt ?? Date.now(),
         }
       : {}),
+    ...(mergedSessions.length > 0 ? { studySessions: mergedSessions } : {}),
+    ...(Object.keys(mergedDailyNotes).length > 0 ? { dailyNotes: mergedDailyNotes } : {}),
+    ...(Object.keys(mergedDailyQuests).length > 0 ? { dailyQuests: mergedDailyQuests } : {}),
   };
 
   return {
@@ -142,6 +218,9 @@ export function mergeSyncBundles(
       updatedOverrides,
       settingsUpdated,
       pegsMarkdownUpdated,
+      addedSessions,
+      updatedDailyNotes,
+      updatedDailyQuests,
       rebuiltCards: Object.keys(rebuiltCards).length,
     },
   };
@@ -156,11 +235,11 @@ export interface LocalBridgeStatus {
   syncFileMtimeMs?: number | null;
   pegsMdExists?: boolean;
   pegsMdMtimeMs?: number | null;
+  backupsDir?: string;
   pathError?: string | null;
 }
 
 export async function checkLocalBridgeStatus(syncPath?: string): Promise<LocalBridgeStatus> {
-  // Local bridge API only exists in Vite dev server; skip network probe in production PWA builds
   if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.PROD) {
     return { available: false };
   }
@@ -178,9 +257,12 @@ export async function checkLocalBridgeStatus(syncPath?: string): Promise<LocalBr
 
 export async function pullFromMacICloud(syncPath?: string): Promise<{
   exists: boolean;
+  corrupted?: boolean;
+  error?: string;
   bundle: SyncBundleV1 | null;
   mtimeMs?: number;
   resolvedPath?: string;
+  latestBackup?: Omit<BackupSnapshotMeta, 'source'> | null;
 }> {
   const qs = syncPath ? `?syncPath=${encodeURIComponent(syncPath)}` : '';
   const res = await fetch(`/api/local/icloud-sync${qs}`);
@@ -197,7 +279,6 @@ export async function pushToMacICloud(
   options?: { keepalive?: boolean }
 ): Promise<{ ok: boolean; savedPath: string; mtimeMs: number }> {
   const payload = JSON.stringify({ syncPath, bundle });
-  // Browser fetch keepalive has a ~64KB body cap; only enable when safely below limit
   const useKeepalive = Boolean(options?.keepalive && payload.length < 60_000);
   const res = await fetch('/api/local/icloud-sync', {
     method: 'POST',
@@ -208,6 +289,32 @@ export async function pushToMacICloud(
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error((err as { error?: string }).error || '写入 iCloud 同步文件失败');
+  }
+  return res.json();
+}
+
+export async function fetchMacBackups(): Promise<BackupSnapshotMeta[]> {
+  if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.PROD) {
+    return [];
+  }
+  const res = await fetch('/api/local/backups');
+  if (!res.ok) return [];
+  const data = (await res.json()) as { backups?: Omit<BackupSnapshotMeta, 'source'>[] };
+  return (data.backups ?? []).map((b) => ({ ...b, source: 'mac-file' as const }));
+}
+
+export async function restoreMacBackupFile(
+  id: string,
+  syncPath?: string
+): Promise<{ ok: boolean; bundle: SyncBundleV1; mtimeMs: number; restoredFrom: string }> {
+  const res = await fetch('/api/local/backups/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, syncPath }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || '从备份文件恢复失败');
   }
   return res.json();
 }
@@ -241,17 +348,24 @@ export async function writePegsMdToProject(
   return res.json();
 }
 
-export async function exportFileForDevice(filename: string, content: string, mimeType: string): Promise<'shared' | 'downloaded'> {
+export async function exportFileForDevice(
+  filename: string,
+  content: string,
+  mimeType: string
+): Promise<'shared' | 'downloaded'> {
   const blob = new Blob([content], { type: mimeType });
   const file = new File([blob], filename, { type: mimeType });
 
-  // On iOS Safari / PWA, Web Share API lets the user tap "Save to Files -> iCloud Drive" cleanly
   const nav = navigator as Navigator & {
     canShare?: (data: { files?: File[] }) => boolean;
     share?: (data: { files?: File[]; title?: string }) => Promise<void>;
   };
 
-  if (typeof nav.share === 'function' && typeof nav.canShare === 'function' && nav.canShare({ files: [file] })) {
+  if (
+    typeof nav.share === 'function' &&
+    typeof nav.canShare === 'function' &&
+    nav.canShare({ files: [file] })
+  ) {
     try {
       await nav.share({ files: [file], title: filename });
       return 'shared';
@@ -259,7 +373,6 @@ export async function exportFileForDevice(filename: string, content: string, mim
       if ((err as Error)?.name === 'AbortError') {
         throw err;
       }
-      // Fall back to anchor download if share fails
     }
   }
 

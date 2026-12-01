@@ -1,6 +1,7 @@
 import React, { useState, useSyncExternalStore } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   BookMarked,
   Brain,
@@ -8,6 +9,7 @@ import {
   CloudOff,
   Compass,
   Grid3x3,
+  History,
   Loader2,
   RefreshCw,
   Settings,
@@ -18,11 +20,13 @@ import { PegLibraryOnboarding } from './components/PegLibraryOnboarding';
 import { AppProvider, useApp, type AppTab } from './context/AppContext';
 import {
   applyPwaUpdate,
+  getAppVersion,
   getPwaUpdateState,
   subscribePwaUpdate,
 } from './core/pwaUpdater';
 import { DashboardView } from './features/dashboard/DashboardView';
 import { HeatmapView } from './features/heatmap/HeatmapView';
+import { HistoryView } from './features/history/HistoryView';
 import { LibraryView } from './features/library/LibraryView';
 import { SettingsView } from './features/settings/SettingsView';
 import { TrainHubView } from './features/train/TrainHubView';
@@ -32,6 +36,7 @@ const NAV_ITEMS: readonly { id: AppTab; label: string; icon: React.FC<{ classNam
   { id: 'dashboard', label: '路线', icon: Compass },
   { id: 'train', label: '训练', icon: Brain },
   { id: 'heatmap', label: '热力图', icon: Grid3x3 },
+  { id: 'history', label: '记录', icon: History },
   { id: 'library', label: '词库', icon: BookMarked },
   { id: 'settings', label: '同步', icon: Settings },
 ];
@@ -53,12 +58,17 @@ const AppShell: React.FC = () => {
     localBridge,
     settings,
     autoSaveState,
+    corruptedSyncInfo,
     lastSyncedAt,
     retryAutoSave,
+    restoreFromBackup,
+    toast,
   } = useApp();
 
   const [warmupOnly, setWarmupOnly] = useState(false);
+  const [restoringQuick, setRestoringQuick] = useState(false);
   const pwaState = useSyncExternalStore(subscribePwaUpdate, getPwaUpdateState);
+  const appVersion = getAppVersion();
 
   if (!ready) {
     return (
@@ -125,7 +135,7 @@ const AppShell: React.FC = () => {
           </div>
           <div>
             <div className="font-extrabold text-base leading-tight">数字桩训练</div>
-            <div className="text-[11px] text-slate-400">110×2 Major System</div>
+            <div className="text-[11px] text-slate-400 font-mono">{appVersion} · 110×2</div>
           </div>
         </div>
 
@@ -236,9 +246,49 @@ const AppShell: React.FC = () => {
             </div>
           )}
 
+          {corruptedSyncInfo && (
+            <div className="mb-4 rounded-2xl bg-rose-600 text-white px-4 py-3 shadow-md flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>检测到 sync.json 损坏（{corruptedSyncInfo.error}）</span>
+              </div>
+              <div className="flex items-center gap-2">
+                {corruptedSyncInfo.latestBackup && (
+                  <button
+                    type="button"
+                    disabled={restoringQuick}
+                    onClick={async () => {
+                      const target = corruptedSyncInfo.latestBackup;
+                      if (!target) return;
+                      setRestoringQuick(true);
+                      try {
+                        await restoreFromBackup(target.source, target.id);
+                      } catch (err) {
+                        toast(err instanceof Error ? err.message : '恢复失败', 'error');
+                      } finally {
+                        setRestoringQuick(false);
+                      }
+                    }}
+                    className="px-3.5 py-1.5 rounded-xl bg-white text-rose-700 text-xs font-bold hover:bg-rose-50 disabled:opacity-60 cursor-pointer"
+                  >
+                    {restoringQuick ? '恢复中…' : '一键恢复最近完好备份'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('settings')}
+                  className="px-3 py-1.5 rounded-xl bg-white/20 text-white text-xs font-semibold hover:bg-white/30 cursor-pointer"
+                >
+                  查看全部备份
+                </button>
+              </div>
+            </div>
+          )}
+
           {activeTab === 'dashboard' && <DashboardView />}
           {activeTab === 'train' && <TrainHubView />}
           {activeTab === 'heatmap' && <HeatmapView />}
+          {activeTab === 'history' && <HistoryView />}
           {activeTab === 'library' && <LibraryView />}
           {activeTab === 'settings' && <SettingsView />}
         </div>
@@ -246,7 +296,7 @@ const AppShell: React.FC = () => {
 
       {/* Mobile Bottom Tab Bar (iPhone 17 thumb-zone + safe-area) */}
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 safe-bottom">
-        <div className="grid grid-cols-5 h-16 max-w-lg mx-auto">
+        <div className="grid grid-cols-6 h-16 max-w-lg mx-auto">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;

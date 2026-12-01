@@ -50,6 +50,11 @@ export function subscribePwaUpdate(listener: Listener): () => void {
   };
 }
 
+export function getAppVersion(): string {
+  const raw = typeof __APP_VERSION__ === 'string' && __APP_VERSION__.trim() ? __APP_VERSION__.trim() : '0.2.0';
+  return raw.startsWith('v') ? raw : `v${raw}`;
+}
+
 export function getAppBuildTime(): string {
   return typeof __APP_BUILD_TIME__ === 'string' ? __APP_BUILD_TIME__ : '';
 }

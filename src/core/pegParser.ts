@@ -4,20 +4,74 @@ export interface MajorRule {
   digit: string;
   sounds: readonly string[];
   display: string;
+  extraNote?: string;
   tip: string;
 }
 
 export const MAJOR_SYSTEM_RULES: readonly MajorRule[] = [
-  { digit: '0', sounds: ['s', 'z'], display: 's / z / 发 /s/ 的 c', tip: 'zero 首字母 z，搭档清音 s' },
-  { digit: '1', sounds: ['t', 'd'], display: 't / d', tip: 't 有 1 条竖杠，搭档浊音 d' },
-  { digit: '2', sounds: ['n'], display: 'n', tip: '小写 n 有 2 条腿' },
-  { digit: '3', sounds: ['m'], display: 'm', tip: '小写 m 有 3 条腿' },
-  { digit: '4', sounds: ['r'], display: 'r', tip: 'four 的尾音就是 r' },
-  { digit: '5', sounds: ['l'], display: 'l', tip: '左手 5 指拇指与食指成 L 形（罗马数字 L=50）' },
-  { digit: '6', sounds: ['j', 'sh', 'ch'], display: 'j / sh / ch / 发 /dʒ/ 的 g', tip: '6 左右翻转像 J，同组为卷舌/擦音' },
-  { digit: '7', sounds: ['k', 'g'], display: 'k / 硬 g / 发 /k/ 的 c', tip: '两个 7 拼起来像 K，搭档浊音硬 g' },
-  { digit: '8', sounds: ['f', 'v'], display: 'f / v', tip: '手写体小写 f 上下两圈像 8，搭档浊音 v' },
-  { digit: '9', sounds: ['p', 'b'], display: 'p / b', tip: '9 左右翻像 p，上下翻像 b' },
+  {
+    digit: '0',
+    sounds: ['s', 'z'],
+    display: 's · z',
+    extraNote: '另含：发 [s] 的 c（如 city）',
+    tip: 'zero 首字母 z，搭档清音 s',
+  },
+  {
+    digit: '1',
+    sounds: ['t', 'd'],
+    display: 't · d',
+    tip: 't 有 1 条竖杠，搭档浊音 d',
+  },
+  {
+    digit: '2',
+    sounds: ['n'],
+    display: 'n',
+    tip: '小写 n 有 2 条腿',
+  },
+  {
+    digit: '3',
+    sounds: ['m'],
+    display: 'm',
+    tip: '小写 m 有 3 条腿',
+  },
+  {
+    digit: '4',
+    sounds: ['r'],
+    display: 'r',
+    tip: 'four 的尾音就是 r',
+  },
+  {
+    digit: '5',
+    sounds: ['l'],
+    display: 'l',
+    tip: '左手 5 指拇指与食指成 L 形（罗马数字 L=50）',
+  },
+  {
+    digit: '6',
+    sounds: ['j', 'sh', 'ch'],
+    display: 'j · sh · ch',
+    extraNote: '另含：软 g [dʒ]（如 gem）',
+    tip: '6 左右翻转像 J，同组为卷舌/擦音',
+  },
+  {
+    digit: '7',
+    sounds: ['k', 'g'],
+    display: 'k · g',
+    extraNote: '另含：硬 g（如 go）、发 [k] 的 c（如 cat）',
+    tip: '两个 7 拼起来像 K，搭档浊音硬 g',
+  },
+  {
+    digit: '8',
+    sounds: ['f', 'v'],
+    display: 'f · v',
+    tip: '手写体小写 f 上下两圈像 8，搭档浊音 v',
+  },
+  {
+    digit: '9',
+    sounds: ['p', 'b'],
+    display: 'p · b',
+    tip: '9 左右翻像 p，上下翻像 b',
+  },
 ] as const;
 
 export const PEG_GROUPS: readonly { id: string; label: string; shortLabel: string; description: string }[] = [

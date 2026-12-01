@@ -5,38 +5,130 @@ import {
   BookOpen,
   Brain,
   CalendarDays,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Cloud,
   Flame,
   Hash,
+  Play,
+  Sparkles,
+  Trophy,
   Zap,
 } from 'lucide-react';
+import { QuestStars } from '../../components/QuestStageChrome';
 import { useApp } from '../../context/AppContext';
-import { getCurrentPlanDay, PLAN_21_DAYS } from '../../core/curriculum';
+import { formatLocalDate, getCurrentPlanDay, PLAN_21_DAYS } from '../../core/curriculum';
+import {
+  generateDailyQuests,
+  makeDailyQuestKey,
+  type DailyQuestStage,
+} from '../../core/dailyQuests';
 import { computeMedian, computePegMastery } from '../../core/fsrsEngine';
-import type { Track } from '../../types/peg';
+import type { DrillMode, Track } from '../../types/peg';
+
+const CATEGORY_META: readonly {
+  id: DrillMode;
+  label: string;
+  badgeCls: string;
+  icon: React.FC<{ className?: string }>;
+}[] = [
+  {
+    id: 'warmup',
+    label: '① 规则热身',
+    badgeCls: 'text-sky-600 bg-sky-50 dark:bg-sky-950/60 dark:text-sky-400',
+    icon: BookOpen,
+  },
+  {
+    id: 'flashcard',
+    label: '② FSRS 闪卡',
+    badgeCls: 'text-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 dark:text-indigo-400',
+    icon: Brain,
+  },
+  {
+    id: 'speed',
+    label: '③ 反射竞速',
+    badgeCls: 'text-amber-600 bg-amber-50 dark:bg-amber-950/60 dark:text-amber-400',
+    icon: Zap,
+  },
+  {
+    id: 'practice',
+    label: '④ 数字串实战',
+    badgeCls: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/60 dark:text-emerald-400',
+    icon: Hash,
+  },
+];
 
 export const DashboardView: React.FC = () => {
   const {
     pegs,
     cards,
     reviewLogs,
+    dailyQuests,
     settings,
     lastSyncedAt,
     localBridge,
     launchTrain,
+    launchQuestStage,
     setActiveTab,
     syncWithMacICloud,
     toast,
   } = useApp();
 
+  const [questTrack, setQuestTrack] = useState<Track>(settings.primaryTrack);
   const [inspectTrack, setInspectTrack] = useState<'zh' | 'en'>(settings.primaryTrack);
   const [showRoadmap, setShowRoadmap] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
+  const todayStr = formatLocalDate(new Date());
   const planDay = getCurrentPlanDay(settings.planStartDate);
   const todayPlan = PLAN_21_DAYS[planDay - 1] ?? PLAN_21_DAYS[0];
+
+  // Generate today's complete 10-question-per-stage quest list
+  const todayStages = useMemo(
+    () =>
+      generateDailyQuests({
+        date: todayStr,
+        track: questTrack,
+        pegs,
+        cards,
+        reviewLogs,
+        settings,
+        dailyQuests,
+      }),
+    [cards, dailyQuests, pegs, questTrack, reviewLogs, settings, todayStr]
+  );
+
+  const questSummary = useMemo(() => {
+    let completedCount = 0;
+    let totalStars = 0;
+    let nextStage: DailyQuestStage | null = null;
+
+    for (const s of todayStages) {
+      const done = dailyQuests[makeDailyQuestKey(todayStr, questTrack, s.id)];
+      if (done) {
+        completedCount += 1;
+        totalStars += done.stars;
+      } else if (!nextStage) {
+        nextStage = s;
+      }
+    }
+
+    const totalQuestions = todayStages.reduce((acc, s) => acc + s.questionCount, 0);
+    const pct =
+      todayStages.length > 0 ? Math.round((completedCount / todayStages.length) * 100) : 0;
+
+    return {
+      completedCount,
+      totalCount: todayStages.length,
+      totalStars,
+      maxStars: todayStages.length * 3,
+      totalQuestions,
+      pct,
+      nextStage,
+      allDone: todayStages.length > 0 && completedCount === todayStages.length,
+    };
+  }, [dailyQuests, questTrack, todayStages, todayStr]);
 
   const stats = useMemo(() => {
     const now = Date.now();
@@ -110,18 +202,15 @@ export const DashboardView: React.FC = () => {
   };
 
   const secondaryTrack: Track = settings.primaryTrack === 'zh' ? 'en' : 'zh';
-  const todayTargetTrack: Track = todayPlan.useSecondaryTrack
-    ? secondaryTrack
-    : settings.primaryTrack;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       {/* Top welcome & sync pill */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight">数字桩 21 天记忆路线</h2>
+          <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight">每日闯关任务</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            110 个数字 × 2 套编码（中文 + 英文 Major System）· 纯翻面条件反射训练
+            每小关 10 题 · 热身 / 闪卡 / 竞速 / 实战全覆盖 · 约 1～2 分钟一关轻松刷完
           </p>
         </div>
 
@@ -135,71 +224,118 @@ export const DashboardView: React.FC = () => {
           {syncing
             ? '正在同步 iCloud…'
             : localBridge.available
-              ? 'Mac 一键同步 iCloud'
+              ? 'Mac 立即同步 iCloud'
               : lastSyncedAt
                 ? `上次同步 ${new Date(lastSyncedAt).toLocaleDateString()}`
                 : '配置 iCloud 同步'}
         </button>
       </div>
 
-      {/* Today's 21-day Plan Hero Card */}
+      {/* Daily Quest Hero Card */}
       <div className="rounded-3xl bg-gradient-to-br from-indigo-600 via-indigo-600 to-sky-600 text-white p-5 sm:p-6 shadow-md space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex items-center gap-2">
+          <div className="inline-flex items-center gap-2 flex-wrap">
             <span className="px-2.5 py-1 rounded-full bg-white/20 text-xs font-bold">
               Day {todayPlan.day} / 21 · {todayPlan.phase}
             </span>
-            <span className="text-xs text-white/80">
-              今日已刷 <strong className="text-white tabular-nums">{stats.todayReviewCount}</strong> 次
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowRoadmap((v) => !v)}
-            className="inline-flex items-center gap-1 text-xs font-medium text-white/90 hover:text-white cursor-pointer"
-          >
-            <CalendarDays className="w-3.5 h-3.5" />
-            {showRoadmap ? '收起完整 21 天表' : '查看 21 天全表'}
-            {showRoadmap ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-          </button>
-        </div>
-
-        <div>
-          <h3 className="text-lg sm:text-xl font-bold">{todayPlan.title}</h3>
-          <p className="text-sm text-white/85 mt-1">{todayPlan.summary}</p>
-        </div>
-
-        <div className="flex flex-wrap gap-2 pt-1">
-          <button
-            type="button"
-            onClick={() =>
-              launchTrain({
-                subTab: todayPlan.focusMode,
-                track: todayTargetTrack,
-                direction: todayPlan.direction,
-                groupId: todayPlan.targetGroupId ?? 'smart',
-              })
-            }
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-white text-indigo-700 font-bold text-sm shadow-xs hover:bg-indigo-50 transition cursor-pointer"
-          >
-            开始今日主线任务 <ArrowRight className="w-4 h-4" />
-          </button>
-
-          {stats.dueCount > 0 && (
             <button
               type="button"
-              onClick={() =>
-                launchTrain({
-                  subTab: 'flashcard',
-                  track: inspectTrack,
-                  direction: 'forward',
-                  groupId: 'smart',
-                })
-              }
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-white/15 hover:bg-white/25 text-white font-semibold text-sm transition cursor-pointer"
+              onClick={() => setActiveTab('history')}
+              className="text-xs text-white/85 hover:text-white underline decoration-white/40 underline-offset-2 cursor-pointer"
             >
-              清空到期复习 ({stats.dueCount})
+              今日已刷 <strong className="text-white tabular-nums">{stats.todayReviewCount}</strong> 次 →
             </button>
+          </div>
+
+          {/* Track Switcher */}
+          <div className="inline-flex rounded-xl bg-black/20 p-0.5 text-xs">
+            {[
+              { id: 'zh', label: '中文桩' },
+              { id: 'en', label: '英文 Major' },
+              { id: 'both', label: '双语' },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  const nextTrack = t.id as Track;
+                  setQuestTrack(nextTrack);
+                  if (nextTrack === 'zh' || nextTrack === 'en') {
+                    setInspectTrack(nextTrack);
+                  }
+                }}
+                className={`px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                  questTrack === t.id
+                    ? 'bg-white text-indigo-700 shadow-xs'
+                    : 'text-white/80 hover:text-white'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Quest Progress Summary */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-end justify-between gap-2">
+            <div>
+              <div className="text-xs text-white/80">
+                今日进度（共 {questSummary.totalCount} 小关 · {questSummary.totalQuestions} 题）
+              </div>
+              <div className="text-2xl sm:text-3xl font-extrabold tracking-tight mt-0.5 tabular-nums">
+                已完成 {questSummary.completedCount} / {questSummary.totalCount} 关
+                <span className="text-sm font-semibold text-white/80 ml-2">
+                  ★ {questSummary.totalStars} / {questSummary.maxStars}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowRoadmap((v) => !v)}
+              className="inline-flex items-center gap-1 text-xs font-medium text-white/90 hover:text-white cursor-pointer"
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              {showRoadmap ? '收起 21 天总表' : '查看 21 天总表'}
+              {showRoadmap ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+
+          <div className="h-2.5 w-full rounded-full bg-white/20 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-emerald-300 transition-all duration-300"
+              style={{ width: `${questSummary.pct}%` }}
+            />
+          </div>
+        </div>
+
+        {/* Primary Action CTA */}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {questSummary.nextStage ? (
+            <button
+              type="button"
+              onClick={() => launchQuestStage(questSummary.nextStage!)}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-white text-indigo-700 font-bold text-sm shadow-xs hover:bg-indigo-50 transition cursor-pointer"
+            >
+              <Play className="w-4 h-4 fill-indigo-700" />
+              {questSummary.completedCount > 0 ? '继续下一关：' : '开始第 1 关：'}
+              {questSummary.nextStage.title}
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-emerald-400/25 border border-emerald-300/40 text-white font-bold text-sm">
+                <Trophy className="w-4 h-4 text-amber-300" />
+                今日全部 {questSummary.totalCount} 关已完美通关！
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveTab('history')}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-white text-indigo-700 font-bold text-sm hover:bg-indigo-50 cursor-pointer"
+              >
+                <Sparkles className="w-4 h-4" /> 去写今日复盘笔记
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -241,7 +377,9 @@ export const DashboardView: React.FC = () => {
                   </span>
                   <div className="min-w-0">
                     <div className="font-semibold truncate">{item.title}</div>
-                    <div className="text-xs text-slate-500 truncate">{item.phase} · {item.summary}</div>
+                    <div className="text-xs text-slate-500 truncate">
+                      {item.phase} · {item.summary}
+                    </div>
                   </div>
                 </div>
                 <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
@@ -251,13 +389,128 @@ export const DashboardView: React.FC = () => {
         </div>
       )}
 
+      {/* All 4 Categories Daily 10-Question Quest Board */}
+      <div className="space-y-4">
+        {CATEGORY_META.map((cat) => {
+          const catStages = todayStages.filter((s) => s.category === cat.id);
+          if (catStages.length === 0) return null;
+          const Icon = cat.icon;
+          const catDone = catStages.filter(
+            (s) => Boolean(dailyQuests[makeDailyQuestKey(todayStr, questTrack, s.id)])
+          ).length;
+
+          return (
+            <section
+              key={cat.id}
+              className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className={`w-8 h-8 rounded-xl flex items-center justify-center ${cat.badgeCls}`}>
+                    <Icon className="w-4 h-4" />
+                  </div>
+                  <h3 className="font-bold text-sm sm:text-base">{cat.label}</h3>
+                </div>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-xs font-mono font-bold ${
+                    catDone === catStages.length
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                  }`}
+                >
+                  {catDone} / {catStages.length} 关
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {catStages.map((stage) => {
+                  const done = dailyQuests[makeDailyQuestKey(todayStr, questTrack, stage.id)];
+                  const isNext = questSummary.nextStage?.id === stage.id;
+
+                  return (
+                    <button
+                      key={stage.id}
+                      type="button"
+                      onClick={() => launchQuestStage(stage)}
+                      className={`group text-left rounded-2xl border p-3.5 transition cursor-pointer flex flex-col justify-between gap-2.5 ${
+                        done
+                          ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200/80 dark:border-emerald-900/70 hover:border-emerald-400'
+                          : isNext
+                            ? 'bg-indigo-50/70 dark:bg-indigo-950/40 border-indigo-400 dark:border-indigo-600 ring-1 ring-indigo-300 dark:ring-indigo-800'
+                            : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200/80 dark:border-slate-800 hover:border-indigo-400'
+                      }`}
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[10px] font-bold ${
+                              done
+                                ? 'bg-emerald-600 text-white'
+                                : isNext
+                                  ? 'bg-indigo-600 text-white'
+                                  : 'bg-slate-200/80 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {done && <CheckCircle2 className="w-3 h-3" />}
+                            第 {stage.order} 关{isNext ? ' · 推荐下一关' : ''}
+                          </span>
+                          <span className="font-mono text-[11px] font-semibold text-slate-500">
+                            {stage.questionCount} 题
+                          </span>
+                        </div>
+                        <div className="font-bold text-sm text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition">
+                          {stage.title}
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed line-clamp-2">
+                          {stage.subtitle}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-between pt-1 border-t border-slate-200/60 dark:border-slate-800/80 text-xs">
+                        {done ? (
+                          <>
+                            <div className="flex items-center gap-1.5">
+                              <QuestStars stars={done.stars} />
+                              <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                                {done.accuracy}%
+                              </span>
+                              {done.medianMs != null && (
+                                <span className="font-mono text-[11px] text-slate-400">
+                                  {(done.medianMs / 1000).toFixed(2)}s
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[11px] font-semibold text-slate-400 group-hover:text-indigo-600">
+                              再刷 →
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="text-[11px] text-slate-400">
+                              {isNext ? '点击立即开刷' : '随时可挑战'}
+                            </span>
+                            <span className="inline-flex items-center gap-0.5 font-bold text-indigo-600 dark:text-indigo-400">
+                              开始 <ArrowRight className="w-3.5 h-3.5" />
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+
       {/* Mastery Gatekeeper Card */}
       <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Award className={`w-5 h-5 ${stats.passedGate ? 'text-emerald-500' : 'text-indigo-500'}`} />
             <h3 className="font-bold text-base">
-              通关标准进度（110 桩 · ≥95% · ≤{(settings.targetResponseMs / 1000).toFixed(1)}s）
+              110 桩通关标准（≥95% · ≤{(settings.targetResponseMs / 1000).toFixed(1)}s）
             </h3>
           </div>
           <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5 text-xs">
@@ -348,64 +601,6 @@ export const DashboardView: React.FC = () => {
             </button>
           </div>
         )}
-      </div>
-
-      {/* 4-Stage Quick Launchers */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        {[
-          {
-            subTab: 'warmup' as const,
-            title: '① 规则热身',
-            desc: 'Major 辅音快闪',
-            icon: BookOpen,
-            color: 'text-sky-600 bg-sky-50 dark:bg-sky-950/60 dark:text-sky-400',
-          },
-          {
-            subTab: 'flashcard' as const,
-            title: '② FSRS 闪卡',
-            desc: '分组建桩与复习',
-            icon: Brain,
-            color: 'text-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 dark:text-indigo-400',
-          },
-          {
-            subTab: 'speed' as const,
-            title: '③ 反射竞速',
-            desc: '1.5s 极速体检',
-            icon: Zap,
-            color: 'text-amber-600 bg-amber-50 dark:bg-amber-950/60 dark:text-amber-400',
-          },
-          {
-            subTab: 'practice' as const,
-            title: '④ 数字串实战',
-            desc: '长数字 & π 编故事',
-            icon: Hash,
-            color: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/60 dark:text-emerald-400',
-          },
-        ].map((card) => {
-          const Icon = card.icon;
-          return (
-            <button
-              key={card.subTab}
-              type="button"
-              onClick={() =>
-                launchTrain({
-                  subTab: card.subTab,
-                  track: inspectTrack,
-                  direction: 'forward',
-                })
-              }
-              className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 text-left hover:border-indigo-400 dark:hover:border-indigo-600 transition cursor-pointer group"
-            >
-              <div className={`w-10 h-10 rounded-xl flex items-center justify-center mb-3 ${card.color}`}>
-                <Icon className="w-5 h-5" />
-              </div>
-              <div className="font-bold text-sm group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition">
-                {card.title}
-              </div>
-              <div className="text-xs text-slate-500 mt-0.5">{card.desc}</div>
-            </button>
-          );
-        })}
       </div>
     </div>
   );

@@ -112,4 +112,107 @@ describe('syncEngine conflict-free merge', () => {
     expect(secondMerge.summary.pegsMarkdownUpdated).toBe(true);
     expect(secondMerge.mergedBundle.pegsMarkdown).toBe(newerMac.pegsMarkdown);
   });
+
+  it('merges studySessions by set union and resolves dailyNotes by updatedAt', () => {
+    const baseSettings = createDefaultSettings();
+    const mac = buildSyncBundle({
+      deviceId: 'mac-1',
+      reviewLogs: [],
+      overrides: {},
+      settings: baseSettings,
+      studySessions: [
+        { id: 'mac-s1', mode: 'warmup', ts: 1000, durationMs: 30_000, totalItems: 10, correctItems: 9, detail: '数字 → 辅音' },
+      ],
+      dailyNotes: {
+        '2026-12-01': { date: '2026-12-01', content: 'Mac 旧笔记', updatedAt: 1000 },
+        '2026-11-30': { date: '2026-11-30', content: 'Mac 昨日总结', updatedAt: 1500 },
+      },
+    });
+
+    const iphone = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [],
+      overrides: {},
+      settings: baseSettings,
+      studySessions: [
+        { id: 'ios-s1', mode: 'practice', track: 'zh', ts: 2000, durationMs: 60_000, totalItems: 6, correctItems: 6, detail: '随机 12 位' },
+      ],
+      dailyNotes: {
+        '2026-12-01': { date: '2026-12-01', content: 'iPhone 晚间最新复盘', updatedAt: 3000 },
+      },
+    });
+
+    const { mergedBundle, summary } = mergeSyncBundles(mac, iphone);
+    expect(summary.addedSessions).toBe(1);
+    expect(summary.updatedDailyNotes).toBe(1);
+    expect(mergedBundle.studySessions).toHaveLength(2);
+    expect(mergedBundle.dailyNotes?.['2026-12-01'].content).toBe('iPhone 晚间最新复盘');
+    expect(mergedBundle.dailyNotes?.['2026-11-30'].content).toBe('Mac 昨日总结');
+  });
+
+  it('merges dailyQuests completions across Mac and iPhone without losing stages', () => {
+    const baseSettings = createDefaultSettings();
+    const mac = buildSyncBundle({
+      deviceId: 'mac-1',
+      reviewLogs: [],
+      overrides: {},
+      settings: baseSettings,
+      dailyQuests: {
+        '2026-12-01:zh:warmup-d2s': {
+          key: '2026-12-01:zh:warmup-d2s',
+          date: '2026-12-01',
+          track: 'zh',
+          questId: 'warmup-d2s',
+          mode: 'warmup',
+          title: '热身 1：数字 → 辅音',
+          completedAt: 1000,
+          totalItems: 10,
+          correctItems: 8,
+          accuracy: 80,
+          stars: 2,
+        },
+      },
+    });
+
+    const iphone = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [],
+      overrides: {},
+      settings: baseSettings,
+      dailyQuests: {
+        '2026-12-01:zh:warmup-d2s': {
+          key: '2026-12-01:zh:warmup-d2s',
+          date: '2026-12-01',
+          track: 'zh',
+          questId: 'warmup-d2s',
+          mode: 'warmup',
+          title: '热身 1：数字 → 辅音',
+          completedAt: 4000,
+          totalItems: 10,
+          correctItems: 10,
+          accuracy: 100,
+          stars: 3,
+        },
+        '2026-12-01:zh:speed-forward': {
+          key: '2026-12-01:zh:speed-forward',
+          date: '2026-12-01',
+          track: 'zh',
+          questId: 'speed-forward',
+          mode: 'speed',
+          title: '竞速 1：正向提速',
+          completedAt: 5000,
+          totalItems: 10,
+          correctItems: 9,
+          accuracy: 90,
+          medianMs: 1300,
+          stars: 3,
+        },
+      },
+    });
+
+    const { mergedBundle, summary } = mergeSyncBundles(mac, iphone);
+    expect(summary.updatedDailyQuests).toBe(2);
+    expect(mergedBundle.dailyQuests?.['2026-12-01:zh:warmup-d2s'].stars).toBe(3);
+    expect(mergedBundle.dailyQuests?.['2026-12-01:zh:speed-forward'].accuracy).toBe(90);
+  });
 });

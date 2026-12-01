@@ -1,75 +1,227 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Check, Eye, RotateCcw, Sparkles, X } from 'lucide-react';
+import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
+import { useApp } from '../../context/AppContext';
+import type { DailyQuestStage, WarmupSubMode } from '../../core/dailyQuests';
 import { MAJOR_SYSTEM_RULES } from '../../core/pegParser';
+import type { DailyQuestCompletion } from '../../types/peg';
 
-type WarmupSubMode = 'digit-to-sound' | 'sound-to-digit' | 'pair-decode';
+const WARMUP_MODE_LABELS: Record<WarmupSubMode, string> = {
+  'digit-to-sound': '数字 → 辅音',
+  'sound-to-digit': '辅音 → 数字',
+  'pair-decode': '双辅音解码',
+};
 
 interface WarmupCard {
+  kind: WarmupSubMode;
   prompt: string;
+  promptTokens?: readonly string[];
   promptSub: string;
-  answer: string;
+  answer?: string;
+  answerSounds?: readonly string[];
+  answerExtraNote?: string;
+  pairBreakdown?: readonly { sound: string; digit: string }[];
   tip: string;
 }
 
-function buildWarmupDeck(mode: WarmupSubMode): WarmupCard[] {
+function buildWarmupDeck(mode: WarmupSubMode, limit?: number): WarmupCard[] {
   const cards: WarmupCard[] = [];
   if (mode === 'digit-to-sound') {
     for (const r of MAJOR_SYSTEM_RULES) {
       cards.push({
+        kind: 'digit-to-sound',
         prompt: r.digit,
         promptSub: '想出对应 Major System 辅音发音',
-        answer: r.display,
+        answerSounds: r.sounds,
+        answerExtraNote: r.extraNote,
         tip: r.tip,
       });
     }
   } else if (mode === 'sound-to-digit') {
-    for (const r of MAJOR_SYSTEM_RULES) {
-      for (const s of r.sounds) {
+    if (limit === 10) {
+      // Pick 1 random representative consonant per digit 0..9 for balanced 10-question stage
+      for (const r of MAJOR_SYSTEM_RULES) {
+        const s = r.sounds[Math.floor(Math.random() * r.sounds.length)];
         cards.push({
+          kind: 'sound-to-digit',
           prompt: s,
+          promptTokens: [s],
           promptSub: '这个辅音对应数字几？',
           answer: r.digit,
-          tip: `${r.display} · ${r.tip}`,
+          answerSounds: r.sounds,
+          answerExtraNote: r.extraNote,
+          tip: r.tip,
         });
+      }
+    } else {
+      for (const r of MAJOR_SYSTEM_RULES) {
+        for (const s of r.sounds) {
+          cards.push({
+            kind: 'sound-to-digit',
+            prompt: s,
+            promptTokens: [s],
+            promptSub: '这个辅音对应数字几？',
+            answer: r.digit,
+            answerSounds: r.sounds,
+            answerExtraNote: r.extraNote,
+            tip: r.tip,
+          });
+        }
       }
     }
   } else {
-    // 20 random 2-consonant pairs -> 2-digit number
-    for (let i = 0; i < 20; i++) {
+    const count = limit ?? 20;
+    for (let i = 0; i < count; i++) {
       const r1 = MAJOR_SYSTEM_RULES[Math.floor(Math.random() * 10)];
       const r2 = MAJOR_SYSTEM_RULES[Math.floor(Math.random() * 10)];
       const s1 = r1.sounds[Math.floor(Math.random() * r1.sounds.length)];
       const s2 = r2.sounds[Math.floor(Math.random() * r2.sounds.length)];
       cards.push({
+        kind: 'pair-decode',
         prompt: `${s1} - ${s2}`,
+        promptTokens: [s1, s2],
         promptSub: '两个辅音合起来对应哪两位数字？',
         answer: `${r1.digit}${r2.digit}`,
-        tip: `${s1}→${r1.digit}，${s2}→${r2.digit}`,
+        pairBreakdown: [
+          { sound: s1, digit: r1.digit },
+          { sound: s2, digit: r2.digit },
+        ],
+        tip: `${s1} 对应 ${r1.digit}，${s2} 对应 ${r2.digit}`,
       });
     }
   }
-  return cards.sort(() => Math.random() - 0.5);
+  const shuffled = cards.sort(() => Math.random() - 0.5);
+  return limit ? shuffled.slice(0, limit) : shuffled;
 }
 
+const SoundPillList: React.FC<{
+  sounds: readonly string[];
+  extraNote?: string;
+  size?: 'lg' | 'sm';
+  align?: 'center' | 'left';
+}> = ({ sounds, extraNote, size = 'lg', align }) => {
+  const resolvedAlign = align ?? (size === 'lg' ? 'center' : 'left');
+  const pillCls =
+    size === 'lg'
+      ? 'inline-flex items-center justify-center min-w-[3.25rem] px-4 py-2 rounded-2xl font-mono text-3xl sm:text-4xl font-extrabold tracking-tight bg-indigo-50 text-indigo-700 border border-indigo-200/90 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-400/35 shadow-xs'
+      : 'inline-flex items-center justify-center min-w-[1.85rem] px-2 py-0.5 rounded-lg font-mono text-xs sm:text-sm font-bold bg-indigo-50 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-400/30';
+
+  return (
+    <div
+      className={`flex flex-col ${
+        resolvedAlign === 'center' ? 'items-center' : 'items-start'
+      } ${size === 'lg' ? 'gap-2.5' : 'gap-1.5'}`}
+    >
+      <div
+        className={`flex flex-wrap ${
+          resolvedAlign === 'center' ? 'justify-center' : 'justify-start'
+        } ${size === 'lg' ? 'gap-2.5' : 'gap-1.5'}`}
+      >
+        {sounds.map((s) => (
+          <span key={s} className={pillCls}>
+            {s}
+          </span>
+        ))}
+      </div>
+      {extraNote && (
+        <span
+          className={`inline-flex items-center rounded-full border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 font-medium ${
+            size === 'lg' ? 'px-3 py-1 text-xs sm:text-sm' : 'px-2 py-0.5 text-[11px]'
+          }`}
+        >
+          {extraNote}
+        </span>
+      )}
+    </div>
+  );
+};
+
 export const WarmupView: React.FC = () => {
+  const {
+    trainIntent,
+    recordStudySession,
+    completeDailyQuest,
+    launchNextDailyQuest,
+    setActiveTab,
+  } = useApp();
+
+  const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
+  const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
   const [mode, setMode] = useState<WarmupSubMode>('digit-to-sound');
   const [deck, setDeck] = useState<WarmupCard[]>(() => buildWarmupDeck('digit-to-sound'));
+  const [missedCards, setMissedCards] = useState<WarmupCard[]>([]);
   const [idx, setIdx] = useState(0);
   const [revealed, setRevealed] = useState(false);
   const [passed, setPassed] = useState(0);
   const [missed, setMissed] = useState(0);
   const [showTable, setShowTable] = useState(false);
 
+  const startedAtRef = useRef<number>(Date.now());
+  const sessionLoggedRef = useRef<boolean>(false);
+  const handledNonceRef = useRef<number>(0);
+
   const current = deck[idx];
   const finished = idx >= deck.length;
 
-  const restart = useCallback((nextMode: WarmupSubMode) => {
-    setMode(nextMode);
-    setDeck(buildWarmupDeck(nextMode));
+  const startQuestDeck = useCallback((stage: DailyQuestStage, customCards?: WarmupCard[]) => {
+    const subMode = stage.warmupSubMode ?? 'digit-to-sound';
+    setActiveQuest(stage);
+    setQuestResult(null);
+    setMode(subMode);
+    setDeck(customCards ?? buildWarmupDeck(subMode, stage.questionCount));
+    setMissedCards([]);
     setIdx(0);
     setRevealed(false);
     setPassed(0);
     setMissed(0);
+    startedAtRef.current = Date.now();
+    sessionLoggedRef.current = false;
+  }, []);
+
+  useEffect(() => {
+    if (trainIntent.subTab !== 'warmup') return;
+    if (trainIntent.nonce === handledNonceRef.current) return;
+    handledNonceRef.current = trainIntent.nonce;
+    if (trainIntent.questStage && trainIntent.questStage.category === 'warmup') {
+      startQuestDeck(trainIntent.questStage);
+    } else {
+      setActiveQuest(null);
+      setQuestResult(null);
+    }
+  }, [startQuestDeck, trainIntent]);
+
+  useEffect(() => {
+    if (finished && !sessionLoggedRef.current && passed + missed > 0) {
+      sessionLoggedRef.current = true;
+      void recordStudySession({
+        mode: 'warmup',
+        track: activeQuest?.track ?? 'en',
+        durationMs: Date.now() - startedAtRef.current,
+        totalItems: passed + missed,
+        correctItems: passed,
+        detail: WARMUP_MODE_LABELS[mode],
+      });
+      if (activeQuest) {
+        void completeDailyQuest(activeQuest, {
+          totalItems: passed + missed,
+          correctItems: passed,
+        }).then((res) => setQuestResult(res));
+      }
+    }
+  }, [activeQuest, completeDailyQuest, finished, missed, mode, passed, recordStudySession]);
+
+  const restart = useCallback((nextMode: WarmupSubMode) => {
+    setActiveQuest(null);
+    setQuestResult(null);
+    setMode(nextMode);
+    setDeck(buildWarmupDeck(nextMode));
+    setMissedCards([]);
+    setIdx(0);
+    setRevealed(false);
+    setPassed(0);
+    setMissed(0);
+    startedAtRef.current = Date.now();
+    sessionLoggedRef.current = false;
   }, []);
 
   const handleJudge = useCallback(
@@ -79,18 +231,20 @@ export const WarmupView: React.FC = () => {
         setPassed((n) => n + 1);
       } else {
         setMissed((n) => n + 1);
-        // Re-insert missed card a few steps later
-        setDeck((prev) => {
-          const copy = [...prev];
-          const insertAt = Math.min(copy.length, idx + 4);
-          copy.splice(insertAt, 0, prev[idx]);
-          return copy;
-        });
+        setMissedCards((prev) => [...prev, deck[idx]]);
+        if (!activeQuest) {
+          setDeck((prev) => {
+            const copy = [...prev];
+            const insertAt = Math.min(copy.length, idx + 4);
+            copy.splice(insertAt, 0, prev[idx]);
+            return copy;
+          });
+        }
       }
       setIdx((n) => n + 1);
       setRevealed(false);
     },
-    [finished, idx, revealed]
+    [activeQuest, deck, finished, idx, revealed]
   );
 
   useEffect(() => {
@@ -119,6 +273,10 @@ export const WarmupView: React.FC = () => {
 
   return (
     <div className="space-y-4">
+      {activeQuest && (
+        <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
+      )}
+
       {/* Mode selector */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="inline-flex rounded-xl bg-slate-200/70 dark:bg-slate-800/80 p-1">
@@ -157,20 +315,18 @@ export const WarmupView: React.FC = () => {
           <p className="text-xs text-slate-500 mb-3">
             Major System 核心：只看发音不看拼写，元音 a/e/i/o/u 及 w/h/y 全部忽略，双写同音算 1 个。
           </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {MAJOR_SYSTEM_RULES.map((r) => (
               <div
                 key={r.digit}
-                className="flex items-center gap-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 px-3 py-2 text-sm"
+                className="flex items-start gap-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 px-3 py-2.5 text-sm"
               >
-                <span className="w-8 h-8 rounded-lg bg-indigo-600 text-white font-mono font-bold flex items-center justify-center shrink-0">
+                <span className="w-8 h-8 rounded-lg bg-indigo-600 text-white font-mono font-bold flex items-center justify-center shrink-0 mt-0.5">
                   {r.digit}
                 </span>
-                <div className="min-w-0">
-                  <div className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
-                    {r.display}
-                  </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 truncate">{r.tip}</div>
+                <div className="min-w-0 space-y-1">
+                  <SoundPillList sounds={r.sounds} extraNote={r.extraNote} size="sm" />
+                  <div className="text-xs text-slate-500 dark:text-slate-400">{r.tip}</div>
                 </div>
               </div>
             ))}
@@ -180,34 +336,48 @@ export const WarmupView: React.FC = () => {
 
       {/* Main Card Stage */}
       {finished ? (
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4">
-          <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
-            <Sparkles className="w-7 h-7" />
-          </div>
-          <h3 className="text-xl font-bold">本轮规则热身完成！</h3>
-          <p className="text-sm text-slate-500">
-            正确率 <span className="font-bold text-emerald-600 dark:text-emerald-400">{accuracy}%</span>
-            （秒出 {passed} 次 · 需巩固 {missed} 次）
-          </p>
-          <div className="flex flex-wrap justify-center gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => restart(mode)}
-              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" /> 再练一轮
-            </button>
-            {mode !== 'pair-decode' && (
+        activeQuest ? (
+          <QuestCompletionCard
+            stage={activeQuest}
+            completion={questResult}
+            mistakeCount={missedCards.length}
+            onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
+            onBackToHub={() => setActiveTab('dashboard')}
+            onRetryMistakes={
+              missedCards.length > 0 ? () => startQuestDeck(activeQuest, missedCards) : undefined
+            }
+            onReplayStage={() => startQuestDeck(activeQuest)}
+          />
+        ) : (
+          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4">
+            <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
+              <Sparkles className="w-7 h-7" />
+            </div>
+            <h3 className="text-xl font-bold">本轮规则热身完成！</h3>
+            <p className="text-sm text-slate-500">
+              正确率 <span className="font-bold text-emerald-600 dark:text-emerald-400">{accuracy}%</span>
+              （秒出 {passed} 次 · 需巩固 {missed} 次）
+            </p>
+            <div className="flex flex-wrap justify-center gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => restart(mode === 'digit-to-sound' ? 'sound-to-digit' : 'pair-decode')}
-                className="px-5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                onClick={() => restart(mode)}
+                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 cursor-pointer"
               >
-                进入下一难度 →
+                <RotateCcw className="w-4 h-4" /> 再练一轮
               </button>
-            )}
+              {mode !== 'pair-decode' && (
+                <button
+                  type="button"
+                  onClick={() => restart(mode === 'digit-to-sound' ? 'sound-to-digit' : 'pair-decode')}
+                  className="px-5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                >
+                  进入下一难度 →
+                </button>
+              )}
+            </div>
           </div>
-        </div>
+        )
       ) : (
         <div className="flex flex-col gap-4">
           <div className="flex items-center justify-between text-xs text-slate-500 px-1">
@@ -221,17 +391,80 @@ export const WarmupView: React.FC = () => {
             onClick={() => !revealed && setRevealed(true)}
             className="min-h-[300px] sm:min-h-[340px] rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none active:scale-[0.995] transition"
           >
-            <p className="text-xs font-medium text-slate-400 mb-3">{current.promptSub}</p>
-            <div className="font-mono text-6xl sm:text-7xl font-extrabold tracking-tight text-slate-900 dark:text-white tabular-nums">
-              {current.prompt}
-            </div>
+            <p className="text-xs font-medium text-slate-400 mb-4">{current.promptSub}</p>
 
+            {/* Front Prompt */}
+            {current.kind === 'digit-to-sound' ? (
+              <div className="font-mono text-7xl sm:text-8xl font-extrabold tracking-tight text-slate-900 dark:text-white tabular-nums">
+                {current.prompt}
+              </div>
+            ) : current.kind === 'sound-to-digit' ? (
+              <div className="inline-flex items-center justify-center min-w-[5.5rem] px-6 py-3 rounded-3xl font-mono text-5xl sm:text-6xl font-extrabold tracking-tight bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-500/15 dark:text-indigo-200 dark:border-indigo-400/35 shadow-xs">
+                {current.prompt}
+              </div>
+            ) : (
+              <div className="flex items-center justify-center gap-3 sm:gap-4">
+                {(current.promptTokens ?? []).map((tok, tokIdx) => (
+                  <React.Fragment key={`${tok}-${tokIdx}`}>
+                    {tokIdx > 0 && (
+                      <span className="text-2xl font-bold text-slate-300 dark:text-slate-600">+</span>
+                    )}
+                    <span className="inline-flex items-center justify-center min-w-[4.5rem] px-5 py-3 rounded-2xl font-mono text-4xl sm:text-5xl font-extrabold tracking-tight bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-500/15 dark:text-indigo-200 dark:border-indigo-400/35 shadow-xs">
+                      {tok}
+                    </span>
+                  </React.Fragment>
+                ))}
+              </div>
+            )}
+
+            {/* Revealed Answer */}
             {revealed ? (
-              <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800 w-full max-w-md space-y-2 animate-fadeIn">
-                <div className="font-mono text-3xl sm:text-4xl font-bold text-indigo-600 dark:text-indigo-400">
-                  {current.answer}
-                </div>
-                <p className="text-sm text-slate-500 dark:text-slate-400">{current.tip}</p>
+              <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800 w-full max-w-md space-y-3 animate-fadeIn">
+                {current.kind === 'digit-to-sound' && current.answerSounds ? (
+                  <SoundPillList
+                    sounds={current.answerSounds}
+                    extraNote={current.answerExtraNote}
+                    size="lg"
+                  />
+                ) : current.kind === 'sound-to-digit' ? (
+                  <div className="flex flex-col items-center gap-3">
+                    <div className="font-mono text-5xl sm:text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                      {current.answer}
+                    </div>
+                    {current.answerSounds && (
+                      <div className="flex flex-col items-center gap-1.5">
+                        <span className="text-[11px] text-slate-400">同数字全部辅音</span>
+                        <SoundPillList
+                          sounds={current.answerSounds}
+                          extraNote={current.answerExtraNote}
+                          size="sm"
+                          align="center"
+                        />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center gap-3">
+                    <div className="font-mono text-5xl sm:text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                      {current.answer}
+                    </div>
+                    {current.pairBreakdown && (
+                      <div className="flex items-center justify-center gap-2">
+                        {current.pairBreakdown.map((item, i) => (
+                          <span
+                            key={`${item.sound}-${i}`}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 font-mono text-xs font-bold text-slate-700 dark:text-slate-200"
+                          >
+                            <span className="text-indigo-600 dark:text-indigo-400">{item.sound}</span>
+                            <span className="text-slate-400">→</span>
+                            <span>{item.digit}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">{current.tip}</p>
               </div>
             ) : (
               <div className="mt-8 inline-flex items-center gap-1.5 text-xs text-slate-400">

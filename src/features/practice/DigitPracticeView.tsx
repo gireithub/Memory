@@ -1,15 +1,28 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Eye, EyeOff, Flag, Play, RefreshCw, Sparkles, X } from 'lucide-react';
+import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
 import { useApp } from '../../context/AppContext';
+import type { DailyQuestStage } from '../../core/dailyQuests';
 import { chunkDigitsToPegs, generateRandomDigits, PI_DIGITS_100 } from '../../core/digitChunker';
-import type { Track } from '../../types/peg';
+import type { DailyQuestCompletion, Track } from '../../types/peg';
 
 type SourceType = 'random' | 'pi' | 'custom';
 type PracticePhase = 'setup' | 'memorize' | 'recall' | 'result';
 
 export const DigitPracticeView: React.FC = () => {
-  const { pegMap, settings, flagPegsWeak } = useApp();
+  const {
+    pegMap,
+    settings,
+    trainIntent,
+    flagPegsWeak,
+    recordStudySession,
+    completeDailyQuest,
+    launchNextDailyQuest,
+    setActiveTab,
+  } = useApp();
 
+  const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
+  const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
   const [source, setSource] = useState<SourceType>('random');
   const [length, setLength] = useState<number>(12);
   const [customInput, setCustomInput] = useState<string>('13800138000');
@@ -26,10 +39,41 @@ export const DigitPracticeView: React.FC = () => {
   const [recallIdx, setRecallIdx] = useState<number>(0);
   const [chunkRevealed, setChunkRevealed] = useState<boolean>(false);
   const [recallMarks, setRecallMarks] = useState<boolean[]>([]);
+  const handledNonceRef = useRef<number>(0);
 
   const chunks = useMemo(() => chunkDigitsToPegs(digits, pegMap), [digits, pegMap]);
 
+  const startQuestPractice = (stage: DailyQuestStage) => {
+    const raw = stage.practiceDigits || generateRandomDigits(20);
+    setActiveQuest(stage);
+    setQuestResult(null);
+    setSource(stage.practiceSource ?? 'random');
+    setTrack(stage.track);
+    setLength(raw.length);
+    setDigits(raw);
+    setStoryNotes({});
+    setRecallIdx(0);
+    setChunkRevealed(false);
+    setRecallMarks([]);
+    setMemorizeStartedAt(Date.now());
+    setPhase('memorize');
+  };
+
+  useEffect(() => {
+    if (trainIntent.subTab !== 'practice') return;
+    if (trainIntent.nonce === handledNonceRef.current) return;
+    handledNonceRef.current = trainIntent.nonce;
+    if (trainIntent.questStage && trainIntent.questStage.category === 'practice') {
+      startQuestPractice(trainIntent.questStage);
+    } else {
+      setActiveQuest(null);
+      setQuestResult(null);
+    }
+  }, [trainIntent]);
+
   const startMemorize = () => {
+    setActiveQuest(null);
+    setQuestResult(null);
     let raw = '';
     if (source === 'random') {
       raw = generateRandomDigits(length);
@@ -62,6 +106,24 @@ export const DigitPracticeView: React.FC = () => {
     setChunkRevealed(false);
     if (recallIdx + 1 >= chunks.length) {
       setPhase('result');
+      const correctCount = next.filter(Boolean).length;
+      const sourceLabel =
+        activeQuest?.practiceRangeLabel ??
+        (source === 'pi' ? '圆周率 π' : source === 'custom' ? '自定义' : '随机');
+      void recordStudySession({
+        mode: 'practice',
+        track,
+        durationMs: Date.now() - memorizeStartedAt,
+        totalItems: chunks.length,
+        correctItems: correctCount,
+        detail: activeQuest?.practiceRangeLabel ? sourceLabel : `${sourceLabel} ${digits.length} 位`,
+      });
+      if (activeQuest) {
+        void completeDailyQuest(activeQuest, {
+          totalItems: chunks.length,
+          correctItems: correctCount,
+        }).then((res) => setQuestResult(res));
+      }
     } else {
       setRecallIdx((i) => i + 1);
     }
@@ -179,12 +241,19 @@ export const DigitPracticeView: React.FC = () => {
   if (phase === 'memorize') {
     return (
       <div className="space-y-4">
+        {activeQuest && (
+          <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-bold">
               步骤 1/2：逐桩串联故事（共 {digits.length} 位 = {chunks.length} 个桩）
             </h3>
-            {source === 'pi' && <p className="text-xs text-slate-500">圆周率 3. 后的前 {digits.length} 位小数</p>}
+            {source === 'pi' && (
+              <p className="text-xs text-slate-500">
+                {activeQuest?.practiceRangeLabel ?? `圆周率 3. 后的前 ${digits.length} 位小数`}
+              </p>
+            )}
           </div>
           <button
             type="button"
@@ -254,6 +323,9 @@ export const DigitPracticeView: React.FC = () => {
     const current = chunks[recallIdx];
     return (
       <div className="space-y-4">
+        {activeQuest && (
+          <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
+        )}
         <div className="flex items-center justify-between text-xs text-slate-500 px-1">
           <span>
             盲测回忆第 {recallIdx + 1} / {chunks.length} 段
@@ -368,59 +440,75 @@ export const DigitPracticeView: React.FC = () => {
   const missedChunks = chunks.filter((_, i) => !recallMarks[i]);
 
   return (
-    <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5 text-center">
-      <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-indigo-100 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400">
-        <Sparkles className="w-7 h-7" />
-      </div>
-      <div>
-        <h3 className="text-xl font-bold">
-          盲测完成：{accuracy}% 正确（{correctChunks}/{chunks.length} 段）
-        </h3>
-        <p className="text-xs text-slate-500 mt-1">
-          共 {digits.length} 位数字 · 编故事记忆耗时 {memorizeElapsedSec} 秒
-        </p>
-      </div>
+    <div className="space-y-4">
+      {activeQuest && (
+        <QuestCompletionCard
+          stage={activeQuest}
+          completion={questResult}
+          mistakeCount={missedChunks.length}
+          onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
+          onBackToHub={() => setActiveTab('dashboard')}
+          onReplayStage={() => startQuestPractice(activeQuest)}
+        />
+      )}
 
-      <div className="flex flex-wrap justify-center gap-1.5">
-        {chunks.map((c, i) => (
-          <div
-            key={c.index}
-            className={`px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold border ${
-              recallMarks[i]
-                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900'
-                : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900'
-            }`}
-          >
-            {c.num}
-            {c.peg && <span className="ml-1 font-sans font-normal opacity-80">{c.peg.zhWord}</span>}
-          </div>
-        ))}
-      </div>
+      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5 text-center">
+        <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-indigo-100 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400">
+          <Sparkles className="w-7 h-7" />
+        </div>
+        <div>
+          <h3 className="text-xl font-bold">
+            盲测完成：{accuracy}% 正确（{correctChunks}/{chunks.length} 段）
+          </h3>
+          <p className="text-xs text-slate-500 mt-1">
+            共 {digits.length} 位数字 · 编故事记忆耗时 {memorizeElapsedSec} 秒
+          </p>
+        </div>
 
-      <div className="flex flex-wrap justify-center gap-2 pt-2">
-        {missedChunks.length > 0 && (
+        <div className="flex flex-wrap justify-center gap-1.5">
+          {chunks.map((c, i) => (
+            <div
+              key={c.index}
+              className={`px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold border ${
+                recallMarks[i]
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900'
+                  : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900'
+              }`}
+            >
+              {c.num}
+              {c.peg && <span className="ml-1 font-sans font-normal opacity-80">{c.peg.zhWord}</span>}
+            </div>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap justify-center gap-2 pt-2">
+          {missedChunks.length > 0 && (
+            <button
+              type="button"
+              onClick={() => flagPegsWeak(missedChunks.map((c) => c.num))}
+              className="inline-flex items-center gap-1.5 px-4 py-3 rounded-2xl bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 cursor-pointer"
+            >
+              <Flag className="w-4 h-4" /> 把 {missedChunks.length} 个卡壳桩加入弱桩
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => flagPegsWeak(missedChunks.map((c) => c.num))}
-            className="inline-flex items-center gap-1.5 px-4 py-3 rounded-2xl bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 cursor-pointer"
+            onClick={startMemorize}
+            className="inline-flex items-center gap-1.5 px-5 py-3 rounded-2xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 cursor-pointer"
           >
-            <Flag className="w-4 h-4" /> 把 {missedChunks.length} 个卡壳桩加入弱桩
+            <RefreshCw className="w-4 h-4" /> 自由模式再挑战一串
           </button>
-        )}
-        <button
-          type="button"
-          onClick={startMemorize}
-          className="inline-flex items-center gap-1.5 px-5 py-3 rounded-2xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 cursor-pointer"
-        >
-          <RefreshCw className="w-4 h-4" /> 再挑战一串
-        </button>
-        <button
-          type="button"
-          onClick={() => setPhase('setup')}
-          className="px-4 py-3 rounded-2xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold cursor-pointer"
-        >
-          修改配置
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveQuest(null);
+              setPhase('setup');
+            }}
+            className="px-4 py-3 rounded-2xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold cursor-pointer"
+          >
+            修改配置
+          </button>
+        </div>
       </div>
     </div>
   );

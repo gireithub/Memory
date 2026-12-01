@@ -4,8 +4,11 @@ import {
   Cloud,
   CloudDownload,
   CloudUpload,
+  History,
   Moon,
   RefreshCw,
+  RotateCcw,
+  ShieldCheck,
   Smartphone,
   Sparkles,
   Sun,
@@ -17,17 +20,24 @@ import {
   applyPwaUpdate,
   checkForPwaUpdate,
   getAppBuildTime,
+  getAppVersion,
   getPwaUpdateState,
   subscribePwaUpdate,
 } from '../../core/pwaUpdater';
 import { listEnglishVoices, speakEnglishWord, type VoiceOption } from '../../core/tts';
-import type { MergeSummary } from '../../types/peg';
+import type { BackupSnapshotMeta, MergeSummary } from '../../types/peg';
 
 function formatBuildTime(iso: string): string {
   if (!iso) return '本地开发版本';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString();
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
 export const SettingsView: React.FC = () => {
@@ -38,9 +48,13 @@ export const SettingsView: React.FC = () => {
     lastSyncedAt,
     localBridge,
     autoSaveState,
+    macBackups,
+    localSnapshots,
     updateSettings,
     syncWithMacICloud,
     retryAutoSave,
+    refreshBackups,
+    restoreFromBackup,
     importSyncFile,
     exportSyncFile,
     resetAllProgress,
@@ -48,6 +62,7 @@ export const SettingsView: React.FC = () => {
   } = useApp();
 
   const pwaState = useSyncExternalStore(subscribePwaUpdate, getPwaUpdateState);
+  const appVersion = getAppVersion();
   const buildTimeLabel = formatBuildTime(getAppBuildTime());
 
   const [voices, setVoices] = useState<VoiceOption[]>([]);
@@ -55,6 +70,13 @@ export const SettingsView: React.FC = () => {
   const [syncing, setSyncing] = useState(false);
   const [lastMerge, setLastMerge] = useState<MergeSummary | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmRestoreKey, setConfirmRestoreKey] = useState<string | null>(null);
+  const [restoringKey, setRestoringKey] = useState<string | null>(null);
+  const [loadingBackups, setLoadingBackups] = useState(false);
+
+  useEffect(() => {
+    void refreshBackups();
+  }, [refreshBackups]);
 
   useEffect(() => {
     setSyncPathInput(settings.icloudSyncPath);
@@ -119,6 +141,32 @@ export const SettingsView: React.FC = () => {
       toast(err instanceof Error ? err.message : '检查更新失败，请确认网络已连接', 'error');
     }
   };
+
+  const handleRefreshBackups = async () => {
+    setLoadingBackups(true);
+    try {
+      await refreshBackups();
+    } finally {
+      setLoadingBackups(false);
+    }
+  };
+
+  const handleConfirmRestore = async (snap: BackupSnapshotMeta) => {
+    const key = `${snap.source}:${snap.id}`;
+    setRestoringKey(key);
+    try {
+      await restoreFromBackup(snap.source, snap.id);
+      setConfirmRestoreKey(null);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '恢复备份失败', 'error');
+    } finally {
+      setRestoringKey(null);
+    }
+  };
+
+  const allBackups: BackupSnapshotMeta[] = [...macBackups, ...localSnapshots].sort(
+    (a, b) => b.savedAt - a.savedAt
+  );
 
   return (
     <div className="space-y-5">
@@ -277,6 +325,121 @@ export const SettingsView: React.FC = () => {
             3. 换设备刷卡前点「从 iCloud 导入并合并」，刷完点「导出保存到 iCloud」覆盖该目录下的 <code className="font-mono">sync.json</code>，私有词库、进度、笔记、配图完整同步（均不上传 GitHub）。
           </p>
         </div>
+      </div>
+
+      {/* Sync Backup & Point-in-Time Restore Center */}
+      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="font-bold text-base">sync.json 自动备份与历史版本恢复</h3>
+              <p className="text-xs text-slate-500">
+                {localBridge.available
+                  ? 'Mac 端自动在 backups/ 保留近 30 天每日快照 + 当天近 5 次快照；回滚前自动备份当前状态'
+                  : '本机自动保留近 14 天每日快照，也可点上方导入按钮从 iCloud backups/ 恢复任意日期文件'}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={loadingBackups}
+            onClick={handleRefreshBackups}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:border-indigo-400 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingBackups ? 'animate-spin' : ''}`} />
+            刷新列表
+          </button>
+        </div>
+
+        {allBackups.length === 0 ? (
+          <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/50 p-4 text-xs text-slate-500 flex items-center gap-2">
+            <History className="w-4 h-4 text-slate-400 shrink-0" />
+            <span>暂无历史备份快照，完成一次刷卡或同步后会自动生成完好备份。</span>
+          </div>
+        ) : (
+          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+            {allBackups.map((snap) => {
+              const key = `${snap.source}:${snap.id}`;
+              const isConfirming = confirmRestoreKey === key;
+              const isRestoring = restoringKey === key;
+              const kindLabel =
+                snap.kind === 'daily'
+                  ? '每日快照'
+                  : snap.kind === 'recent'
+                    ? '近期快照'
+                    : '回滚前快照';
+              return (
+                <div
+                  key={key}
+                  className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-mono text-xs font-bold">
+                        {new Date(snap.savedAt).toLocaleString()}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                          snap.kind === 'daily'
+                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                            : snap.kind === 'pre-restore'
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                              : 'bg-sky-100 text-sky-700 dark:bg-sky-950/70 dark:text-sky-300'
+                        }`}
+                      >
+                        {kindLabel}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-700 text-[10px] text-slate-600 dark:text-slate-300">
+                        {snap.source === 'mac-file' ? 'Mac backups/' : '本机快照'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2">
+                      <span>{snap.reviewLogsCount} 条复习</span>
+                      <span>· {snap.overridesCount} 条自定义</span>
+                      {snap.sessionsCount > 0 && <span>· {snap.sessionsCount} 轮热身/实战</span>}
+                      {snap.dailyNotesCount > 0 && <span>· {snap.dailyNotesCount} 篇笔记</span>}
+                      <span>· {snap.hasPegsMarkdown ? '含 110 桩词库' : '无词库'}</span>
+                      {snap.sizeBytes ? <span>· {formatBytes(snap.sizeBytes)}</span> : null}
+                    </div>
+                  </div>
+
+                  {isConfirming ? (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isRestoring}
+                        onClick={() => setConfirmRestoreKey(null)}
+                        className="px-2.5 py-1.5 rounded-xl text-xs bg-slate-200 dark:bg-slate-700 cursor-pointer"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRestoring}
+                        onClick={() => void handleConfirmRestore(snap)}
+                        className="px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        {isRestoring ? '恢复中…' : '确认回滚'}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRestoreKey(key)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 cursor-pointer shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" /> 恢复到此版本
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Learning & 21-day Plan Settings */}
@@ -458,9 +621,12 @@ export const SettingsView: React.FC = () => {
         <div className="space-y-1">
           <h4 className="text-sm font-bold flex items-center gap-1.5">
             <Sparkles className="w-4 h-4 text-indigo-500" /> 应用版本与离线更新
+            <span className="ml-1 px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300 font-mono text-[11px] font-bold">
+              {appVersion}
+            </span>
           </h4>
           <p className="text-xs text-slate-500">
-            当前构建：<span className="font-mono">{buildTimeLabel}</span>
+            构建时间：<span className="font-mono">{buildTimeLabel}</span>
           </p>
           <p className="text-[11px] text-slate-400">
             通过 GitHub 推送更新后约 1 分钟部署完成，iPhone 联网打开会自动检测，也可点此手动刷新。

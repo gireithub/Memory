@@ -77,14 +77,48 @@ print_github_links() {
 }
 
 assert_no_private_files_tracked() {
+  local tracked_backups
+  tracked_backups="$(git -c core.quotepath=false ls-files "backups/" 2>/dev/null || true)"
   if git -c core.quotepath=false ls-files --error-unmatch "数字桩.md" >/dev/null 2>&1 \
-    || git -c core.quotepath=false ls-files --error-unmatch "sync.json" >/dev/null 2>&1; then
-    echo "🛑 安全拦截：检测到隐私文件（数字桩.md 或 sync.json）处于 Git 跟踪/暂存状态，已中止操作！"
+    || git -c core.quotepath=false ls-files --error-unmatch "sync.json" >/dev/null 2>&1 \
+    || [ -n "$tracked_backups" ]; then
+    echo "🛑 安全拦截：检测到隐私文件（数字桩.md / sync.json / backups/）处于 Git 跟踪或暂存状态，已中止操作！"
     exit 1
   fi
 }
 
+bump_project_version() {
+  local level="${1:-patch}"
+  node -e '
+    const fs = require("fs");
+    const level = process.argv[1] || "patch";
+    const pkgPath = "package.json";
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    const parts = String(pkg.version || "0.2.0").split(".").map((n) => parseInt(n, 10) || 0);
+    while (parts.length < 3) parts.push(0);
+    if (level === "major") {
+      parts[0] += 1; parts[1] = 0; parts[2] = 0;
+    } else if (level === "minor") {
+      parts[1] += 1; parts[2] = 0;
+    } else {
+      parts[2] += 1;
+    }
+    const next = parts.join(".");
+    pkg.version = next;
+    fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+    if (fs.existsSync("package-lock.json")) {
+      const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+      lock.version = next;
+      if (lock.packages && lock.packages[""]) lock.packages[""].version = next;
+      fs.writeFileSync("package-lock.json", JSON.stringify(lock, null, 2) + "\n", "utf8");
+    }
+    process.stdout.write(next);
+  ' "$level"
+}
+
 sync_to_github() {
+  local bump_level="${1:-patch}"
+
   if ! command -v git >/dev/null 2>&1; then
     echo "❌ 未找到 git，请先安装 Git。"
     exit 1
@@ -132,6 +166,7 @@ sync_to_github() {
     exit 0
   fi
 
+  local bumped_version=""
   if [ -n "$status_output" ]; then
     echo "📝 检测到以下文件变更："
     printf '%s\n' "$status_output"
@@ -144,24 +179,35 @@ sync_to_github() {
       exit 1
     fi
 
-    echo "📦 正在暂存变更（数字桩.md、sync.json 等隐私/本地文件由 .gitignore 自动忽略）..."
+    if [ "$bump_level" != "none" ]; then
+      bumped_version="$(bump_project_version "$bump_level")"
+      echo "🏷️  自动递增版本号至：v${bumped_version}"
+    fi
+
+    echo "📦 正在暂存变更（数字桩.md、sync.json、backups/ 等隐私文件由 .gitignore 自动忽略）..."
     git add -A
     assert_no_private_files_tracked
 
     if ! git diff --cached --quiet; then
-      local staged_files file_count first_file second_file timestamp commit_msg
+      local staged_files file_count first_file second_file timestamp commit_msg version_tag
       staged_files="$(git -c core.quotepath=false diff --cached --name-only)"
       file_count="$(printf '%s\n' "$staged_files" | sed '/^$/d' | wc -l | tr -d ' ')"
       first_file="$(printf '%s\n' "$staged_files" | sed -n '1p')"
       second_file="$(printf '%s\n' "$staged_files" | sed -n '2p')"
       timestamp="$(date '+%Y-%m-%d %H:%M')"
 
-      if [ "$file_count" -eq 1 ]; then
-        commit_msg="chore: sync ${first_file} (${timestamp})"
-      elif [ "$file_count" -eq 2 ]; then
-        commit_msg="chore: sync ${first_file}, ${second_file} (${timestamp})"
+      if [ -n "$bumped_version" ]; then
+        version_tag="(v${bumped_version})"
       else
-        commit_msg="chore: sync ${first_file} 等 ${file_count} 个文件 (${timestamp})"
+        version_tag=""
+      fi
+
+      if [ "$file_count" -eq 1 ]; then
+        commit_msg="chore${version_tag}: sync ${first_file} (${timestamp})"
+      elif [ "$file_count" -eq 2 ]; then
+        commit_msg="chore${version_tag}: sync ${first_file}, ${second_file} (${timestamp})"
+      else
+        commit_msg="chore${version_tag}: sync ${first_file} 等 ${file_count} 个文件 (${timestamp})"
       fi
 
       echo "✍️  自动提交：${commit_msg}"
@@ -182,17 +228,22 @@ sync_to_github() {
   git push -u origin "$branch"
 
   echo ""
-  echo "✅ 已成功同步到 GitHub（分支：${branch}）！"
+  if [ -n "$bumped_version" ]; then
+    echo "✅ 已成功同步 v${bumped_version} 到 GitHub（分支：${branch}）！"
+  else
+    echo "✅ 已成功同步到 GitHub（分支：${branch}）！"
+  fi
   print_github_links "$origin_url"
 }
 
 show_usage() {
-  echo "用法：$(basename "$0") [1|start|2|sync]"
-  echo "  1 / start  启动本地开发服务并打开浏览器（默认）"
-  echo "  2 / sync   自动校验并同步项目代码与词库到 GitHub"
+  echo "用法：$(basename "$0") [1|start|2|sync] [patch|minor|major|none]"
+  echo "  1 / start          启动本地开发服务并打开浏览器（默认）"
+  echo "  2 / sync [level]   自动校验、递增版本号（默认 patch）并同步到 GitHub"
 }
 
 ACTION=""
+BUMP_LEVEL="patch"
 if [ $# -gt 0 ]; then
   case "$1" in
     1|start|dev)
@@ -200,6 +251,15 @@ if [ $# -gt 0 ]; then
       ;;
     2|sync|push|github)
       ACTION="2"
+      if [ $# -gt 1 ]; then
+        case "$2" in
+          patch|minor|major|none) BUMP_LEVEL="$2" ;;
+          *)
+            echo "❌ 无效版本号递增级别：$2（可选：patch / minor / major / none）"
+            exit 1
+            ;;
+        esac
+      fi
       ;;
     -h|--help)
       show_usage
@@ -216,7 +276,7 @@ elif [ -t 0 ]; then
   echo "  数字桩记忆训练系统 (Memory)"
   echo "=========================================="
   echo "  1) 启动项目（默认，直接回车）"
-  echo "  2) 同步到 GitHub（校验 + 自动提交推送）"
+  echo "  2) 同步到 GitHub（校验 + 自动升版本 + 推送）"
   echo "=========================================="
   printf "请选择 [1/2] (默认 1): "
   read -r choice || choice=""
@@ -237,5 +297,5 @@ fi
 if [ "$ACTION" = "1" ]; then
   start_project
 else
-  sync_to_github
+  sync_to_github "$BUMP_LEVEL"
 fi

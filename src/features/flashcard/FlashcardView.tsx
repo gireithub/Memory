@@ -10,8 +10,11 @@ import {
   Volume2,
 } from 'lucide-react';
 import { MajorCodeBadge } from '../../components/MajorCodeBadge';
+import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
 import { useApp } from '../../context/AppContext';
+import type { DailyQuestStage } from '../../core/dailyQuests';
 import {
+  computeMedian,
   computePegMastery,
   makeCardKey,
   normalizeFsrsCard,
@@ -20,7 +23,13 @@ import {
 } from '../../core/fsrsEngine';
 import { PEG_GROUPS } from '../../core/pegParser';
 import { speakEnglishWord } from '../../core/tts';
-import type { Direction, MergedPeg, RatingLevel, Track } from '../../types/peg';
+import type {
+  DailyQuestCompletion,
+  Direction,
+  MergedPeg,
+  RatingLevel,
+  Track,
+} from '../../types/peg';
 
 type ScopeMode = 'smart' | 'weak' | string; // 'smart' (due + new) | 'weak' | groupId ('0-9', '00-09', ...)
 type DirectionSelection = Direction | 'mixed';
@@ -74,11 +83,17 @@ export const FlashcardView: React.FC = () => {
     settings,
     trainIntent,
     recordReview,
+    completeDailyQuest,
+    launchNextDailyQuest,
+    setActiveTab,
     savePegOverride,
     setEditingPegNum,
     toast,
   } = useApp();
 
+  const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
+  const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
+  const [questMissedNums, setQuestMissedNums] = useState<string[]>([]);
   const [track, setTrack] = useState<Track>(settings.primaryTrack);
   const [dirMode, setDirMode] = useState<DirectionSelection>('forward');
   const [scope, setScope] = useState<ScopeMode>('smart');
@@ -91,6 +106,8 @@ export const FlashcardView: React.FC = () => {
 
   const cardShownAtRef = useRef<number>(performance.now());
   const handledIntentNonceRef = useRef<number>(0);
+  const questPassedRef = useRef<number>(0);
+  const questResponseTimesRef = useRef<number[]>([]);
 
   const buildQueue = useCallback(
     (
@@ -160,12 +177,46 @@ export const FlashcardView: React.FC = () => {
     [cards, pegs, reviewLogs, settings.dailyNewLimit, settings.targetResponseMs]
   );
 
+  const startQuestQueue = useCallback(
+    (stage: DailyQuestStage, overrideNums?: string[]) => {
+      const nums = overrideNums ?? stage.targetNums ?? [];
+      const dir: Direction = stage.direction ?? 'forward';
+      const byNum = new Map(pegs.map((p) => [p.num, p]));
+      const items: QueueItem[] = nums
+        .map((n) => byNum.get(n))
+        .filter((p): p is MergedPeg => Boolean(p))
+        .map((peg) => ({ peg, direction: dir }));
+
+      setActiveQuest(stage);
+      setQuestResult(null);
+      setQuestMissedNums([]);
+      questPassedRef.current = 0;
+      questResponseTimesRef.current = [];
+      setTrack(stage.track);
+      setDirMode(dir);
+      setScope(stage.groupId ?? 'smart');
+      setQueue(items);
+      setIndex(0);
+      setRevealed(false);
+      setSessionCount(0);
+      cardShownAtRef.current = performance.now();
+    },
+    [pegs]
+  );
+
   // Sync with launch intents from Dashboard / Heatmap
   useEffect(() => {
     if (trainIntent.subTab !== 'flashcard') return;
     if (trainIntent.nonce === handledIntentNonceRef.current && queue.length > 0) return;
 
     handledIntentNonceRef.current = trainIntent.nonce;
+    if (trainIntent.questStage && trainIntent.questStage.category === 'flashcard') {
+      startQuestQueue(trainIntent.questStage);
+      return;
+    }
+
+    setActiveQuest(null);
+    setQuestResult(null);
     const t = trainIntent.track ?? track;
     const d = trainIntent.direction ?? dirMode;
     const s = trainIntent.groupId ?? scope;
@@ -178,7 +229,7 @@ export const FlashcardView: React.FC = () => {
     setRevealed(false);
     setSessionCount(0);
     cardShownAtRef.current = performance.now();
-  }, [buildQueue, dirMode, queue.length, scope, track, trainIntent]);
+  }, [buildQueue, dirMode, queue.length, scope, startQuestQueue, track, trainIntent]);
 
   // Initial queue if empty on first mount
   useEffect(() => {
@@ -231,8 +282,26 @@ export const FlashcardView: React.FC = () => {
 
       setSessionCount((c) => c + 1);
 
-      // If rated Again (1), re-queue this card a few cards later in current session
-      if (rating === 1) {
+      if (activeQuest) {
+        if (rating >= 2) {
+          questPassedRef.current += 1;
+        } else {
+          setQuestMissedNums((prev) =>
+            prev.includes(currentItem.peg.num) ? prev : [...prev, currentItem.peg.num]
+          );
+        }
+        questResponseTimesRef.current.push(responseMs);
+        if (index + 1 >= queue.length) {
+          const medianMs = computeMedian(questResponseTimesRef.current);
+          const completion = await completeDailyQuest(activeQuest, {
+            totalItems: queue.length,
+            correctItems: questPassedRef.current,
+            medianMs,
+          });
+          setQuestResult(completion);
+        }
+      } else if (rating === 1) {
+        // Free mode: re-queue Again (1) card a few cards later in current session
         setQueue((prev) => {
           const copy = [...prev];
           const insertAt = Math.min(copy.length, index + 4);
@@ -244,10 +313,12 @@ export const FlashcardView: React.FC = () => {
       setIndex((i) => i + 1);
       setRevealed(false);
     },
-    [currentItem, index, recordReview, responseMs, revealed, track]
+    [activeQuest, completeDailyQuest, currentItem, index, queue.length, recordReview, responseMs, revealed, track]
   );
 
   const rebuildSession = (nextTrack: Track, nextDir: DirectionSelection, nextScope: ScopeMode) => {
+    setActiveQuest(null);
+    setQuestResult(null);
     setTrack(nextTrack);
     setDirMode(nextDir);
     setScope(nextScope);
@@ -303,6 +374,10 @@ export const FlashcardView: React.FC = () => {
 
   return (
     <div className="space-y-4">
+      {activeQuest && (
+        <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
+      )}
+
       {/* Compact filter controls */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="inline-flex rounded-xl bg-slate-200/70 dark:bg-slate-800/80 p-1">
@@ -364,35 +439,51 @@ export const FlashcardView: React.FC = () => {
 
       {/* Stage */}
       {finished || !livePeg || !currentItem ? (
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4">
-          <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
-            <CheckCircle2 className="w-8 h-8" />
+        activeQuest && sessionCount > 0 ? (
+          <QuestCompletionCard
+            stage={activeQuest}
+            completion={questResult}
+            mistakeCount={questMissedNums.length}
+            onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
+            onBackToHub={() => setActiveTab('dashboard')}
+            onRetryMistakes={
+              questMissedNums.length > 0
+                ? () => startQuestQueue(activeQuest, questMissedNums)
+                : undefined
+            }
+            onReplayStage={() => startQuestQueue(activeQuest)}
+          />
+        ) : (
+          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4">
+            <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
+              <CheckCircle2 className="w-8 h-8" />
+            </div>
+            <h3 className="text-xl font-bold">
+              {sessionCount > 0 ? '本轮 FSRS 复习已完成！' : '当前筛选范围暂无待复习卡片'}
+            </h3>
+            <p className="text-sm text-slate-500">
+              {sessionCount > 0
+                ? `本次共完成 ${sessionCount} 次回忆评分，调度已自动写入本地数据库。`
+                : '可切换下方分组继续新学，或前往「条件反射竞速」打磨反应速度。'}
+            </p>
+            <div className="flex flex-wrap justify-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => rebuildSession(track, dirMode, scope)}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" /> 再刷一轮当前范围
+              </button>
+              <button
+                type="button"
+                onClick={() => rebuildSession(track, dirMode, '0-9')}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+              >
+                从 0～9 分组开始
+              </button>
+            </div>
           </div>
-          <h3 className="text-xl font-bold">
-            {sessionCount > 0 ? '本轮 FSRS 复习已完成！' : '当前筛选范围暂无待复习卡片'}
-          </h3>
-          <p className="text-sm text-slate-500">
-            {sessionCount > 0
-              ? `本次共完成 ${sessionCount} 次回忆评分，调度已自动写入本地数据库。`
-              : '可切换下方分组继续新学，或前往「条件反射竞速」打磨反应速度。'}
-          </p>
-          <div className="flex flex-wrap justify-center gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => rebuildSession(track, dirMode, scope)}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" /> 再刷一轮当前范围
-            </button>
-            <button
-              type="button"
-              onClick={() => rebuildSession(track, dirMode, '0-9')}
-              className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
-            >
-              从 0～9 分组开始
-            </button>
-          </div>
-        </div>
+        )
       ) : (
         <div className="flex flex-col gap-3">
           {/* Progress & timer bar */}

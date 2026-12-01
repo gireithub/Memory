@@ -7,7 +7,14 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { applyReviewToCard, makeCardKey } from '../core/fsrsEngine';
+import { formatLocalDate } from '../core/curriculum';
+import {
+  computeQuestStars,
+  generateDailyQuests,
+  makeDailyQuestKey,
+  type DailyQuestStage,
+} from '../core/dailyQuests';
+import { applyReviewToCard, makeCardKey, replayLogsToCardStates } from '../core/fsrsEngine';
 import {
   mergePegsWithOverrides,
   parsePegsMarkdown,
@@ -17,28 +24,40 @@ import {
   clearAllProgress,
   createDefaultSettings,
   deleteOverride,
+  getLocalSnapshot,
   loadAllLocalData,
+  loadLocalSnapshots,
   replaceAllAfterMerge,
   saveCardAndLog,
+  saveDailyNote,
+  saveDailyQuest,
   saveLastSyncedAt,
+  saveLocalSnapshot,
   saveOverride,
   savePegsMarkdown,
   saveSettings,
+  saveStudySession,
 } from '../core/storage';
 import {
   buildSyncBundle,
   checkLocalBridgeStatus,
   exportFileForDevice,
+  fetchMacBackups,
   fetchPegsMdFromProject,
   isValidSyncBundle,
   mergeSyncBundles,
   pullFromMacICloud,
   pushToMacICloud,
+  restoreMacBackupFile,
+  snapshotRecordToMeta,
   writePegsMdToProject,
   type LocalBridgeStatus,
 } from '../core/syncEngine';
 import type {
+  BackupSnapshotMeta,
   CardKey,
+  DailyQuestCompletion,
+  DailyStudyNote,
   Direction,
   DrillMode,
   MergedPeg,
@@ -48,20 +67,22 @@ import type {
   RatingLevel,
   ReviewLogEvent,
   StoredCardState,
+  StudySessionEvent,
   SyncBundleV1,
   Track,
   UserSettings,
 } from '../types/peg';
 
-export type AppTab = 'dashboard' | 'train' | 'heatmap' | 'library' | 'settings';
+export type AppTab = 'dashboard' | 'train' | 'heatmap' | 'history' | 'library' | 'settings';
 export type TrainSubTab = 'warmup' | 'flashcard' | 'speed' | 'practice';
 
 export interface TrainLaunchIntent {
   subTab: TrainSubTab;
   track?: Track;
   direction?: Direction;
-  groupId?: string; // 'all' | 'due' | 'weak' | '0-9' | ...
+  groupId?: string;
   specificNums?: string[];
+  questStage?: DailyQuestStage;
   nonce: number;
 }
 
@@ -78,6 +99,11 @@ export interface AutoSaveState {
   errorMessage: string | null;
 }
 
+export interface CorruptedSyncInfo {
+  error: string;
+  latestBackup: BackupSnapshotMeta | null;
+}
+
 interface SyncStateSnapshot {
   deviceId: string;
   cards: Record<CardKey, StoredCardState>;
@@ -87,6 +113,9 @@ interface SyncStateSnapshot {
   localBridge: LocalBridgeStatus;
   rawMarkdown: string;
   pegsMarkdownUpdatedAt: number;
+  studySessions: StudySessionEvent[];
+  dailyNotes: Record<string, DailyStudyNote>;
+  dailyQuests: Record<string, DailyQuestCompletion>;
 }
 
 function cleanOverride(ov: PegOverride): PegOverride {
@@ -121,14 +150,23 @@ function bundlesEqualContent(a: SyncBundleV1, b: SyncBundleV1): boolean {
   for (let i = 0; i < a.reviewLogs.length; i += 1) {
     if (a.reviewLogs[i].id !== b.reviewLogs[i].id) return false;
   }
+  const aSessions = a.studySessions ?? [];
+  const bSessions = b.studySessions ?? [];
+  if (aSessions.length !== bSessions.length) return false;
+  for (let i = 0; i < aSessions.length; i += 1) {
+    if (aSessions[i].id !== bSessions[i].id) return false;
+  }
   return (
     JSON.stringify(a.overrides) === JSON.stringify(b.overrides) &&
+    JSON.stringify(a.dailyNotes ?? {}) === JSON.stringify(b.dailyNotes ?? {}) &&
+    JSON.stringify(a.dailyQuests ?? {}) === JSON.stringify(b.dailyQuests ?? {}) &&
     JSON.stringify(a.settings) === JSON.stringify(b.settings)
   );
 }
 
 const AUTO_SAVE_DEBOUNCE_MS = 1500;
 const FOCUS_PULL_COOLDOWN_MS = 5000;
+const LOCAL_SNAPSHOT_DEBOUNCE_MS = 2500;
 
 interface AppContextValue {
   ready: boolean;
@@ -140,15 +178,27 @@ interface AppContextValue {
   deviceId: string;
   cards: Record<CardKey, StoredCardState>;
   reviewLogs: ReviewLogEvent[];
+  studySessions: StudySessionEvent[];
+  dailyNotes: Record<string, DailyStudyNote>;
+  dailyQuests: Record<string, DailyQuestCompletion>;
   overrides: Record<string, PegOverride>;
   settings: UserSettings;
   lastSyncedAt: number | null;
   localBridge: LocalBridgeStatus;
   autoSaveState: AutoSaveState;
+  corruptedSyncInfo: CorruptedSyncInfo | null;
+  macBackups: BackupSnapshotMeta[];
+  localSnapshots: BackupSnapshotMeta[];
   activeTab: AppTab;
   setActiveTab: (tab: AppTab) => void;
   trainIntent: TrainLaunchIntent;
   launchTrain: (intent: Omit<TrainLaunchIntent, 'nonce'>) => void;
+  launchQuestStage: (stage: DailyQuestStage) => void;
+  launchNextDailyQuest: (track: Track, afterQuestId?: string) => boolean;
+  completeDailyQuest: (
+    stage: DailyQuestStage,
+    stats: { totalItems: number; correctItems: number; medianMs?: number | null }
+  ) => Promise<DailyQuestCompletion>;
   editingPegNum: string | null;
   setEditingPegNum: (num: string | null) => void;
   recordReview: (params: {
@@ -159,12 +209,23 @@ interface AppContextValue {
     responseMs: number;
     mode: DrillMode;
   }) => Promise<void>;
+  recordStudySession: (params: {
+    mode: 'warmup' | 'practice';
+    track?: Track;
+    durationMs: number;
+    totalItems: number;
+    correctItems: number;
+    detail: string;
+  }) => Promise<void>;
+  saveDailyStudyNote: (date: string, content: string) => Promise<void>;
   savePegOverride: (num: string, patch: Partial<Omit<PegOverride, 'num' | 'updatedAt'>>) => Promise<void>;
   resetPegOverride: (num: string) => Promise<void>;
   flagPegsWeak: (nums: string[]) => Promise<void>;
   updateSettings: (patch: Partial<Omit<UserSettings, 'updatedAt'>>) => Promise<void>;
   syncWithMacICloud: () => Promise<MergeSummary>;
   retryAutoSave: () => Promise<void>;
+  refreshBackups: () => Promise<void>;
+  restoreFromBackup: (source: 'mac-file' | 'browser-local', id: string) => Promise<void>;
   importSyncFile: (file: File) => Promise<MergeSummary>;
   importPegsMarkdownFile: (file: File) => Promise<number>;
   exportSyncFile: () => Promise<void>;
@@ -178,12 +239,29 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null);
 
+function buildBundleFromSnapshot(snap: SyncStateSnapshot): SyncBundleV1 {
+  return buildSyncBundle({
+    deviceId: snap.deviceId,
+    reviewLogs: snap.reviewLogs,
+    overrides: snap.overrides,
+    settings: snap.settings,
+    pegsMarkdown: snap.rawMarkdown || undefined,
+    pegsMarkdownUpdatedAt: snap.pegsMarkdownUpdatedAt || undefined,
+    studySessions: snap.studySessions,
+    dailyNotes: snap.dailyNotes,
+    dailyQuests: snap.dailyQuests,
+  });
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [ready, setReady] = useState(false);
   const [rawMarkdown, setRawMarkdown] = useState('');
   const [deviceId, setDeviceId] = useState('dev-init');
   const [cards, setCards] = useState<Record<CardKey, StoredCardState>>({});
   const [reviewLogs, setReviewLogs] = useState<ReviewLogEvent[]>([]);
+  const [studySessions, setStudySessions] = useState<StudySessionEvent[]>([]);
+  const [dailyNotes, setDailyNotes] = useState<Record<string, DailyStudyNote>>({});
+  const [dailyQuests, setDailyQuests] = useState<Record<string, DailyQuestCompletion>>({});
   const [overrides, setOverrides] = useState<Record<string, PegOverride>>({});
   const [settings, setSettings] = useState<UserSettings>(() => createDefaultSettings());
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
@@ -194,6 +272,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     mdSavedAt: null,
     errorMessage: null,
   });
+  const [corruptedSyncInfo, setCorruptedSyncInfo] = useState<CorruptedSyncInfo | null>(null);
+  const [macBackups, setMacBackups] = useState<BackupSnapshotMeta[]>([]);
+  const [localSnapshots, setLocalSnapshots] = useState<BackupSnapshotMeta[]>([]);
 
   const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
   const [trainIntent, setTrainIntent] = useState<TrainLaunchIntent>({
@@ -212,11 +293,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localBridge: { available: false },
     rawMarkdown: '',
     pegsMarkdownUpdatedAt: 0,
+    studySessions: [],
+    dailyNotes: {},
+    dailyQuests: {},
   });
 
   const syncInFlightRef = useRef<Promise<MergeSummary | null> | null>(null);
   const pendingAutoSaveRef = useRef(false);
   const debounceTimerRef = useRef<number | null>(null);
+  const localSnapshotTimerRef = useRef<number | null>(null);
   const lastKnownSyncMtimeRef = useRef<number | null>(null);
   const lastKnownPegsMdMtimeRef = useRef<number | null>(null);
   const lastFocusCheckRef = useRef(0);
@@ -233,6 +318,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3200);
+  }, []);
+
+  const refreshBackups = useCallback(async () => {
+    try {
+      const [localRecs, macList] = await Promise.all([
+        loadLocalSnapshots(),
+        stateRef.current.localBridge.available ? fetchMacBackups() : Promise.resolve([]),
+      ]);
+      setLocalSnapshots(localRecs.map(snapshotRecordToMeta));
+      setMacBackups(macList);
+    } catch {
+      // Ignore transient backup list errors
+    }
+  }, []);
+
+  const saveTodayLocalSnapshot = useCallback(async () => {
+    const snap = stateRef.current;
+    const hasAnyData =
+      snap.reviewLogs.length > 0 ||
+      snap.studySessions.length > 0 ||
+      Object.keys(snap.overrides).length > 0 ||
+      Object.keys(snap.dailyNotes).length > 0 ||
+      Boolean(snap.rawMarkdown);
+    if (!hasAnyData) return;
+
+    const now = Date.now();
+    const todayKey = `daily-${formatLocalDate(new Date(now))}`;
+    await saveLocalSnapshot({
+      id: todayKey,
+      kind: 'daily',
+      savedAt: now,
+      bundle: buildBundleFromSnapshot(snap),
+    });
+    const recs = await loadLocalSnapshots();
+    setLocalSnapshots(recs.map(snapshotRecordToMeta));
+  }, []);
+
+  const scheduleLocalDailySnapshot = useCallback(() => {
+    if (localSnapshotTimerRef.current !== null) {
+      window.clearTimeout(localSnapshotTimerRef.current);
+    }
+    localSnapshotTimerRef.current = window.setTimeout(() => {
+      localSnapshotTimerRef.current = null;
+      void saveTodayLocalSnapshot().catch(() => {});
+    }, LOCAL_SNAPSHOT_DEBOUNCE_MS);
+  }, [saveTodayLocalSnapshot]);
+
+  const savePreRestoreLocalSnapshot = useCallback(async () => {
+    const snap = stateRef.current;
+    const hasAnyData =
+      snap.reviewLogs.length > 0 ||
+      snap.studySessions.length > 0 ||
+      Object.keys(snap.overrides).length > 0 ||
+      Object.keys(snap.dailyNotes).length > 0 ||
+      Boolean(snap.rawMarkdown);
+    if (!hasAnyData) return;
+
+    const now = Date.now();
+    await saveLocalSnapshot({
+      id: `pre-restore-${now}`,
+      kind: 'pre-restore',
+      savedAt: now,
+      bundle: buildBundleFromSnapshot(snap),
+    });
   }, []);
 
   const refreshLocalBridge = useCallback(async (syncPath?: string) => {
@@ -262,16 +411,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         const remote = await pullFromMacICloud(syncPath);
 
-        // Re-read latest state after async pull so concurrent mutations are preserved
+        if (remote.corrupted) {
+          const latestMeta: BackupSnapshotMeta | null = remote.latestBackup
+            ? { ...remote.latestBackup, source: 'mac-file' }
+            : null;
+          setCorruptedSyncInfo({
+            error: remote.error || 'sync.json 已损坏',
+            latestBackup: latestMeta,
+          });
+          await refreshBackups();
+          throw new Error(remote.error || 'sync.json 文件损坏，请从备份恢复');
+        }
+
+        setCorruptedSyncInfo(null);
+
         const snapAfterPull = stateRef.current;
-        const localBundle = buildSyncBundle({
-          deviceId: snapAfterPull.deviceId,
-          reviewLogs: snapAfterPull.reviewLogs,
-          overrides: snapAfterPull.overrides,
-          settings: snapAfterPull.settings,
-          pegsMarkdown: snapAfterPull.rawMarkdown || undefined,
-          pegsMarkdownUpdatedAt: snapAfterPull.pegsMarkdownUpdatedAt || undefined,
-        });
+        const localBundle = buildBundleFromSnapshot(snapAfterPull);
 
         let finalBundle = localBundle;
         let summary: MergeSummary = {
@@ -280,6 +435,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           updatedOverrides: 0,
           settingsUpdated: false,
           pegsMarkdownUpdated: false,
+          addedSessions: 0,
+          updatedDailyNotes: 0,
           rebuiltCards: Object.keys(snapAfterPull.cards).length,
         };
 
@@ -317,23 +474,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           summary.addedLogs > 0 ||
           summary.updatedOverrides > 0 ||
           summary.settingsUpdated ||
-          Boolean(summary.pegsMarkdownUpdated);
+          Boolean(summary.pegsMarkdownUpdated) ||
+          (summary.addedSessions ?? 0) > 0 ||
+          (summary.updatedDailyNotes ?? 0) > 0 ||
+          (summary.updatedDailyQuests ?? 0) > 0;
 
         if (remoteBroughtChanges) {
-          // Merge one final time against current stateRef in case user rated a card during push
           const snapLatest = stateRef.current;
-          const latestLocal = buildSyncBundle({
-            deviceId: snapLatest.deviceId,
-            reviewLogs: snapLatest.reviewLogs,
-            overrides: snapLatest.overrides,
-            settings: snapLatest.settings,
-            pegsMarkdown: snapLatest.rawMarkdown || undefined,
-            pegsMarkdownUpdatedAt: snapLatest.pegsMarkdownUpdatedAt || undefined,
-          });
+          const latestLocal = buildBundleFromSnapshot(snapLatest);
           const safeMerged = mergeSyncBundles(latestLocal, finalBundle);
           const mergedMd = safeMerged.mergedBundle.pegsMarkdown ?? snapLatest.rawMarkdown;
           const mergedMdTs =
             safeMerged.mergedBundle.pegsMarkdownUpdatedAt ?? snapLatest.pegsMarkdownUpdatedAt;
+          const mergedSessions = safeMerged.mergedBundle.studySessions ?? [];
+          const mergedNotes = safeMerged.mergedBundle.dailyNotes ?? {};
+          const mergedQuests = safeMerged.mergedBundle.dailyQuests ?? {};
 
           await replaceAllAfterMerge({
             cards: safeMerged.rebuiltCards,
@@ -343,6 +498,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             syncedAt: now,
             pegsMarkdown: mergedMd || undefined,
             pegsMarkdownUpdatedAt: mergedMdTs || undefined,
+            studySessions: mergedSessions,
+            dailyNotes: mergedNotes,
+            dailyQuests: mergedQuests,
           });
 
           stateRef.current = {
@@ -353,12 +511,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             settings: safeMerged.mergedBundle.settings,
             rawMarkdown: mergedMd,
             pegsMarkdownUpdatedAt: mergedMdTs,
+            studySessions: mergedSessions,
+            dailyNotes: mergedNotes,
+            dailyQuests: mergedQuests,
           };
 
           setCards(safeMerged.rebuiltCards);
           setReviewLogs(safeMerged.mergedBundle.reviewLogs);
           setOverrides(safeMerged.mergedBundle.overrides);
           setSettings(safeMerged.mergedBundle.settings);
+          setStudySessions(mergedSessions);
+          setDailyNotes(mergedNotes);
+          setDailyQuests(mergedQuests);
           if (mergedMd !== snapLatest.rawMarkdown) {
             setRawMarkdown(mergedMd);
           }
@@ -374,6 +538,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           errorMessage: null,
         }));
 
+        if (shouldPush || options.reason === 'manual') {
+          void refreshBackups();
+        }
         if (options.reason === 'manual') {
           await refreshLocalBridge(finalBundle.settings.icloudSyncPath);
         }
@@ -422,10 +589,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncInFlightRef.current = task.catch(() => null);
       return task;
     },
-    [refreshLocalBridge, toast]
+    [refreshBackups, refreshLocalBridge, toast]
   );
 
   const scheduleAutoSave = useCallback(() => {
+    scheduleLocalDailySnapshot();
+
     const snap = stateRef.current;
     if (!snap.localBridge.available || snap.localBridge.pathError || !snap.settings.autoSaveEnabled) {
       return;
@@ -446,7 +615,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         void runMacSyncCycle({ reason: 'mutation' }).catch(() => {});
       }
     }, AUTO_SAVE_DEBOUNCE_MS);
-  }, [runMacSyncCycle]);
+  }, [runMacSyncCycle, scheduleLocalDailySnapshot]);
 
   const flushPendingAutoSave = useCallback(
     (keepalive = false) => {
@@ -468,7 +637,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [runMacSyncCycle]
   );
 
-  // Initial load from IndexedDB + Mac local bridge probe (load 数字桩.md before ready on Mac)
+  // Initial load from IndexedDB + Mac local bridge probe + startup auto-pull + backup listing
   useEffect(() => {
     let active = true;
     (async () => {
@@ -520,11 +689,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           localBridge: status,
           rawMarkdown: initialMd,
           pegsMarkdownUpdatedAt: initialMdTs,
+          studySessions: data.studySessions,
+          dailyNotes: data.dailyNotes,
+          dailyQuests: data.dailyQuests,
         };
 
         setDeviceId(data.deviceId);
         setCards(data.cards);
         setReviewLogs(data.reviewLogs);
+        setStudySessions(data.studySessions);
+        setDailyNotes(data.dailyNotes);
+        setDailyQuests(data.dailyQuests);
         setOverrides(data.overrides);
         setSettings(data.settings);
         setLastSyncedAt(data.lastSyncedAt);
@@ -532,10 +707,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setRawMarkdown(initialMd);
         setReady(true);
 
+        void saveTodayLocalSnapshot().catch(() => {});
+        void refreshBackups();
+
         if (status.available && !status.pathError && data.settings.autoSaveEnabled) {
           const hasLocalData =
             Boolean(initialMd) ||
             data.reviewLogs.length > 0 ||
+            data.studySessions.length > 0 ||
             Object.keys(data.overrides).length > 0;
           if (status.syncFileExists || hasLocalData) {
             void runMacSyncCycle({ reason: 'startup' }).catch(() => {});
@@ -556,9 +735,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       active = false;
     };
-  }, [runMacSyncCycle]);
+  }, [refreshBackups, runMacSyncCycle, saveTodayLocalSnapshot]);
 
-  // Refocus auto-pull (iCloud sync.json OR external edits to 数字桩.md) + hide/unload flush
+  // Refocus auto-pull + hide/unload flush
   useEffect(() => {
     const checkExternalFilesOnReturn = async () => {
       const snap = stateRef.current;
@@ -574,7 +753,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         stateRef.current = { ...stateRef.current, localBridge: status };
         setLocalBridge(status);
 
-        // 1. Check if 数字桩.md was modified externally in an editor
         if (
           status.available &&
           status.pegsMdExists &&
@@ -599,7 +777,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         }
 
-        // 2. Check if sync.json was updated externally (e.g., via iCloud Drive from iPhone)
         if (
           status.available &&
           !status.pathError &&
@@ -642,6 +819,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
       }
+      if (localSnapshotTimerRef.current !== null) {
+        window.clearTimeout(localSnapshotTimerRef.current);
+      }
     };
   }, [flushPendingAutoSave, runMacSyncCycle, scheduleAutoSave]);
 
@@ -666,6 +846,100 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setTrainIntent({ ...intent, nonce: Date.now() });
     setActiveTab('train');
   }, []);
+
+  const launchQuestStage = useCallback((stage: DailyQuestStage) => {
+    setTrainIntent({
+      subTab: stage.category,
+      track: stage.track,
+      direction: stage.direction,
+      groupId: stage.groupId,
+      specificNums: stage.targetNums,
+      questStage: stage,
+      nonce: Date.now(),
+    });
+    setActiveTab('train');
+  }, []);
+
+  const launchNextDailyQuest = useCallback(
+    (track: Track, afterQuestId?: string): boolean => {
+      const snap = stateRef.current;
+      const currentBase = snap.rawMarkdown.trim() ? parsePegsMarkdown(snap.rawMarkdown) : [];
+      const currentPegs = mergePegsWithOverrides(currentBase, snap.overrides);
+      const todayStr = formatLocalDate(new Date());
+      const stages = generateDailyQuests({
+        date: todayStr,
+        track,
+        pegs: currentPegs,
+        cards: snap.cards,
+        reviewLogs: snap.reviewLogs,
+        settings: snap.settings,
+        dailyQuests: snap.dailyQuests,
+      });
+
+      const isDone = (s: DailyQuestStage) =>
+        Boolean(snap.dailyQuests[makeDailyQuestKey(todayStr, track, s.id)]);
+
+      let candidate: DailyQuestStage | undefined;
+      if (afterQuestId) {
+        const curIdx = stages.findIndex((s) => s.id === afterQuestId);
+        if (curIdx >= 0) {
+          candidate = stages.slice(curIdx + 1).find((s) => !isDone(s));
+        }
+      }
+      if (!candidate) {
+        candidate = stages.find((s) => !isDone(s));
+      }
+
+      if (candidate) {
+        launchQuestStage(candidate);
+        return true;
+      }
+
+      setActiveTab('dashboard');
+      toast('🎉 今日全部闯关小关已完美通关！', 'success');
+      return false;
+    },
+    [launchQuestStage, toast]
+  );
+
+  const completeDailyQuest = useCallback(
+    async (
+      stage: DailyQuestStage,
+      stats: { totalItems: number; correctItems: number; medianMs?: number | null }
+    ): Promise<DailyQuestCompletion> => {
+      const snap = stateRef.current;
+      const now = Date.now();
+      const date = formatLocalDate(new Date(now));
+      const accuracy =
+        stats.totalItems > 0 ? Math.round((stats.correctItems / stats.totalItems) * 100) : 100;
+      const stars = computeQuestStars(accuracy, stats.medianMs, snap.settings.targetResponseMs);
+      const key = makeDailyQuestKey(date, stage.track, stage.id);
+
+      const record: DailyQuestCompletion = {
+        key,
+        date,
+        track: stage.track,
+        questId: stage.id,
+        mode: stage.category,
+        title: stage.title,
+        completedAt: now,
+        totalItems: stats.totalItems,
+        correctItems: stats.correctItems,
+        accuracy,
+        medianMs: stats.medianMs ?? null,
+        stars,
+      };
+
+      const nextQuests = { ...snap.dailyQuests, [key]: record };
+      stateRef.current = { ...snap, dailyQuests: nextQuests };
+      setDailyQuests(nextQuests);
+
+      await saveDailyQuest(record);
+      scheduleAutoSave();
+      return record;
+    },
+    [scheduleAutoSave]
+  );
 
   const autoWriteMarkdownIfNeeded = useCallback(
     async (
@@ -743,6 +1017,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setReviewLogs(nextLogs);
 
       await saveCardAndLog(updatedCard, log);
+      scheduleAutoSave();
+    },
+    [scheduleAutoSave]
+  );
+
+  const recordStudySession = useCallback(
+    async (params: {
+      mode: 'warmup' | 'practice';
+      track?: Track;
+      durationMs: number;
+      totalItems: number;
+      correctItems: number;
+      detail: string;
+    }) => {
+      const snap = stateRef.current;
+      const ts = Date.now();
+      const session: StudySessionEvent = {
+        id: `${snap.deviceId}-sess-${ts}-${Math.random().toString(36).slice(2, 6)}`,
+        mode: params.mode,
+        track: params.track,
+        ts,
+        durationMs: Math.max(1000, Math.round(params.durationMs)),
+        totalItems: params.totalItems,
+        correctItems: params.correctItems,
+        detail: params.detail,
+      };
+
+      const nextSessions = [...snap.studySessions, session];
+      stateRef.current = { ...snap, studySessions: nextSessions };
+      setStudySessions(nextSessions);
+
+      await saveStudySession(session);
+      scheduleAutoSave();
+    },
+    [scheduleAutoSave]
+  );
+
+  const saveDailyStudyNote = useCallback(
+    async (date: string, content: string) => {
+      const snap = stateRef.current;
+      const note: DailyStudyNote = {
+        date,
+        content: content.trim(),
+        updatedAt: Date.now(),
+      };
+      const nextNotes = { ...snap.dailyNotes, [date]: note };
+      stateRef.current = { ...snap, dailyNotes: nextNotes };
+      setDailyNotes(nextNotes);
+
+      await saveDailyNote(note);
       scheduleAutoSave();
     },
     [scheduleAutoSave]
@@ -870,6 +1194,107 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await runMacSyncCycle({ reason: 'mutation' });
   }, [runMacSyncCycle]);
 
+  const applyRestoredBundle = useCallback(
+    async (bundle: SyncBundleV1, label: string, mtimeMs?: number) => {
+      const rebuiltCards = replayLogsToCardStates(bundle.reviewLogs);
+      const now = Date.now();
+      const restoredSettings: UserSettings = {
+        ...createDefaultSettings(),
+        ...bundle.settings,
+        autoSaveEnabled: bundle.settings.autoSaveEnabled ?? stateRef.current.settings.autoSaveEnabled ?? true,
+      };
+      const restoredMd = bundle.pegsMarkdown ?? stateRef.current.rawMarkdown;
+      const restoredMdTs = bundle.pegsMarkdownUpdatedAt ?? (restoredMd ? now : 0);
+      const restoredSessions = bundle.studySessions ?? [];
+      const restoredNotes = bundle.dailyNotes ?? {};
+      const restoredQuests = bundle.dailyQuests ?? {};
+
+      await replaceAllAfterMerge({
+        cards: rebuiltCards,
+        reviewLogs: bundle.reviewLogs,
+        overrides: bundle.overrides,
+        settings: restoredSettings,
+        syncedAt: now,
+        pegsMarkdown: restoredMd || undefined,
+        pegsMarkdownUpdatedAt: restoredMdTs || undefined,
+        studySessions: restoredSessions,
+        dailyNotes: restoredNotes,
+        dailyQuests: restoredQuests,
+      });
+
+      stateRef.current = {
+        ...stateRef.current,
+        cards: rebuiltCards,
+        reviewLogs: bundle.reviewLogs,
+        overrides: bundle.overrides,
+        settings: restoredSettings,
+        rawMarkdown: restoredMd,
+        pegsMarkdownUpdatedAt: restoredMdTs,
+        studySessions: restoredSessions,
+        dailyNotes: restoredNotes,
+        dailyQuests: restoredQuests,
+      };
+
+      if (mtimeMs) {
+        lastKnownSyncMtimeRef.current = mtimeMs;
+      }
+
+      setCards(rebuiltCards);
+      setReviewLogs(bundle.reviewLogs);
+      setOverrides(bundle.overrides);
+      setSettings(restoredSettings);
+      setStudySessions(restoredSessions);
+      setDailyNotes(restoredNotes);
+      setDailyQuests(restoredQuests);
+      setRawMarkdown(restoredMd);
+      setLastSyncedAt(now);
+      setCorruptedSyncInfo(null);
+      setAutoSaveState((prev) => ({
+        ...prev,
+        status: 'saved',
+        lastSavedAt: now,
+        errorMessage: null,
+      }));
+
+      await refreshBackups();
+      toast(`已成功恢复到备份版本（${label}），共恢复 ${bundle.reviewLogs.length} 条复习记录`, 'success');
+    },
+    [refreshBackups, toast]
+  );
+
+  const restoreFromBackup = useCallback(
+    async (source: 'mac-file' | 'browser-local', id: string) => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      pendingAutoSaveRef.current = false;
+      if (syncInFlightRef.current) {
+        await syncInFlightRef.current;
+      }
+
+      // Always save a safety snapshot of current browser state before rolling back
+      await savePreRestoreLocalSnapshot();
+
+      if (source === 'mac-file') {
+        const res = await restoreMacBackupFile(id, stateRef.current.settings.icloudSyncPath);
+        await applyRestoredBundle(res.bundle, id, res.mtimeMs);
+      } else {
+        const rec = await getLocalSnapshot(id);
+        if (!rec || !isValidSyncBundle(rec.bundle)) {
+          throw new Error('选中的本机快照不存在或已失效');
+        }
+        let mtimeMs: number | undefined;
+        if (stateRef.current.localBridge.available && !stateRef.current.localBridge.pathError) {
+          const pushed = await pushToMacICloud(rec.bundle, stateRef.current.settings.icloudSyncPath);
+          mtimeMs = pushed.mtimeMs;
+        }
+        await applyRestoredBundle(rec.bundle, id, mtimeMs);
+      }
+    },
+    [applyRestoredBundle, savePreRestoreLocalSnapshot]
+  );
+
   const importSyncFile = useCallback(
     async (file: File): Promise<MergeSummary> => {
       const text = await file.text();
@@ -878,19 +1303,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error('文件不是有效的数字桩同步包（sync.json）');
       }
 
+      await savePreRestoreLocalSnapshot();
+
       const snap = stateRef.current;
-      const localBundle = buildSyncBundle({
-        deviceId: snap.deviceId,
-        reviewLogs: snap.reviewLogs,
-        overrides: snap.overrides,
-        settings: snap.settings,
-        pegsMarkdown: snap.rawMarkdown || undefined,
-        pegsMarkdownUpdatedAt: snap.pegsMarkdownUpdatedAt || undefined,
-      });
+      const localBundle = buildBundleFromSnapshot(snap);
       const merged = mergeSyncBundles(localBundle, parsed);
       const now = Date.now();
       const mergedMd = merged.mergedBundle.pegsMarkdown ?? snap.rawMarkdown;
       const mergedMdTs = merged.mergedBundle.pegsMarkdownUpdatedAt ?? snap.pegsMarkdownUpdatedAt;
+      const mergedSessions = merged.mergedBundle.studySessions ?? [];
+      const mergedNotes = merged.mergedBundle.dailyNotes ?? {};
+      const mergedQuests = merged.mergedBundle.dailyQuests ?? {};
 
       await replaceAllAfterMerge({
         cards: merged.rebuiltCards,
@@ -900,6 +1323,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         syncedAt: now,
         pegsMarkdown: mergedMd || undefined,
         pegsMarkdownUpdatedAt: mergedMdTs || undefined,
+        studySessions: mergedSessions,
+        dailyNotes: mergedNotes,
+        dailyQuests: mergedQuests,
       });
 
       stateRef.current = {
@@ -910,12 +1336,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         settings: merged.mergedBundle.settings,
         rawMarkdown: mergedMd,
         pegsMarkdownUpdatedAt: mergedMdTs,
+        studySessions: mergedSessions,
+        dailyNotes: mergedNotes,
+        dailyQuests: mergedQuests,
       };
 
       setCards(merged.rebuiltCards);
       setReviewLogs(merged.mergedBundle.reviewLogs);
       setOverrides(merged.mergedBundle.overrides);
       setSettings(merged.mergedBundle.settings);
+      setStudySessions(mergedSessions);
+      setDailyNotes(mergedNotes);
+      setDailyQuests(mergedQuests);
       setLastSyncedAt(now);
       if (mergedMd !== snap.rawMarkdown) {
         setRawMarkdown(mergedMd);
@@ -933,9 +1365,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
       }
       scheduleAutoSave();
+      void refreshBackups();
       return merged.summary;
     },
-    [scheduleAutoSave, toast]
+    [refreshBackups, savePreRestoreLocalSnapshot, scheduleAutoSave, toast]
   );
 
   const importPegsMarkdownFile = useCallback(
@@ -965,26 +1398,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const exportSyncFile = useCallback(async () => {
     const snap = stateRef.current;
-    const bundle = buildSyncBundle({
-      deviceId: snap.deviceId,
-      reviewLogs: snap.reviewLogs,
-      overrides: snap.overrides,
-      settings: snap.settings,
-      pegsMarkdown: snap.rawMarkdown || undefined,
-      pegsMarkdownUpdatedAt: snap.pegsMarkdownUpdatedAt || undefined,
-    });
+    const bundle = buildBundleFromSnapshot(snap);
     const json = JSON.stringify(bundle, null, 2);
     const mode = await exportFileForDevice('sync.json', json, 'application/json');
     const now = Date.now();
     setLastSyncedAt(now);
     await saveLastSyncedAt(now);
+    void saveTodayLocalSnapshot().catch(() => {});
     toast(
       mode === 'shared'
         ? '已调起系统分享，请选择「存储到文件 → iCloud 云盘 → 文稿 → Code → Memory」覆盖 sync.json'
         : '已导出 sync.json，请存入 Memory 文件夹覆盖 sync.json',
       'success'
     );
-  }, [toast]);
+  }, [saveTodayLocalSnapshot, toast]);
 
   const exportUpdatedMarkdown = useCallback(async () => {
     if (!rawMarkdown) {
@@ -1018,16 +1445,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [pegs, rawMarkdown, scheduleAutoSave, toast]);
 
   const resetAllProgress = useCallback(async () => {
+    await savePreRestoreLocalSnapshot();
     await clearAllProgress();
     stateRef.current = {
       ...stateRef.current,
       cards: {},
       reviewLogs: [],
+      studySessions: [],
+      dailyQuests: {},
     };
     setCards({});
     setReviewLogs([]);
-    toast('已清空全部学习进度与复习记录（保留个人笔记与自定义桩）', 'info');
-  }, [toast]);
+    setStudySessions([]);
+    setDailyQuests({});
+    void refreshBackups();
+    toast('已清空全部学习进度与复习记录（保留个人笔记与自定义桩；已自动留存恢复快照）', 'info');
+  }, [refreshBackups, savePreRestoreLocalSnapshot, toast]);
 
   const value: AppContextValue = {
     ready,
@@ -1039,24 +1472,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     deviceId,
     cards,
     reviewLogs,
+    studySessions,
+    dailyNotes,
+    dailyQuests,
     overrides,
     settings,
     lastSyncedAt,
     localBridge,
     autoSaveState,
+    corruptedSyncInfo,
+    macBackups,
+    localSnapshots,
     activeTab,
     setActiveTab,
     trainIntent,
     launchTrain,
+    launchQuestStage,
+    launchNextDailyQuest,
+    completeDailyQuest,
     editingPegNum,
     setEditingPegNum,
     recordReview,
+    recordStudySession,
+    saveDailyStudyNote,
     savePegOverride,
     resetPegOverride,
     flagPegsWeak,
     updateSettings,
     syncWithMacICloud,
     retryAutoSave,
+    refreshBackups,
+    restoreFromBackup,
     importSyncFile,
     importPegsMarkdownFile,
     exportSyncFile,

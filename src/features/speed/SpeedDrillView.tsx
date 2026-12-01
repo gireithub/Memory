@@ -1,11 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Flame, Play, RotateCcw, Trophy, X, Zap } from 'lucide-react';
 import { MajorCodeBadge } from '../../components/MajorCodeBadge';
+import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
 import { useApp } from '../../context/AppContext';
+import type { DailyQuestStage } from '../../core/dailyQuests';
 import { computeMedian, computePegMastery } from '../../core/fsrsEngine';
 import { PEG_GROUPS } from '../../core/pegParser';
 import { speakEnglishWord } from '../../core/tts';
-import type { Direction, MergedPeg, RatingLevel, Track } from '../../types/peg';
+import type {
+  DailyQuestCompletion,
+  Direction,
+  MergedPeg,
+  RatingLevel,
+  Track,
+} from '../../types/peg';
 
 interface SpeedResultItem {
   peg: MergedPeg;
@@ -14,8 +22,21 @@ interface SpeedResultItem {
 }
 
 export const SpeedDrillView: React.FC = () => {
-  const { pegs, cards, reviewLogs, settings, trainIntent, recordReview, flagPegsWeak } = useApp();
+  const {
+    pegs,
+    cards,
+    reviewLogs,
+    settings,
+    trainIntent,
+    recordReview,
+    flagPegsWeak,
+    completeDailyQuest,
+    launchNextDailyQuest,
+    setActiveTab,
+  } = useApp();
 
+  const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
+  const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
   const [track, setTrack] = useState<Track>(settings.primaryTrack);
   const [direction, setDirection] = useState<Direction>('forward');
   const [pool, setPool] = useState<string>('all'); // 'all' | 'weak' | groupId
@@ -48,7 +69,7 @@ export const SpeedDrillView: React.FC = () => {
     [direction, track]
   );
 
-  // Support deep launch from Heatmap "专项轰炸红橙慢桩"
+  // Support deep launch from Daily Quests or Heatmap "专项轰炸红橙慢桩"
   useEffect(() => {
     if (trainIntent.subTab !== 'speed' || trainIntent.nonce === handledNonceRef.current) return;
     handledNonceRef.current = trainIntent.nonce;
@@ -56,6 +77,20 @@ export const SpeedDrillView: React.FC = () => {
     const d = trainIntent.direction ?? direction;
     setTrack(t);
     setDirection(d);
+    if (trainIntent.questStage && trainIntent.questStage.category === 'speed') {
+      setActiveQuest(trainIntent.questStage);
+      setQuestResult(null);
+      const nums = trainIntent.questStage.targetNums ?? [];
+      const set = new Set(nums);
+      const selected = pegs.filter((p) => set.has(p.num));
+      if (selected.length > 0) {
+        startRound(selected, t, d);
+      }
+      return;
+    }
+
+    setActiveQuest(null);
+    setQuestResult(null);
     if (trainIntent.specificNums && trainIntent.specificNums.length > 0) {
       const set = new Set(trainIntent.specificNums);
       const selected = pegs.filter((p) => set.has(p.num));
@@ -133,12 +168,21 @@ export const SpeedDrillView: React.FC = () => {
 
       if (idx + 1 >= deck.length) {
         setPhase('summary');
+        if (activeQuest) {
+          const passedCount = nextResults.filter((r) => r.passed).length;
+          const medianMs = computeMedian(nextResults.map((r) => r.responseMs));
+          void completeDailyQuest(activeQuest, {
+            totalItems: nextResults.length,
+            correctItems: passedCount,
+            medianMs,
+          }).then((res) => setQuestResult(res));
+        }
       } else {
         setIdx((i) => i + 1);
         setRevealed(false);
       }
     },
-    [current, deck.length, direction, idx, phase, recordReview, responseMs, results, revealed, settings.targetResponseMs, track]
+    [activeQuest, completeDailyQuest, current, deck.length, direction, idx, phase, recordReview, responseMs, results, revealed, settings.targetResponseMs, track]
   );
 
   useEffect(() => {
@@ -299,8 +343,35 @@ export const SpeedDrillView: React.FC = () => {
   }
 
   if (phase === 'summary' && summaryStats) {
+    const failedPegs = results.filter((r) => !r.passed).map((r) => r.peg);
     return (
       <div className="space-y-4">
+        {activeQuest && (
+          <QuestCompletionCard
+            stage={activeQuest}
+            completion={questResult}
+            mistakeCount={failedPegs.length}
+            onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
+            onBackToHub={() => setActiveTab('dashboard')}
+            onRetryMistakes={
+              failedPegs.length > 0
+                ? () => {
+                    setQuestResult(null);
+                    startRound(failedPegs, activeQuest.track, activeQuest.direction ?? 'forward');
+                  }
+                : undefined
+            }
+            onReplayStage={() => {
+              const nums = new Set(activeQuest.targetNums ?? []);
+              const selected = pegs.filter((p) => nums.has(p.num));
+              if (selected.length > 0) {
+                setQuestResult(null);
+                startRound(selected, activeQuest.track, activeQuest.direction ?? 'forward');
+              }
+            }}
+          />
+        )}
+
         <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
@@ -429,6 +500,9 @@ export const SpeedDrillView: React.FC = () => {
 
   return (
     <div className="space-y-3">
+      {activeQuest && (
+        <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
+      )}
       <div className="flex items-center justify-between text-xs text-slate-500 px-1">
         <span className="font-semibold tabular-nums">
           竞速 {idx + 1} / {deck.length}
