@@ -297,6 +297,7 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
       track: stage.track,
       questId: stage.id,
       mode: stage.category,
+      ...(stage.direction ? { direction: stage.direction } : {}),
       title: stage.title,
       completedAt: now,
       totalItems,

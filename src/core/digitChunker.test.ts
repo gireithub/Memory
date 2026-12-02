@@ -12,6 +12,11 @@ describe('digitChunker', () => {
     expect(chunks.map((c) => c.num)).toEqual(['13', '80', '01', '38', '00', '9']);
   });
 
+  it('supports single-digit chunking when chunkSize is 1', () => {
+    const chunks = chunkDigitsToPegs('04792', new Map(), 1);
+    expect(chunks.map((c) => c.num)).toEqual(['0', '4', '7', '9', '2']);
+  });
+
   it('provides exactly 100 decimal digits of Pi', () => {
     expect(PI_DIGITS_100).toHaveLength(100);
     expect(PI_DIGITS_100.startsWith('14159265358979323846')).toBe(true);

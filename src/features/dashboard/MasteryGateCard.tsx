@@ -1,6 +1,10 @@
 import React from 'react';
 import { Award, CheckCircle2, Flame } from 'lucide-react';
-import { TrackSegmentedControl } from '../../components/TrackDirectionBar';
+import {
+  DirectionSegmentedControl,
+  TrackSegmentedControl,
+} from '../../components/TrackDirectionBar';
+import type { Direction, Track } from '../../types/peg';
 
 export interface MasteryGateStats {
   learnedCount: number;
@@ -12,8 +16,10 @@ export interface MasteryGateStats {
 }
 
 export interface MasteryGateCardProps {
-  inspectTrack: 'zh' | 'en';
-  onInspectTrackChange: (track: 'zh' | 'en') => void;
+  inspectTrack: Track;
+  onInspectTrackChange: (track: Track) => void;
+  inspectDirection: Direction;
+  onInspectDirectionChange: (direction: Direction) => void;
   targetResponseMs: number;
   stats: MasteryGateStats;
   onBombardWeak: () => void;
@@ -22,6 +28,8 @@ export interface MasteryGateCardProps {
 export const MasteryGateCard: React.FC<MasteryGateCardProps> = ({
   inspectTrack,
   onInspectTrackChange,
+  inspectDirection,
+  onInspectDirectionChange,
   targetResponseMs,
   stats,
   onBombardWeak,
@@ -45,12 +53,20 @@ export const MasteryGateCard: React.FC<MasteryGateCardProps> = ({
           )}
         </div>
 
-        <TrackSegmentedControl
-          value={inspectTrack}
-          onChange={onInspectTrackChange}
-          includeBoth={false}
-          size="sm"
-        />
+        <div className="flex flex-wrap items-center gap-1.5">
+          <TrackSegmentedControl
+            value={inspectTrack}
+            onChange={onInspectTrackChange}
+            includeBoth
+            size="sm"
+          />
+          <DirectionSegmentedControl
+            value={inspectDirection}
+            onChange={onInspectDirectionChange}
+            includeMixed={false}
+            size="sm"
+          />
+        </div>
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">

@@ -110,6 +110,7 @@ export const FlashcardView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
 
   const trainIntent = useUiStore((s) => s.trainIntent);
+  const hasNextDailyQuestInTrack = useUiStore((s) => s.hasNextDailyQuestInTrack);
   const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
   const launchTrain = useUiStore((s) => s.launchTrain);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
@@ -353,7 +354,38 @@ export const FlashcardView: React.FC = () => {
 
       if (nextScope !== 'smart') {
         const groupPegs = pegs.filter((p) => p.group === nextScope);
-        return groupPegs.map((peg, i) => ({ peg, direction: resolveDir(i) }));
+        const unseenGroup: QueueItem[] = [];
+        const learnedGroup: QueueItem[] = [];
+        groupPegs.forEach((peg, i) => {
+          const dir = resolveDir(i);
+          const m = computePegMastery(
+            peg.num,
+            nextTrack,
+            dir,
+            cards,
+            reviewLogs,
+            settings.targetResponseMs,
+            now,
+            peg.flaggedWeakTracks[nextTrack],
+            pegResetAt,
+            cardLogIndex,
+            progressResetAt,
+            settings.targetRetention
+          );
+          if (m.reps === 0) {
+            unseenGroup.push({ peg, direction: dir });
+          } else {
+            learnedGroup.push({ peg, direction: dir });
+          }
+        });
+        return [
+          ...buildTwoPhaseNewQueue(
+            unseenGroup,
+            5,
+            `group-new:${nextTrack}:${nextDir}:${nextScope}:${now}`
+          ),
+          ...learnedGroup,
+        ];
       }
 
       // Smart mode: Adaptive cognitive due priority + sibling soft burying + Backlog Protection + 2-phase new learning
@@ -818,6 +850,7 @@ export const FlashcardView: React.FC = () => {
             stage={activeQuest}
             completion={questResult}
             mistakeCount={questMissedNums.length}
+            hasNextStage={hasNextDailyQuestInTrack(activeQuest.track, activeQuest.id)}
             onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
             onBackToHub={() => setActiveTab('dashboard')}
             onRetryMistakes={

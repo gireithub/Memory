@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Eye, EyeOff, Flag, Play, RefreshCw, Sparkles, Undo2, X } from 'lucide-react';
+import { Check, Eye, EyeOff, Flag, PencilLine, Play, RefreshCw, Sparkles, Undo2, X } from 'lucide-react';
 import { MajorCodeBadge } from '../../components/MajorCodeBadge';
 import {
   QuestActiveBanner,
@@ -40,9 +40,11 @@ export const DigitPracticeView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
 
   const trainIntent = useUiStore((s) => s.trainIntent);
+  const hasNextDailyQuestInTrack = useUiStore((s) => s.hasNextDailyQuestInTrack);
   const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
+  const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
 
   const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
   const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
@@ -52,6 +54,7 @@ export const DigitPracticeView: React.FC = () => {
   const [customInput, setCustomInput] = useState<string>('13800138000');
   const [track, setTrack] = useState<Track>(settings.primaryTrack);
   const [digits, setDigits] = useState<string>(() => generateRandomDigits(12));
+  const [chunkSize, setChunkSize] = useState<1 | 2>(2);
 
   const [phase, setPhase] = useState<PracticePhase>('setup');
   const [showPegHints, setShowPegHints] = useState<boolean>(true);
@@ -85,7 +88,10 @@ export const DigitPracticeView: React.FC = () => {
       .map((p) => p.num);
   }, [cards, pegResetAt, pegs, progressResetAt, track]);
 
-  const chunks = useMemo(() => chunkDigitsToPegs(digits, pegMap), [digits, pegMap]);
+  const chunks = useMemo(
+    () => chunkDigitsToPegs(digits, pegMap, chunkSize),
+    [chunkSize, digits, pegMap]
+  );
 
   useEffect(() => {
     setMobileTrainingActive(phase === 'recall');
@@ -100,6 +106,7 @@ export const DigitPracticeView: React.FC = () => {
     setTrack(stage.track);
     setLength(raw.length);
     setDigits(raw);
+    setChunkSize(stage.practiceChunkSize ?? 2);
     setStoryNotes({});
     setRecallIdx(0);
     setChunkRevealed(false);
@@ -142,6 +149,7 @@ export const DigitPracticeView: React.FC = () => {
     }
     if (!raw) return;
     setDigits(raw);
+    setChunkSize(2);
     setStoryNotes({});
     setRecallIdx(0);
     setChunkRevealed(false);
@@ -228,6 +236,29 @@ export const DigitPracticeView: React.FC = () => {
   const currentRecallChunk = phase === 'recall' ? chunks[recallIdx] : undefined;
   const canUndoRecall = phase === 'recall' && recallIdx > 0 && recallMarks.length > 0;
 
+  const handleRevealChunk = useCallback(() => {
+    if (phase !== 'recall' || chunkRevealed || !currentRecallChunk) return;
+    setChunkRevealed(true);
+    if (
+      settings.ttsAutoPlay &&
+      (track === 'en' || track === 'both') &&
+      currentRecallChunk.peg
+    ) {
+      speakEnglishWord(currentRecallChunk.peg.enWord, {
+        rate: settings.ttsRate,
+        voiceName: settings.ttsVoiceName,
+      });
+    }
+  }, [
+    chunkRevealed,
+    currentRecallChunk,
+    phase,
+    settings.ttsAutoPlay,
+    settings.ttsRate,
+    settings.ttsVoiceName,
+    track,
+  ]);
+
   const handleUndoRecall = useCallback(() => {
     if (!canUndoRecall) return;
     setRecallIdx((i) => Math.max(0, i - 1));
@@ -239,7 +270,7 @@ export const DigitPracticeView: React.FC = () => {
     enabled: phase === 'recall' && Boolean(currentRecallChunk),
     revealed: chunkRevealed,
     finished: phase !== 'recall',
-    onReveal: () => setChunkRevealed(true),
+    onReveal: handleRevealChunk,
     onPass: () => markRecall(true),
     onFail: () => markRecall(false),
     onUndo: canUndoRecall ? handleUndoRecall : undefined,
@@ -251,12 +282,16 @@ export const DigitPracticeView: React.FC = () => {
               voiceName: settings.ttsVoiceName,
             })
         : undefined,
+    onEdit:
+      chunkRevealed && currentRecallChunk?.peg
+        ? () => setEditingPegNum(currentRecallChunk.peg!.num)
+        : undefined,
   });
 
   const cardTapProps = useCardTapZones({
     enabled: phase === 'recall' && Boolean(currentRecallChunk),
     revealed: chunkRevealed,
-    onReveal: () => setChunkRevealed(true),
+    onReveal: handleRevealChunk,
     onPass: () => markRecall(true),
     onFail: () => markRecall(false),
   });
@@ -558,7 +593,7 @@ export const DigitPracticeView: React.FC = () => {
           >
             <div
               data-no-back-tap="true"
-              className="shrink-0 h-11 px-3.5 pt-2 flex items-center justify-end"
+              className="shrink-0 h-11 px-3.5 pt-2 flex items-center justify-end gap-1"
             >
               {canUndoRecall && (
                 <button
@@ -573,6 +608,21 @@ export const DigitPracticeView: React.FC = () => {
                 >
                   <Undo2 className="w-4 h-4" />
                   <kbd className="desktop-kbd">Z</kbd>
+                </button>
+              )}
+              {chunkRevealed && current.peg && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setEditingPegNum(current.peg!.num);
+                  }}
+                  title="编辑桩词 / 笔记 / 配图 (快捷键 N)"
+                  aria-label="编辑当前数字桩"
+                  className="touch-btn shrink-0 inline-flex items-center gap-1 p-2 rounded-xl border border-transparent text-slate-400 hover:bg-slate-100 dark:hover:bg-[#1e293b] hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
+                >
+                  <PencilLine className="w-4 h-4" />
+                  <kbd className="desktop-kbd">N</kbd>
                 </button>
               )}
             </div>
@@ -655,7 +705,7 @@ export const DigitPracticeView: React.FC = () => {
           {!chunkRevealed ? (
             <button
               type="button"
-              onClick={() => setChunkRevealed(true)}
+              onClick={handleRevealChunk}
               className="touch-btn w-full h-[68px] px-4 rounded-2xl border border-indigo-600 bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
             >
               <span>揭晓本段数字核对</span>
@@ -702,6 +752,7 @@ export const DigitPracticeView: React.FC = () => {
           stage={activeQuest}
           completion={questResult}
           mistakeCount={missedChunks.length}
+          hasNextStage={hasNextDailyQuestInTrack(activeQuest.track, activeQuest.id)}
           onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
           onBackToHub={() => setActiveTab('dashboard')}
           onReplayStage={() => startQuestPractice(activeQuest)}

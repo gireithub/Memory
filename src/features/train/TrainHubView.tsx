@@ -22,10 +22,10 @@ const SUB_TABS: readonly {
   short: string;
   icon: React.FC<{ className?: string }>;
 }[] = [
-  { id: 'warmup', label: '① 规则热身', short: '热身', icon: BookOpen },
-  { id: 'flashcard', label: '② FSRS 闪卡', short: '闪卡', icon: Brain },
-  { id: 'speed', label: '③ 反射竞速', short: '竞速', icon: Zap },
-  { id: 'practice', label: '④ 数字串实战', short: '实战', icon: Hash },
+  { id: 'warmup', label: 'Major 规则', short: '规则', icon: BookOpen },
+  { id: 'flashcard', label: 'FSRS 闪卡', short: '闪卡', icon: Brain },
+  { id: 'speed', label: '反射竞速', short: '竞速', icon: Zap },
+  { id: 'practice', label: '数字串实战', short: '实战', icon: Hash },
 ];
 
 const TrainingStageFallback: React.FC = () => (
@@ -39,12 +39,19 @@ export const TrainHubView: React.FC = () => {
   const trainIntent = useUiStore((s) => s.trainIntent);
   const mobileTrainingActive = useUiStore((s) => s.mobileTrainingActive);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const launchTrain = useUiStore((s) => s.launchTrain);
 
   const [subTab, setSubTab] = useState<TrainSubTab>(trainIntent.subTab);
 
   useEffect(() => {
     setSubTab(trainIntent.subTab);
   }, [trainIntent.nonce, trainIntent.subTab]);
+
+  const handleSelectSubTab = (nextTab: TrainSubTab) => {
+    if (nextTab === subTab) return;
+    setSubTab(nextTab);
+    launchTrain({ subTab: nextTab });
+  };
 
   const activeMeta = SUB_TABS.find((t) => t.id === subTab) ?? SUB_TABS[1];
 
@@ -84,7 +91,7 @@ export const TrainHubView: React.FC = () => {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setSubTab(tab.id)}
+                onClick={() => handleSelectSubTab(tab.id)}
                 className={`touch-btn flex items-center justify-center gap-1 sm:gap-1.5 py-1.5 sm:py-2 px-1 sm:px-2 rounded-[10px] sm:rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer border ${
                   active
                     ? 'bg-white dark:bg-[#1e293b] text-indigo-600 dark:text-indigo-400 border-slate-200/90 dark:border-slate-700/80'

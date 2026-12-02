@@ -21,28 +21,28 @@ const CATEGORY_META: readonly {
 }[] = [
   {
     id: 'warmup',
-    label: '① 规则热身',
+    label: 'Major 规则热身',
     badgeCls:
       'text-sky-600 bg-sky-50 border-sky-200/70 dark:bg-sky-950/50 dark:text-sky-400 dark:border-sky-900/60',
     icon: BookOpen,
   },
   {
     id: 'flashcard',
-    label: '② FSRS 闪卡',
+    label: 'FSRS 闪卡',
     badgeCls:
       'text-indigo-600 bg-indigo-50 border-indigo-200/70 dark:bg-indigo-950/50 dark:text-indigo-400 dark:border-indigo-900/60',
     icon: Brain,
   },
   {
     id: 'speed',
-    label: '③ 反射竞速',
+    label: '反射竞速',
     badgeCls:
       'text-amber-600 bg-amber-50 border-amber-200/70 dark:bg-amber-950/50 dark:text-amber-400 dark:border-amber-900/60',
     icon: Zap,
   },
   {
     id: 'practice',
-    label: '④ 数字串实战',
+    label: '数字串实战',
     badgeCls:
       'text-emerald-600 bg-emerald-50 border-emerald-200/70 dark:bg-emerald-950/50 dark:text-emerald-400 dark:border-emerald-900/60',
     icon: Hash,

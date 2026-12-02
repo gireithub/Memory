@@ -65,9 +65,11 @@ function makeSynthetic110Pegs(): MergedPeg[] {
 describe('dailyQuests generator', () => {
   const pegs = makeSynthetic110Pegs();
 
-  it('schedules all 4 categories and every sub-type with 10 questions per stage on Day 1', () => {
+  it('omits warmup in zh/both and hides practice on Day 1 with 0 learned pegs, while en keeps 3 warmups', () => {
     const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01' };
-    const stages = generateDailyQuests({
+    const now = new Date(2026, 11, 1, 9, 0, 0).getTime();
+
+    const zhStages = generateDailyQuests({
       date: '2026-12-01',
       track: 'zh',
       pegs,
@@ -75,26 +77,260 @@ describe('dailyQuests generator', () => {
       reviewLogs: [],
       settings,
       dailyQuests: {},
-      now: new Date(2026, 11, 1, 9, 0, 0).getTime(),
+      now,
     });
+    expect(zhStages.filter((s) => s.category === 'warmup')).toHaveLength(0);
+    expect(zhStages.filter((s) => s.category === 'flashcard')).toHaveLength(2);
+    expect(zhStages.filter((s) => s.category === 'speed')).toHaveLength(2);
+    expect(zhStages.filter((s) => s.category === 'practice')).toHaveLength(0);
+    expect(zhStages).toHaveLength(4);
 
-    const warmups = stages.filter((s) => s.category === 'warmup');
-    const flashcards = stages.filter((s) => s.category === 'flashcard');
-    const speeds = stages.filter((s) => s.category === 'speed');
-    const practices = stages.filter((s) => s.category === 'practice');
+    const bothStages = generateDailyQuests({
+      date: '2026-12-01',
+      track: 'both',
+      pegs,
+      cards: {},
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+    expect(bothStages.filter((s) => s.category === 'warmup')).toHaveLength(0);
+    expect(bothStages.filter((s) => s.category === 'practice')).toHaveLength(0);
 
-    expect(warmups).toHaveLength(3);
-    expect(flashcards).toHaveLength(2); // new + fallback consolidation review
-    expect(speeds).toHaveLength(2); // forward + reverse
-    expect(practices).toHaveLength(2); // random 20-digit + pi 20-digit
-    expect(stages).toHaveLength(9);
+    const enStages = generateDailyQuests({
+      date: '2026-12-01',
+      track: 'en',
+      pegs,
+      cards: {},
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+    expect(enStages.filter((s) => s.category === 'warmup')).toHaveLength(3);
+    expect(enStages.filter((s) => s.category === 'flashcard')).toHaveLength(2);
+    expect(enStages.filter((s) => s.category === 'speed')).toHaveLength(2);
+    expect(enStages.filter((s) => s.category === 'practice')).toHaveLength(0);
+    expect(enStages).toHaveLength(7);
 
-    for (const s of stages) {
+    for (const s of enStages) {
       expect(s.questionCount).toBe(10);
     }
+  });
 
-    expect(practices[0].practiceDigits).toHaveLength(20);
-    expect(practices[1].practiceDigits).toHaveLength(20);
+  it('compacts en warmup from 3 stages to 1 pair-decode stage at >=30 learned pegs while preserving already-completed stages today', () => {
+    const now = new Date(2026, 11, 10, 9, 0, 0).getTime();
+    const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01' };
+    const cards: Record<CardKey, StoredCardState> = {};
+
+    const addLearned = (num: string) => {
+      const cardKey = makeCardKey(num, 'en', 'forward');
+      const card = createEmptyCard(new Date(now - 86_400_000));
+      card.due = new Date(now + 86_400_000 * 3);
+      cards[cardKey] = {
+        cardKey,
+        num,
+        track: 'en',
+        direction: 'forward',
+        card,
+        reps: 2,
+        lapses: 0,
+        recentMs: [1200],
+        lastReviewedAt: now - 86_400_000,
+      };
+    };
+
+    // 29 learned pegs -> still 3 warmups
+    for (let i = 0; i < 10; i += 1) addLearned(String(i));
+    for (let i = 0; i < 19; i += 1) addLearned(String(i).padStart(2, '0'));
+    const stagesAt29 = generateDailyQuests({
+      date: '2026-12-10',
+      track: 'en',
+      pegs,
+      cards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+    expect(stagesAt29.filter((s) => s.category === 'warmup').map((s) => s.id)).toEqual([
+      'warmup-d2s',
+      'warmup-s2d',
+      'warmup-pair',
+    ]);
+
+    // 30 learned pegs -> compacts to 1 stage ('warmup-pair')
+    addLearned('19');
+    const stagesAt30 = generateDailyQuests({
+      date: '2026-12-10',
+      track: 'en',
+      pegs,
+      cards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+    expect(stagesAt30.filter((s) => s.category === 'warmup').map((s) => s.id)).toEqual([
+      'warmup-pair',
+    ]);
+
+    // If warmup-d2s was already completed earlier today before crossing 30, preserve it
+    const d2sKey = makeDailyQuestKey('2026-12-10', 'en', 'warmup-d2s');
+    const stagesWithCompleted = generateDailyQuests({
+      date: '2026-12-10',
+      track: 'en',
+      pegs,
+      cards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {
+        [d2sKey]: {
+          key: d2sKey,
+          date: '2026-12-10',
+          track: 'en',
+          questId: 'warmup-d2s',
+          mode: 'warmup',
+          title: '热身 1：数字 → 辅音',
+          completedAt: now - 1000,
+          totalItems: 10,
+          correctItems: 10,
+          accuracy: 100,
+          stars: 3,
+        },
+      },
+      now,
+    });
+    expect(stagesWithCompleted.filter((s) => s.category === 'warmup').map((s) => s.id)).toEqual([
+      'warmup-d2s',
+      'warmup-pair',
+    ]);
+  });
+
+  it('progressively unlocks digit practice using only learned pegs and unlocks Pi at >=50 two-digit pegs', () => {
+    const now = new Date(2026, 11, 10, 9, 0, 0).getTime();
+    const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01' };
+    const cards: Record<CardKey, StoredCardState> = {};
+
+    const markLearned = (num: string) => {
+      const cardKey = makeCardKey(num, 'zh', 'forward');
+      const card = createEmptyCard(new Date(now - 86_400_000));
+      card.due = new Date(now + 86_400_000 * 3);
+      cards[cardKey] = {
+        cardKey,
+        num,
+        track: 'zh',
+        direction: 'forward',
+        card,
+        reps: 2,
+        lapses: 0,
+        recentMs: [1200],
+        lastReviewedAt: now - 86_400_000,
+      };
+    };
+
+    // 1) 6 learned single-digit pegs -> single-digit practice only
+    for (let i = 0; i < 6; i += 1) markLearned(String(i));
+    const singleStages = generateDailyQuests({
+      date: '2026-12-10',
+      track: 'zh',
+      pegs,
+      cards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    }).filter((s) => s.category === 'practice');
+    expect(singleStages).toHaveLength(1);
+    expect(singleStages[0].id).toBe('practice-random');
+    expect(singleStages[0].practiceChunkSize).toBe(1);
+    expect(singleStages[0].practiceDigits).toHaveLength(6);
+    for (const ch of singleStages[0].practiceDigits ?? '') {
+      expect(['0', '1', '2', '3', '4', '5']).toContain(ch);
+    }
+
+    // 2) 6 learned two-digit pegs -> short 12-digit practice using ONLY those 6 two-digit pegs
+    for (let i = 0; i < 6; i += 1) markLearned(String(i).padStart(2, '0'));
+    const shortTwoDigitStages = generateDailyQuests({
+      date: '2026-12-10',
+      track: 'zh',
+      pegs,
+      cards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    }).filter((s) => s.category === 'practice');
+    expect(shortTwoDigitStages).toHaveLength(1);
+    expect(shortTwoDigitStages[0].practiceChunkSize).toBe(2);
+    expect(shortTwoDigitStages[0].practiceDigits).toHaveLength(12);
+    expect(shortTwoDigitStages[0].questionCount).toBe(6);
+
+    // 3) 12 learned two-digit pegs -> full 20-digit random stage, Pi still locked
+    for (let i = 6; i < 12; i += 1) markLearned(String(i).padStart(2, '0'));
+    const fullRandomStages = generateDailyQuests({
+      date: '2026-12-10',
+      track: 'zh',
+      pegs,
+      cards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    }).filter((s) => s.category === 'practice');
+    expect(fullRandomStages.map((s) => s.id)).toEqual(['practice-random']);
+    expect(fullRandomStages[0].practiceDigits).toHaveLength(20);
+    expect(fullRandomStages[0].questionCount).toBe(10);
+
+    // 4) 50 learned two-digit pegs -> unlocks Pi 20-digit stage
+    for (let i = 12; i < 50; i += 1) markLearned(String(i).padStart(2, '0'));
+    const withPiStages = generateDailyQuests({
+      date: '2026-12-10',
+      track: 'zh',
+      pegs,
+      cards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    }).filter((s) => s.category === 'practice');
+    expect(withPiStages.map((s) => s.id)).toEqual(['practice-random', 'practice-pi']);
+    expect(withPiStages[1].practiceDigits).toHaveLength(20);
+    expect(withPiStages[1].practiceChunkSize).toBe(2);
+  });
+
+  it('preserves reverse direction when rebuilding completed due stages', () => {
+    const now = new Date(2026, 11, 10, 9, 0, 0).getTime();
+    const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01' };
+    const doneKey = makeDailyQuestKey('2026-12-10', 'zh', 'flashcard-due-1');
+    const stages = generateDailyQuests({
+      date: '2026-12-10',
+      track: 'zh',
+      pegs,
+      cards: {},
+      reviewLogs: [],
+      settings,
+      dailyQuests: {
+        [doneKey]: {
+          key: doneKey,
+          date: '2026-12-10',
+          track: 'zh',
+          questId: 'flashcard-due-1',
+          mode: 'flashcard',
+          direction: 'reverse',
+          title: '闪卡 · 反向巩固复习',
+          completedAt: now,
+          totalItems: 10,
+          correctItems: 10,
+          accuracy: 100,
+          stars: 3,
+        },
+      },
+      now,
+    });
+    const completedDue = stages.find((s) => s.id === 'flashcard-due-1');
+    expect(completedDue?.direction).toBe('reverse');
   });
 
   it('chunks large due review queues into 10-question stages and keeps completed stage IDs stable', () => {
@@ -380,6 +616,22 @@ describe('dailyQuests generator', () => {
     expect(resolveDefaultDailyQuestTrack('en', { zh: true, en: true, both: false })).toBe('both');
     expect(resolveDefaultDailyQuestTrack('en', { zh: true, en: true, both: true })).toBe('en');
     expect(resolveDefaultDailyQuestTrack('en', { zh: true, en: false, both: false })).toBe('en');
+
+    // startedByTrack prevents auto-rotating into unstarted secondary tracks
+    expect(
+      resolveDefaultDailyQuestTrack(
+        'zh',
+        { zh: true, en: false, both: false },
+        { zh: true, en: false, both: false }
+      )
+    ).toBe('zh');
+    expect(
+      resolveDefaultDailyQuestTrack(
+        'zh',
+        { zh: true, en: false, both: false },
+        { zh: true, en: true, both: false }
+      )
+    ).toBe('en');
   });
 
   it('checks track completion status while honoring progressResetAt', () => {

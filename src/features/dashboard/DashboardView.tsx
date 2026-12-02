@@ -3,19 +3,20 @@ import { Cloud, Loader2 } from 'lucide-react';
 import {
   formatLocalDate,
   getCurrentPlanDay,
-  PLAN_21_DAYS,
+  getPlan21Days,
   type CurriculumDay,
 } from '../../core/curriculum';
 import {
   generateDailyQuests,
   getValidDailyQuestCompletion,
+  hasTrackLearnedAnyPeg,
   isDailyQuestTrackAllDone,
   resolveDefaultDailyQuestTrack,
   type DailyQuestStage,
 } from '../../core/dailyQuests';
 import { computeMedian, computePegMastery } from '../../core/fsrsEngine';
 import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
-import type { Track } from '../../types/peg';
+import type { Direction, Track } from '../../types/peg';
 import { MasteryGateCard } from './MasteryGateCard';
 import { QuestBoard } from './QuestBoard';
 import { QuestHeroCard } from './QuestHeroCard';
@@ -38,19 +39,22 @@ export const DashboardView: React.FC = () => {
   const syncWithMacICloud = useSyncStore((s) => s.syncWithMacICloud);
   const syncWithGitHubGist = useSyncStore((s) => s.syncWithGitHubGist);
 
+  const selectedQuestTrack = useUiStore((s) => s.selectedQuestTrack);
+  const setSelectedQuestTrack = useUiStore((s) => s.setSelectedQuestTrack);
   const launchTrain = useUiStore((s) => s.launchTrain);
   const launchQuestStage = useUiStore((s) => s.launchQuestStage);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const toast = useUiStore((s) => s.toast);
 
-  const [manualQuestTrack, setManualQuestTrack] = useState<Track | null>(null);
-  const [manualInspectTrack, setManualInspectTrack] = useState<'zh' | 'en' | null>(null);
+  const [manualInspectTrack, setManualInspectTrack] = useState<Track | null>(null);
+  const [inspectDirection, setInspectDirection] = useState<Direction>('forward');
   const [showRoadmap, setShowRoadmap] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
   const todayStr = formatLocalDate(new Date());
+  const planDays = useMemo(() => getPlan21Days(settings.primaryTrack), [settings.primaryTrack]);
   const planDay = getCurrentPlanDay(settings.planStartDate);
-  const todayPlan = PLAN_21_DAYS[planDay - 1] ?? PLAN_21_DAYS[0];
+  const todayPlan = planDays[planDay - 1] ?? planDays[0];
 
   // Generate today's complete 10-question-per-stage quest list for all 3 tracks (O(1) via cardLogIndex)
   const stagesByTrack = useMemo<Record<Track, DailyQuestStage[]>>(() => {
@@ -99,15 +103,22 @@ export const DashboardView: React.FC = () => {
     [dailyQuests, progressResetAt, stagesByTrack, todayStr]
   );
 
-  const recommendedQuestTrack = useMemo(
-    () => resolveDefaultDailyQuestTrack(settings.primaryTrack, trackAllDone),
-    [settings.primaryTrack, trackAllDone]
+  const startedByTrack = useMemo<Record<Track, boolean>>(
+    () => ({
+      zh: hasTrackLearnedAnyPeg({ pegs, cards, track: 'zh', pegResetAt, progressResetAt }),
+      en: hasTrackLearnedAnyPeg({ pegs, cards, track: 'en', pegResetAt, progressResetAt }),
+      both: hasTrackLearnedAnyPeg({ pegs, cards, track: 'both', pegResetAt, progressResetAt }),
+    }),
+    [cards, pegResetAt, pegs, progressResetAt]
   );
 
-  const questTrack: Track = manualQuestTrack ?? recommendedQuestTrack;
-  const inspectTrack: 'zh' | 'en' =
-    manualInspectTrack ??
-    (questTrack === 'zh' || questTrack === 'en' ? questTrack : settings.primaryTrack);
+  const recommendedQuestTrack = useMemo(
+    () => resolveDefaultDailyQuestTrack(settings.primaryTrack, trackAllDone, startedByTrack),
+    [settings.primaryTrack, startedByTrack, trackAllDone]
+  );
+
+  const questTrack: Track = selectedQuestTrack ?? recommendedQuestTrack;
+  const inspectTrack: Track = manualInspectTrack ?? questTrack;
   const todayStages = stagesByTrack[questTrack];
 
   // Learned / unseen counts for the active questTrack using O(1) logIndex lookup
@@ -196,7 +207,7 @@ export const DashboardView: React.FC = () => {
       computePegMastery(
         p.num,
         inspectTrack,
-        'forward',
+        inspectDirection,
         cards,
         reviewLogs,
         settings.targetResponseMs,
@@ -220,7 +231,7 @@ export const DashboardView: React.FC = () => {
         !l.isContextFeedback &&
         !l.isRetry &&
         l.track === inspectTrack &&
-        l.direction === 'forward' &&
+        l.direction === inspectDirection &&
         (progressResetAt <= 0 || l.ts >= progressResetAt)
     );
     const recentTrackLogs = trackLogs.slice(-200);
@@ -250,6 +261,7 @@ export const DashboardView: React.FC = () => {
   }, [
     cardLogIndex,
     cards,
+    inspectDirection,
     inspectTrack,
     pegResetAt,
     pegs,
@@ -289,10 +301,8 @@ export const DashboardView: React.FC = () => {
   };
 
   const handleQuestTrackChange = (nextTrack: Track) => {
-    setManualQuestTrack(nextTrack);
-    if (nextTrack === 'zh' || nextTrack === 'en') {
-      setManualInspectTrack(nextTrack);
-    }
+    setSelectedQuestTrack(nextTrack);
+    setManualInspectTrack(nextTrack);
   };
 
   const secondaryTrack: Track = settings.primaryTrack === 'zh' ? 'en' : 'zh';
@@ -315,7 +325,7 @@ export const DashboardView: React.FC = () => {
             每日闯关任务
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            每小关 10 题 · 热身 / 闪卡 / 竞速 / 实战全覆盖 · 约 1～2 分钟一关轻松刷完
+            每小关约 10 题 · 按体系与掌握进度智能编排 · 约 1～2 分钟一关轻松刷完
           </p>
         </div>
 
@@ -362,9 +372,11 @@ export const DashboardView: React.FC = () => {
       />
 
       {/* Collapsible 21-Day Roadmap */}
-      {showRoadmap && <RoadmapDrawer planDay={planDay} onSelectDay={handleSelectPlanDay} />}
+      {showRoadmap && (
+        <RoadmapDrawer planDay={planDay} planDays={planDays} onSelectDay={handleSelectPlanDay} />
+      )}
 
-      {/* 4-Category Daily 10-Question Quest Board */}
+      {/* Daily 10-Question Quest Board */}
       <QuestBoard
         todayStages={todayStages}
         todayStr={todayStr}
@@ -379,13 +391,15 @@ export const DashboardView: React.FC = () => {
       <MasteryGateCard
         inspectTrack={inspectTrack}
         onInspectTrackChange={setManualInspectTrack}
+        inspectDirection={inspectDirection}
+        onInspectDirectionChange={setInspectDirection}
         targetResponseMs={settings.targetResponseMs}
         stats={stats}
         onBombardWeak={() =>
           launchTrain({
             subTab: 'speed',
             track: inspectTrack,
-            direction: 'forward',
+            direction: inspectDirection,
             specificNums: stats.weakSlowNums,
           })
         }

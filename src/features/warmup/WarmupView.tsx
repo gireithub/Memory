@@ -156,6 +156,7 @@ const SoundPillList: React.FC<{
 
 export const WarmupView: React.FC = () => {
   const trainIntent = useUiStore((s) => s.trainIntent);
+  const hasNextDailyQuestInTrack = useUiStore((s) => s.hasNextDailyQuestInTrack);
   const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
@@ -432,6 +433,7 @@ export const WarmupView: React.FC = () => {
             stage={activeQuest}
             completion={questResult}
             mistakeCount={missedCards.length}
+            hasNextStage={hasNextDailyQuestInTrack(activeQuest.track, activeQuest.id)}
             onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
             onBackToHub={() => setActiveTab('dashboard')}
             onRetryMistakes={

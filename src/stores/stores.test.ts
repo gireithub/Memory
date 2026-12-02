@@ -123,6 +123,7 @@ describe('Zustand domain stores', () => {
     });
     useUiStore.getState().clearToasts();
     useUiStore.getState().setActiveTab('dashboard');
+    useUiStore.getState().setSelectedQuestTrack(null);
     useUiStore.getState().setEditingPegNum(null);
   });
 
@@ -434,16 +435,16 @@ describe('Zustand domain stores', () => {
     expect(usePegStore.getState().overrides['09'].personalNote).toBe('本地改词笔记');
   });
 
-  it('seamlessly transitions launchNextDailyQuest across tracks in primaryTrack order until all 3 tracks finish', () => {
+  it('keeps launchNextDailyQuest within the current track and opens next unfinished quest via openTrainFromNav', () => {
     const todayStr = formatLocalDate(new Date());
     const now = Date.now();
 
-    const markTrackAllDone = (track: Track) => {
+    const getStages = (track: Track) => {
       const { pegs } = usePegStore.getState();
       const { cards, reviewLogs, cardLogIndex, dailyQuests, pegResetAt, progressResetAt } =
         useProgressStore.getState();
       const { settings } = useSyncStore.getState();
-      const stages = generateDailyQuests({
+      return generateDailyQuests({
         date: todayStr,
         track,
         pegs,
@@ -455,8 +456,13 @@ describe('Zustand domain stores', () => {
         pegResetAt,
         progressResetAt,
       });
+    };
+
+    const markStagesDone = (track: Track, stagesToMark: ReturnType<typeof getStages>) => {
+      const { cards, reviewLogs, dailyQuests, pegResetAt, progressResetAt } =
+        useProgressStore.getState();
       const nextDailyQuests: Record<string, DailyQuestCompletion> = { ...dailyQuests };
-      for (const s of stages) {
+      for (const s of stagesToMark) {
         const key = makeDailyQuestKey(todayStr, track, s.id);
         nextDailyQuests[key] = {
           key,
@@ -464,6 +470,7 @@ describe('Zustand domain stores', () => {
           track,
           questId: s.id,
           mode: s.category,
+          direction: s.direction,
           title: s.title,
           completedAt: now,
           totalItems: s.questionCount,
@@ -481,52 +488,48 @@ describe('Zustand domain stores', () => {
         pegResetAt,
         progressResetAt,
       });
-      return stages[stages.length - 1].id;
     };
 
-    // 1) primaryTrack = 'zh': completing zh jumps seamlessly to en stage 1
-    const lastZhId = markTrackAllDone('zh');
-    expect(useUiStore.getState().launchNextDailyQuest('zh', lastZhId)).toBe(true);
+    // 1) Clicking "训练" from dashboard opens stage 1 of primaryTrack ('zh')
+    const zhStages = getStages('zh');
+    expect(zhStages.length).toBeGreaterThanOrEqual(2);
+    useUiStore.getState().openTrainFromNav();
     expect(useUiStore.getState().activeTab).toBe('train');
-    expect(useUiStore.getState().trainIntent.track).toBe('en');
-    expect(useUiStore.getState().trainIntent.questStage?.order).toBe(1);
-    expect(useUiStore.getState().toasts.at(-1)?.message).toContain('Major System');
-
-    // 2) completing en as well jumps seamlessly to both stage 1
-    const lastEnId = markTrackAllDone('en');
-    expect(useUiStore.getState().launchNextDailyQuest('en', lastEnId)).toBe(true);
-    expect(useUiStore.getState().trainIntent.track).toBe('both');
-    expect(useUiStore.getState().trainIntent.questStage?.order).toBe(1);
-    expect(useUiStore.getState().toasts.at(-1)?.message).toContain('双语');
-
-    // 3) completing all 3 tracks returns to dashboard
-    const lastBothId = markTrackAllDone('both');
-    expect(useUiStore.getState().launchNextDailyQuest('both', lastBothId)).toBe(false);
-    expect(useUiStore.getState().activeTab).toBe('dashboard');
-    expect(useUiStore.getState().toasts.at(-1)?.message).toContain('全部 3 个体系');
-
-    // 4) primaryTrack = 'en': completing en jumps seamlessly to zh stage 1
-    useProgressStore.getState().hydrate({
-      cards: {},
-      reviewLogs: [],
-      studySessions: [],
-      dailyNotes: {},
-      dailyQuests: {},
-      pegResetAt: {},
-      progressResetAt: 0,
-    });
-    useSyncStore.getState().hydrate({
-      deviceId: 'test-dev',
-      settings: { ...storageMocks.createDefaultSettings(), primaryTrack: 'en' },
-      gistConfig: { token: '', gistId: '', autoSync: true },
-      gistEtag: null,
-      lastSyncedAt: null,
-      localBridge: { available: false },
-    });
-    const lastEnId2 = markTrackAllDone('en');
-    expect(useUiStore.getState().launchNextDailyQuest('en', lastEnId2)).toBe(true);
     expect(useUiStore.getState().trainIntent.track).toBe('zh');
-    expect(useUiStore.getState().trainIntent.questStage?.order).toBe(1);
+    expect(useUiStore.getState().trainIntent.questStage?.id).toBe(zhStages[0].id);
+
+    // 2) Already on 'train': clicking "训练" again does NOT reset/interrupt current intent
+    const prevNonce = useUiStore.getState().trainIntent.nonce;
+    useUiStore.getState().openTrainFromNav();
+    expect(useUiStore.getState().trainIntent.nonce).toBe(prevNonce);
+
+    // 3) Finishing stage 1 -> launchNextDailyQuest advances to stage 2 in the SAME track
+    markStagesDone('zh', [zhStages[0]]);
+    expect(useUiStore.getState().hasNextDailyQuestInTrack('zh', zhStages[0].id)).toBe(true);
+    expect(useUiStore.getState().launchNextDailyQuest('zh', zhStages[0].id)).toBe(true);
+    expect(useUiStore.getState().trainIntent.track).toBe('zh');
+    expect(useUiStore.getState().trainIntent.questStage?.id).toBe(zhStages[1].id);
+
+    // 4) Finishing all stages in 'zh' -> does NOT jump to unstarted 'en'; returns to dashboard
+    markStagesDone('zh', zhStages);
+    expect(useUiStore.getState().hasNextDailyQuestInTrack('zh', zhStages.at(-1)?.id)).toBe(false);
+    expect(useUiStore.getState().launchNextDailyQuest('zh', zhStages.at(-1)?.id)).toBe(false);
+    expect(useUiStore.getState().activeTab).toBe('dashboard');
+    expect(useUiStore.getState().toasts.at(-1)?.message).toContain('中文');
+
+    // 5) With 'zh' all done today and 'en' unstarted, clicking "训练" from dashboard falls back to free flashcard in 'zh'
+    useUiStore.getState().openTrainFromNav();
+    expect(useUiStore.getState().activeTab).toBe('train');
+    expect(useUiStore.getState().trainIntent.subTab).toBe('flashcard');
+    expect(useUiStore.getState().trainIntent.track).toBe('zh');
+    expect(useUiStore.getState().trainIntent.questStage).toBeUndefined();
+
+    // 6) Respects manually selected track ('en') when clicking "训练" from dashboard
+    useUiStore.getState().setActiveTab('dashboard');
+    useUiStore.getState().setSelectedQuestTrack('en');
+    useUiStore.getState().openTrainFromNav();
+    expect(useUiStore.getState().trainIntent.track).toBe('en');
+    expect(useUiStore.getState().trainIntent.questStage?.category).toBe('warmup');
   });
 
   it('reverts FSRS card state, reviewLogs, and cardLogIndex cleanly on undoReview (multi-step back to unseen)', async () => {

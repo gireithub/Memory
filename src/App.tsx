@@ -228,8 +228,17 @@ const AppShell: React.FC = () => {
 
   const activeTab = useUiStore((s) => s.activeTab);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const openTrainFromNav = useUiStore((s) => s.openTrainFromNav);
   const mobileTrainingActive = useUiStore((s) => s.mobileTrainingActive);
   const toast = useUiStore((s) => s.toast);
+
+  const handleNavClick = (tab: AppTab) => {
+    if (tab === 'train') {
+      openTrainFromNav();
+    } else {
+      setActiveTab(tab);
+    }
+  };
 
   const [warmupOnly, setWarmupOnly] = useState(false);
   const [restoringQuick, setRestoringQuick] = useState(false);
@@ -322,7 +331,7 @@ const AppShell: React.FC = () => {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => handleNavClick(item.id)}
                 className={`touch-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold border transition-colors cursor-pointer ${
                   active
                     ? 'bg-indigo-50/80 text-indigo-700 border-indigo-200/70 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-900/70'
@@ -508,7 +517,7 @@ const AppShell: React.FC = () => {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => handleNavClick(item.id)}
                   className={`touch-btn flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
                     active
                       ? 'text-indigo-600 dark:text-indigo-400'

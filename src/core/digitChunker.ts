@@ -11,17 +11,22 @@ export interface DigitChunk {
 }
 
 /**
- * Splits an arbitrary digit string into 2-digit peg chunks.
- * If the length is odd, the final single digit maps to the 0-9 unit peg.
+ * Splits an arbitrary digit string into 2-digit (or 1-digit) peg chunks.
+ * In 2-digit mode, if the length is odd, the final single digit maps to the 0-9 unit peg.
  */
-export function chunkDigitsToPegs(rawInput: string, pegMap: Map<string, MergedPeg>): DigitChunk[] {
+export function chunkDigitsToPegs(
+  rawInput: string,
+  pegMap: Map<string, MergedPeg>,
+  chunkSize: 1 | 2 = 2
+): DigitChunk[] {
   const digits = rawInput.replace(/\D/g, '');
   const chunks: DigitChunk[] = [];
   let i = 0;
   let idx = 0;
 
   while (i < digits.length) {
-    const slice = i + 2 <= digits.length ? digits.slice(i, i + 2) : digits.slice(i, i + 1);
+    const step = chunkSize === 1 ? 1 : i + 2 <= digits.length ? 2 : 1;
+    const slice = digits.slice(i, i + step);
     chunks.push({
       index: idx,
       num: slice,

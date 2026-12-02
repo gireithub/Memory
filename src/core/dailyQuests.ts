@@ -6,7 +6,7 @@ import {
   spreadSameGroupAdjacent,
   type PrioritizedDueCandidate,
 } from './cognitiveScheduler';
-import { formatLocalDate, getCurrentPlanDay, PLAN_21_DAYS } from './curriculum';
+import { formatLocalDate, getCurrentPlanDay, getPlan21Days } from './curriculum';
 import { PI_DIGITS_100 } from './digitChunker';
 import {
   buildCardLogIndex,
@@ -50,10 +50,14 @@ export interface DailyQuestStage {
   preserveOrder?: boolean;
   practiceSource?: 'random' | 'pi';
   practiceDigits?: string;
+  practiceChunkSize?: 1 | 2;
   practiceRangeLabel?: string;
 }
 
 export const QUEST_STAGE_SIZE = 10;
+export const WARMUP_COMPACT_THRESHOLD = 30;
+export const PRACTICE_MIN_LEARNED_PEGS = 4;
+export const PRACTICE_PI_UNLOCK_TWO_DIGIT = 50;
 
 export function makeDailyQuestKey(date: string, track: Track, questId: string): string {
   return `${date}:${track}:${questId}`;
@@ -96,20 +100,46 @@ export function getDailyQuestTrackOrder(primaryTrack: 'zh' | 'en'): readonly Tra
 
 /**
  * Picks the default track to expand on the Daily Quests dashboard:
- * - Returns the first track in `getDailyQuestTrackOrder(primaryTrack)` not yet all-done today.
- * - Falls back to `primaryTrack` when all 3 tracks are done (or all 3 are undone).
+ * - Returns the first eligible track in `getDailyQuestTrackOrder(primaryTrack)` not yet all-done today.
+ * - When `startedByTrack` is provided, non-primary tracks only participate if already started (>= 1 learned peg),
+ *   so finishing the primary track will not push the user into an unstarted track.
+ * - Falls back to `primaryTrack` when all eligible tracks are done (or none are done).
  */
 export function resolveDefaultDailyQuestTrack(
   primaryTrack: 'zh' | 'en',
-  completedByTrack: Record<Track, boolean>
+  completedByTrack: Record<Track, boolean>,
+  startedByTrack?: Partial<Record<Track, boolean>>
 ): Track {
   const order = getDailyQuestTrackOrder(primaryTrack);
   for (const track of order) {
-    if (!completedByTrack[track]) {
+    const eligible =
+      track === primaryTrack || !startedByTrack || Boolean(startedByTrack[track]);
+    if (eligible && !completedByTrack[track]) {
       return track;
     }
   }
   return primaryTrack;
+}
+
+export function hasTrackLearnedAnyPeg(params: {
+  pegs: readonly MergedPeg[];
+  cards: Record<CardKey, StoredCardState>;
+  track: Track;
+  pegResetAt?: Record<string, number>;
+  progressResetAt?: number;
+}): boolean {
+  const { pegs, cards, track, pegResetAt, progressResetAt = 0 } = params;
+  for (const peg of pegs) {
+    const fwd = cards[makeCardKey(peg.num, track, 'forward')];
+    const rev = cards[makeCardKey(peg.num, track, 'reverse')];
+    if (
+      isActiveCardState(fwd, peg.num, track, pegResetAt, progressResetAt) ||
+      isActiveCardState(rev, peg.num, track, pegResetAt, progressResetAt)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function computeQuestStars(
@@ -230,47 +260,27 @@ function pickPrioritizedPegNums(params: {
   return spreadSameGroupAdjacent(uniquePegs).map((p) => p.num);
 }
 
-function buildRandom20DigitsFromLearned(params: {
-  pegs: MergedPeg[];
+function collectLearnedNumsByLength(params: {
+  pegs: readonly MergedPeg[];
   cards: Record<CardKey, StoredCardState>;
   track: Track;
   pegResetAt?: Record<string, number>;
   progressResetAt?: number;
-  fallbackGroupId?: string;
-  seedKey: string;
-}): string {
-  const { pegs, cards, track, pegResetAt, progressResetAt = 0, fallbackGroupId, seedKey } = params;
-  const twoDigitPegs = pegs.filter((p) => p.num.length === 2);
-  const learnedTwoDigit = twoDigitPegs.filter((p) => {
-    const fwd = cards[makeCardKey(p.num, track, 'forward')];
-    const rev = cards[makeCardKey(p.num, track, 'reverse')];
-    return (
-      isActiveCardState(fwd, p.num, track, pegResetAt, progressResetAt) ||
-      isActiveCardState(rev, p.num, track, pegResetAt, progressResetAt)
-    );
-  });
-
-  let pool = learnedTwoDigit.map((p) => p.num);
-  if (pool.length < QUEST_STAGE_SIZE) {
-    const groupTwoDigit = twoDigitPegs
-      .filter((p) => fallbackGroupId && p.group === fallbackGroupId && !pool.includes(p.num))
-      .map((p) => p.num);
-    pool = [...pool, ...groupTwoDigit];
+}): { singles: string[]; doubles: string[] } {
+  const { pegs, cards, track, pegResetAt, progressResetAt = 0 } = params;
+  const singles: string[] = [];
+  const doubles: string[] = [];
+  for (const peg of pegs) {
+    const fwd = cards[makeCardKey(peg.num, track, 'forward')];
+    const rev = cards[makeCardKey(peg.num, track, 'reverse')];
+    const learned =
+      isActiveCardState(fwd, peg.num, track, pegResetAt, progressResetAt) ||
+      isActiveCardState(rev, peg.num, track, pegResetAt, progressResetAt);
+    if (!learned) continue;
+    if (peg.num.length === 1) singles.push(peg.num);
+    else if (peg.num.length === 2) doubles.push(peg.num);
   }
-  if (pool.length < QUEST_STAGE_SIZE) {
-    const allTwoDigit = twoDigitPegs.map((p) => p.num).filter((n) => !pool.includes(n));
-    pool = [...pool, ...seededShuffle(allTwoDigit, `${seedKey}:fill`).slice(0, QUEST_STAGE_SIZE - pool.length)];
-  }
-  if (pool.length === 0) {
-    return '01234567890123456789';
-  }
-
-  const shuffled = seededShuffle(pool, `${seedKey}:pick`);
-  const picked: string[] = [];
-  for (let i = 0; i < QUEST_STAGE_SIZE; i += 1) {
-    picked.push(shuffled[i % shuffled.length]);
-  }
-  return picked.join('');
+  return { singles, doubles };
 }
 
 export function generateDailyQuests(params: {
@@ -293,9 +303,19 @@ export function generateDailyQuests(params: {
   const cardLogIndex =
     params.cardLogIndex ?? buildCardLogIndex(reviewLogs, pegResetAt, progressResetAt);
 
+  const planDays = getPlan21Days(settings.primaryTrack);
   const planDay = getCurrentPlanDay(settings.planStartDate, new Date(now));
-  const todayPlan = PLAN_21_DAYS[planDay - 1] ?? PLAN_21_DAYS[0];
+  const todayPlan = planDays[planDay - 1] ?? planDays[0];
   const fallbackGroupId = todayPlan.targetGroupId ?? '0-9';
+
+  const { singles: learnedSingleNums, doubles: learnedTwoDigitNums } = collectLearnedNumsByLength({
+    pegs,
+    cards,
+    track,
+    pegResetAt,
+    progressResetAt,
+  });
+  const totalLearnedCount = learnedSingleNums.length + learnedTwoDigitNums.length;
 
   // Precompute O(1) mastery metrics for both forward and reverse directions once
   const forwardMetrics = new Map<string, PegMasteryMetrics>();
@@ -340,43 +360,57 @@ export function generateDailyQuests(params: {
   const stages: Omit<DailyQuestStage, 'order'>[] = [];
 
   // =========================================================================
-  // ① 规则热身（全部 3 个子类型，每关固定 10 题）
+  // Major 规则热身（仅 Major System 体系：已学 <30 桩保留 3 关；≥30 桩收敛为 1 关开机热身）
   // =========================================================================
-  stages.push(
-    {
-      id: 'warmup-d2s',
-      category: 'warmup',
-      categoryLabel: '① 规则热身',
-      title: '热身 1：数字 → 辅音',
-      subtitle: '0～9 全部 10 个数字对应 Major System 辅音快闪',
-      questionCount: QUEST_STAGE_SIZE,
-      track,
-      warmupSubMode: 'digit-to-sound',
-    },
-    {
-      id: 'warmup-s2d',
-      category: 'warmup',
-      categoryLabel: '① 规则热身',
-      title: '热身 2：辅音 → 数字',
-      subtitle: '覆盖 0～9 的 10 个核心辅音反向解码',
-      questionCount: QUEST_STAGE_SIZE,
-      track,
-      warmupSubMode: 'sound-to-digit',
-    },
-    {
+  if (track === 'en') {
+    const isCompactWarmup = totalLearnedCount >= WARMUP_COMPACT_THRESHOLD;
+    const doneD2S = Boolean(
+      getValidDailyQuestCompletion(dailyQuests, date, track, 'warmup-d2s', progressResetAt)
+    );
+    const doneS2D = Boolean(
+      getValidDailyQuestCompletion(dailyQuests, date, track, 'warmup-s2d', progressResetAt)
+    );
+
+    if (!isCompactWarmup || doneD2S) {
+      stages.push({
+        id: 'warmup-d2s',
+        category: 'warmup',
+        categoryLabel: 'Major 规则热身',
+        title: '热身 1：数字 → 辅音',
+        subtitle: '0～9 全部 10 个数字对应 Major System 辅音快闪',
+        questionCount: QUEST_STAGE_SIZE,
+        track,
+        warmupSubMode: 'digit-to-sound',
+      });
+    }
+    if (!isCompactWarmup || doneS2D) {
+      stages.push({
+        id: 'warmup-s2d',
+        category: 'warmup',
+        categoryLabel: 'Major 规则热身',
+        title: '热身 2：辅音 → 数字',
+        subtitle: '覆盖 0～9 的 10 个核心辅音反向解码',
+        questionCount: QUEST_STAGE_SIZE,
+        track,
+        warmupSubMode: 'sound-to-digit',
+      });
+    }
+    stages.push({
       id: 'warmup-pair',
       category: 'warmup',
-      categoryLabel: '① 规则热身',
-      title: '热身 3：双辅音解码',
-      subtitle: '10 组双辅音组合直接转两位数训练',
+      categoryLabel: 'Major 规则热身',
+      title: isCompactWarmup ? '开机热身：双辅音解码' : '热身 3：双辅音解码',
+      subtitle: isCompactWarmup
+        ? '英文已学 ≥30 桩自动减负 · 1 分钟 10 题双辅音解码开机热身'
+        : '10 组双辅音组合直接转两位数训练',
       questionCount: QUEST_STAGE_SIZE,
       track,
       warmupSubMode: 'pair-decode',
-    }
-  );
+    });
+  }
 
   // =========================================================================
-  // ② FSRS 闪卡：先计算到期队列 + 同源软错峰 + 积压保护
+  // FSRS 闪卡：先计算到期队列 + 同源软错峰 + 积压保护
   // =========================================================================
   const dueForwardRaw: PrioritizedDueCandidate[] = [];
   const dueReverseRaw: PrioritizedDueCandidate[] = [];
@@ -501,7 +535,7 @@ export function generateDailyQuests(params: {
       stages.push({
         id: 'flashcard-new',
         category: 'flashcard',
-        categoryLabel: '② FSRS 闪卡',
+        categoryLabel: 'FSRS 闪卡',
         title: newStageTitle,
         subtitle: newStageSubtitle,
         questionCount: newStageNums.length,
@@ -533,18 +567,20 @@ export function generateDailyQuests(params: {
 
   for (const idx of completedDueIndices) {
     const done = dailyQuests[`${prefix}${idx}`];
+    const doneDir: Direction =
+      done.direction ?? (done.title?.includes('反向') ? 'reverse' : 'forward');
     stages.push({
       id: `flashcard-due-${idx}`,
       category: 'flashcard',
-      categoryLabel: '② FSRS 闪卡',
+      categoryLabel: 'FSRS 闪卡',
       title: done.title || `闪卡 · 到期复习 ${idx}`,
       subtitle: `今日已完成（${done.correctItems}/${done.totalItems} · ${done.accuracy}%）`,
       questionCount: done.totalItems || QUEST_STAGE_SIZE,
       track,
-      direction: 'forward',
+      direction: doneDir,
       targetNums: pickPrioritizedPegNums({
         pegs,
-        metricsByNum: forwardMetrics,
+        metricsByNum: doneDir === 'reverse' ? reverseMetrics : forwardMetrics,
         fallbackGroupId,
         limit: QUEST_STAGE_SIZE,
         now,
@@ -577,7 +613,7 @@ export function generateDailyQuests(params: {
       stages.push({
         id: `flashcard-due-${idx}`,
         category: 'flashcard',
-        categoryLabel: '② FSRS 闪卡',
+        categoryLabel: 'FSRS 闪卡',
         title: `闪卡 · 到期复习 ${idx}（${dirLabel}）`,
         subtitle: combinedDuePlan.isBacklogActive
           ? `积压保护 · 临界高价值抢救队列（本关 ${chunk.nums.length} 题）`
@@ -602,7 +638,7 @@ export function generateDailyQuests(params: {
     stages.push({
       id: 'flashcard-due-1',
       category: 'flashcard',
-      categoryLabel: '② FSRS 闪卡',
+      categoryLabel: 'FSRS 闪卡',
       title: '闪卡 · 反向巩固复习',
       subtitle: '当前无到期卡，安排 10 题反向巩固打通双向通路',
       questionCount: reinforceNums.length || QUEST_STAGE_SIZE,
@@ -613,7 +649,7 @@ export function generateDailyQuests(params: {
   }
 
   // =========================================================================
-  // ③ 反射竞速（正向 + 反向 + 已学达标时自动生成易混对抗辨析关）
+  // 反射竞速（正向 + 反向 + 已学达标时自动生成易混对抗辨析关）
   // =========================================================================
   const speedForwardNums = pickPrioritizedPegNums({
     pegs,
@@ -637,7 +673,7 @@ export function generateDailyQuests(params: {
     {
       id: 'speed-forward',
       category: 'speed',
-      categoryLabel: '③ 反射竞速',
+      categoryLabel: '反射竞速',
       title: '竞速 1：正向提速（数字 → 桩）',
       subtitle: '优先抽弱桩、久未复习与慢桩 · 10 题冲刺 ≤1.5s',
       questionCount: speedForwardNums.length || QUEST_STAGE_SIZE,
@@ -648,7 +684,7 @@ export function generateDailyQuests(params: {
     {
       id: 'speed-reverse',
       category: 'speed',
-      categoryLabel: '③ 反射竞速',
+      categoryLabel: '反射竞速',
       title: '竞速 2：反向提速（桩 → 数字）',
       subtitle: '看桩秒报数字 · 10 题双向反射强化',
       questionCount: speedReverseNums.length || QUEST_STAGE_SIZE,
@@ -671,7 +707,7 @@ export function generateDailyQuests(params: {
     stages.push({
       id: 'speed-confusion',
       category: 'speed',
-      categoryLabel: '③ 反射竞速',
+      categoryLabel: '反射竞速',
       title: '竞速 3：易混桩对抗辨析',
       subtitle: `镜像/前导零/近邻易混对成对穿插（${confusionDrill.pairs.length} 组 ${confusionDrill.nums.length} 题）`,
       questionCount: confusionDrill.nums.length,
@@ -683,49 +719,115 @@ export function generateDailyQuests(params: {
   }
 
   // =========================================================================
-  // ④ 数字串实战（随机 20 位 + 圆周率 π 20 位，各 10 个桩段）
+  // 数字串实战（阶梯式适配：仅用已学桩；≥50 两位桩解锁圆周率 π 20 位）
   // =========================================================================
-  const random20Digits = buildRandom20DigitsFromLearned({
-    pegs,
-    cards,
+  const donePracticeRandom = getValidDailyQuestCompletion(
+    dailyQuests,
+    date,
     track,
-    pegResetAt,
-    progressResetAt,
-    fallbackGroupId,
-    seedKey: `${date}:${track}:rand20`,
-  });
+    'practice-random',
+    progressResetAt
+  );
+  const donePracticePi = getValidDailyQuestCompletion(
+    dailyQuests,
+    date,
+    track,
+    'practice-pi',
+    progressResetAt
+  );
 
-  const piSegIndex = (planDay - 1) % 5; // 0..4 => 1-20, 21-40, 41-60, 61-80, 81-100
-  const piStart = piSegIndex * 20;
-  const piDigits = PI_DIGITS_100.slice(piStart, piStart + 20);
-  const piRangeLabel = `小数第 ${piStart + 1}～${piStart + 20} 位`;
-
-  stages.push(
-    {
+  if (learnedTwoDigitNums.length >= QUEST_STAGE_SIZE) {
+    const picked = seededShuffle(learnedTwoDigitNums, `${date}:${track}:rand20`).slice(
+      0,
+      QUEST_STAGE_SIZE
+    );
+    stages.push({
       id: 'practice-random',
       category: 'practice',
-      categoryLabel: '④ 数字串实战',
+      categoryLabel: '数字串实战',
       title: '实战 1：随机 20 位数字（10 桩）',
-      subtitle: '优先用已学数字桩拼接 20 位数字，串联编故事并盲测 10 段',
+      subtitle: '全用已学两位桩拼接 20 位数字，串联编故事并盲测 10 段',
       questionCount: QUEST_STAGE_SIZE,
       track,
       practiceSource: 'random',
-      practiceDigits: random20Digits,
+      practiceDigits: picked.join(''),
+      practiceChunkSize: 2,
       practiceRangeLabel: '随机 20 位',
-    },
-    {
+    });
+  } else if (learnedTwoDigitNums.length >= PRACTICE_MIN_LEARNED_PEGS) {
+    const picked = seededShuffle(learnedTwoDigitNums, `${date}:${track}:rand-short`);
+    const digitLen = picked.length * 2;
+    stages.push({
+      id: 'practice-random',
+      category: 'practice',
+      categoryLabel: '数字串实战',
+      title: `实战：已学两位桩串联（${digitLen} 位）`,
+      subtitle: `仅用当前已学 ${picked.length} 个两位桩编故事并盲测，绝不混入未学数字`,
+      questionCount: picked.length,
+      track,
+      practiceSource: 'random',
+      practiceDigits: picked.join(''),
+      practiceChunkSize: 2,
+      practiceRangeLabel: `已学两位 ${digitLen} 位`,
+    });
+  } else if (learnedSingleNums.length >= PRACTICE_MIN_LEARNED_PEGS) {
+    const picked = seededShuffle(learnedSingleNums, `${date}:${track}:rand-single`).slice(
+      0,
+      QUEST_STAGE_SIZE
+    );
+    stages.push({
+      id: 'practice-random',
+      category: 'practice',
+      categoryLabel: '数字串实战',
+      title: `实战：单位数桩串联（${picked.length} 位）`,
+      subtitle: '仅用已学 0～9 单位数桩逐位串联故事并盲测，学够两位桩自动升级',
+      questionCount: picked.length,
+      track,
+      practiceSource: 'random',
+      practiceDigits: picked.join(''),
+      practiceChunkSize: 1,
+      practiceRangeLabel: `单位数 ${picked.length} 位`,
+    });
+  } else if (donePracticeRandom) {
+    const fallbackSingles = pegs
+      .filter((p) => p.num.length === 1)
+      .map((p) => p.num)
+      .slice(0, Math.min(QUEST_STAGE_SIZE, donePracticeRandom.totalItems || QUEST_STAGE_SIZE));
+    stages.push({
+      id: 'practice-random',
+      category: 'practice',
+      categoryLabel: '数字串实战',
+      title: donePracticeRandom.title || '实战：数字串串联',
+      subtitle: `今日已完成（${donePracticeRandom.correctItems}/${donePracticeRandom.totalItems} · ${donePracticeRandom.accuracy}%）`,
+      questionCount: donePracticeRandom.totalItems || fallbackSingles.length,
+      track,
+      practiceSource: 'random',
+      practiceDigits: fallbackSingles.join('') || '0123456789',
+      practiceChunkSize: 1,
+      practiceRangeLabel: '数字实战',
+    });
+  }
+
+  if (learnedTwoDigitNums.length >= PRACTICE_PI_UNLOCK_TWO_DIGIT || Boolean(donePracticePi)) {
+    const piSegIndex = (planDay - 1) % 5; // 0..4 => 1-20, 21-40, 41-60, 61-80, 81-100
+    const piStart = piSegIndex * 20;
+    const piDigits = PI_DIGITS_100.slice(piStart, piStart + 20);
+    const piRangeLabel = `小数第 ${piStart + 1}～${piStart + 20} 位`;
+
+    stages.push({
       id: 'practice-pi',
       category: 'practice',
-      categoryLabel: '④ 数字串实战',
-      title: `实战 2：圆周率 π 20 位（10 桩）`,
+      categoryLabel: '数字串实战',
+      title: '实战 2：圆周率 π 20 位（10 桩）',
       subtitle: `圆周率 ${piRangeLabel} · 拆成 10 个桩段盲测回忆`,
       questionCount: QUEST_STAGE_SIZE,
       track,
       practiceSource: 'pi',
       practiceDigits: piDigits,
+      practiceChunkSize: 2,
       practiceRangeLabel: `圆周率 π ${piRangeLabel}`,
-    }
-  );
+    });
+  }
 
   return stages.map((s, idx) => ({ ...s, order: idx + 1 }));
 }

@@ -80,6 +80,7 @@ export const QuestCompletionCard: React.FC<{
   stage: DailyQuestStage;
   completion: DailyQuestCompletion | null;
   mistakeCount?: number;
+  hasNextStage?: boolean;
   onNextStage: () => void;
   onBackToHub: () => void;
   onRetryMistakes?: () => void;
@@ -88,6 +89,7 @@ export const QuestCompletionCard: React.FC<{
   stage,
   completion,
   mistakeCount = 0,
+  hasNextStage = true,
   onNextStage,
   onBackToHub,
   onRetryMistakes,
@@ -97,7 +99,9 @@ export const QuestCompletionCard: React.FC<{
     <div className="flex flex-col items-center gap-2">
       <div className="inline-flex items-center gap-2">
         <span className="px-2.5 py-0.5 rounded-md bg-emerald-600 text-white text-[11px] font-semibold tabular-nums">
-          第 {stage.order} 关已通关
+          {hasNextStage
+            ? `第 ${stage.order} 关已通关`
+            : `今日【${TRACK_LABELS[stage.track]}】全部通关！`}
         </span>
         {completion && <QuestStars stars={completion.stars} size="md" />}
       </div>
@@ -118,16 +122,31 @@ export const QuestCompletionCard: React.FC<{
           )}
         </div>
       )}
+      {!hasNextStage && (
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          本体系今日闯关已全部完成，可在路线页手动切换其他体系或自由巩固
+        </p>
+      )}
     </div>
 
     <div className="flex flex-wrap justify-center gap-2 pt-1">
-      <button
-        type="button"
-        onClick={onNextStage}
-        className="touch-btn inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition-colors cursor-pointer"
-      >
-        进入下一关 <ArrowRight className="w-4 h-4" />
-      </button>
+      {hasNextStage ? (
+        <button
+          type="button"
+          onClick={onNextStage}
+          className="touch-btn inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition-colors cursor-pointer"
+        >
+          进入下一关 <ArrowRight className="w-4 h-4" />
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={onBackToHub}
+          className="touch-btn inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 transition-colors cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" /> 返回今日闯关
+        </button>
+      )}
 
       {mistakeCount > 0 && onRetryMistakes && (
         <button
@@ -149,13 +168,15 @@ export const QuestCompletionCard: React.FC<{
         </button>
       )}
 
-      <button
-        type="button"
-        onClick={onBackToHub}
-        className="touch-btn px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#1e293b]/70 border border-slate-200/80 dark:border-slate-800 text-xs sm:text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-      >
-        返回今日闯关
-      </button>
+      {hasNextStage && (
+        <button
+          type="button"
+          onClick={onBackToHub}
+          className="touch-btn px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#1e293b]/70 border border-slate-200/80 dark:border-slate-800 text-xs sm:text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+        >
+          返回今日闯关
+        </button>
+      )}
     </div>
   </div>
 );

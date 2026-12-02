@@ -240,7 +240,10 @@ export const HistoryView: React.FC = () => {
     const filteredSessions = studySessions.filter((s) => {
       if (mistakesOnly && s.correctItems >= s.totalItems) return false;
       if (modeFilter !== 'all' && s.mode !== modeFilter) return false;
-      if (trackFilter !== 'all' && s.track && s.track !== trackFilter) return false;
+      if (trackFilter !== 'all') {
+        const sessionTrack: Track | undefined = s.track ?? (s.mode === 'warmup' ? 'en' : undefined);
+        if (sessionTrack !== trackFilter) return false;
+      }
       return true;
     });
 
@@ -562,8 +565,19 @@ export const HistoryView: React.FC = () => {
                                     <Hash className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                                   )}
                                   <div className="min-w-0">
-                                    <div className="font-semibold truncate">
-                                      {MODE_LABELS[s.mode]} · {s.detail}
+                                    <div className="font-semibold truncate flex items-center gap-1.5">
+                                      <span className="truncate">
+                                        {MODE_LABELS[s.mode]} · {s.detail}
+                                      </span>
+                                      {(s.track ?? (s.mode === 'warmup' ? 'en' : undefined)) && (
+                                        <span className="shrink-0 px-1.5 py-0.5 rounded bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-700/80 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                                          {
+                                            TRACK_LABELS[
+                                              (s.track ?? 'en') as Track
+                                            ]
+                                          }
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="text-[11px] text-slate-400 tabular-nums">
                                       {formatClock(s.ts)} · {formatDurationShort(s.durationMs)}

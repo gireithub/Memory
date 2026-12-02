@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Flame, Play, RotateCcw, Trophy, Undo2, X, Zap } from 'lucide-react';
+import { Check, Flame, PencilLine, Play, RotateCcw, Trophy, Undo2, X, Zap } from 'lucide-react';
 import { LiveElapsedTimer } from '../../components/LiveElapsedTimer';
 import { PegFrontFace, PegRevealFace } from '../../components/PegCardFaces';
 import { QuestCompletionCard, QuestInlineBadge } from '../../components/QuestStageChrome';
@@ -77,9 +77,11 @@ export const SpeedDrillView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
 
   const trainIntent = useUiStore((s) => s.trainIntent);
+  const hasNextDailyQuestInTrack = useUiStore((s) => s.hasNextDailyQuestInTrack);
   const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
+  const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
 
   const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
   const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
@@ -420,6 +422,7 @@ export const SpeedDrillView: React.FC = () => {
               voiceName: settings.ttsVoiceName,
             })
         : undefined,
+    onEdit: current ? () => setEditingPegNum(current.num) : undefined,
   });
 
   const cardTapProps = useCardTapZones({
@@ -592,6 +595,7 @@ export const SpeedDrillView: React.FC = () => {
             stage={activeQuest}
             completion={questResult}
             mistakeCount={failedPegs.length}
+            hasNextStage={hasNextDailyQuestInTrack(activeQuest.track, activeQuest.id)}
             onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
             onBackToHub={() => setActiveTab('dashboard')}
             onRetryMistakes={
@@ -820,21 +824,36 @@ export const SpeedDrillView: React.FC = () => {
                 </span>
               )}
             </div>
-            {undoStack.length > 0 && (
+            <div className="shrink-0 flex items-center gap-1">
+              {undoStack.length > 0 && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleUndo();
+                  }}
+                  title="撤回上一张判定 (快捷键 Z / ⌘Z)"
+                  aria-label="撤回上一张判定"
+                  className="touch-btn shrink-0 inline-flex items-center gap-1 p-2 rounded-xl border border-transparent text-slate-400 hover:bg-slate-100 dark:hover:bg-[#1e293b] hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
+                >
+                  <Undo2 className="w-4 h-4" />
+                  <kbd className="desktop-kbd">Z</kbd>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  void handleUndo();
+                  setEditingPegNum(current.num);
                 }}
-                title="撤回上一张判定 (快捷键 Z / ⌘Z)"
-                aria-label="撤回上一张判定"
+                title="编辑桩词 / 笔记 / 配图 (快捷键 N)"
+                aria-label="编辑当前数字桩"
                 className="touch-btn shrink-0 inline-flex items-center gap-1 p-2 rounded-xl border border-transparent text-slate-400 hover:bg-slate-100 dark:hover:bg-[#1e293b] hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
               >
-                <Undo2 className="w-4 h-4" />
-                <kbd className="desktop-kbd">Z</kbd>
+                <PencilLine className="w-4 h-4" />
+                <kbd className="desktop-kbd">N</kbd>
               </button>
-            )}
+            </div>
           </div>
 
           {/* Scrollable interior: anchored upper prompt + lower reveal */}

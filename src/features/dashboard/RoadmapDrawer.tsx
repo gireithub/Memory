@@ -4,16 +4,21 @@ import { PLAN_21_DAYS, type CurriculumDay } from '../../core/curriculum';
 
 export interface RoadmapDrawerProps {
   planDay: number;
+  planDays?: readonly CurriculumDay[];
   onSelectDay: (item: CurriculumDay) => void;
 }
 
-export const RoadmapDrawer: React.FC<RoadmapDrawerProps> = ({ planDay, onSelectDay }) => {
+export const RoadmapDrawer: React.FC<RoadmapDrawerProps> = ({
+  planDay,
+  planDays = PLAN_21_DAYS,
+  onSelectDay,
+}) => {
   return (
     <section
       aria-label="21 天学习路线总表"
       className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 sm:p-4 space-y-1.5 max-h-80 overflow-y-auto"
     >
-      {PLAN_21_DAYS.map((item) => {
+      {planDays.map((item) => {
         const isToday = item.day === planDay;
         const isPast = item.day < planDay;
         return (

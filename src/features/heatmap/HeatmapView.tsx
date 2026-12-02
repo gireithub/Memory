@@ -226,6 +226,9 @@ export const HeatmapView: React.FC = () => {
               <div className="text-[10px] truncate mt-1 opacity-85">
                 {track === 'en' ? peg.enWord : peg.zhWord}
               </div>
+              {track === 'both' && (
+                <div className="text-[9px] truncate opacity-70 leading-tight">{peg.enWord}</div>
+              )}
               <div className="font-mono text-[10px] opacity-70 tabular-nums">
                 {metrics.medianMs !== null ? `${(metrics.medianMs / 1000).toFixed(1)}s` : '—'}
               </div>
@@ -261,6 +264,9 @@ export const HeatmapView: React.FC = () => {
               <div className="text-[10px] truncate mt-0.5 opacity-85">
                 {track === 'en' ? peg.enWord : peg.zhWord}
               </div>
+              {track === 'both' && (
+                <div className="text-[9px] truncate opacity-70 leading-tight">{peg.enWord}</div>
+              )}
               <div className="font-mono text-[9px] opacity-70 tabular-nums">
                 {metrics.medianMs !== null ? `${(metrics.medianMs / 1000).toFixed(1)}s` : '—'}
               </div>

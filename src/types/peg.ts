@@ -117,6 +117,7 @@ export interface DailyQuestCompletion {
   track: Track;
   questId: string;
   mode: DrillMode;
+  direction?: Direction;
   title: string;
   completedAt: number;
   totalItems: number;
