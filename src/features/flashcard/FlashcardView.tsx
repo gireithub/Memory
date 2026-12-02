@@ -7,12 +7,13 @@ import {
   PencilLine,
   RotateCcw,
   Sparkles,
+  Undo2,
   X,
   Zap,
 } from 'lucide-react';
 import { LiveElapsedTimer } from '../../components/LiveElapsedTimer';
 import { PegFrontFace, PegRevealFace } from '../../components/PegCardFaces';
-import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
+import { QuestCompletionCard, QuestInlineBadge } from '../../components/QuestStageChrome';
 import type { DirectionSelection } from '../../components/TrackDirectionBar';
 import type { DailyQuestStage } from '../../core/dailyQuests';
 import {
@@ -44,6 +45,19 @@ interface QueueItem {
   isRetry?: boolean;
 }
 
+interface FlashcardUndoEntry {
+  reviewLogId: string;
+  index: number;
+  queue: QueueItem[];
+  responseMs: number;
+  sessionCount: number;
+  retryCount: number;
+  requeueHint: string | null;
+  questMissedNums: string[];
+  firstAttemptMissed: string[];
+  firstAttemptTimes: number[];
+}
+
 const AUTO_RATING_META: Record<2 | 3 | 4, { label: string; badgeCls: string }> = {
   4: {
     label: '秒出',
@@ -66,6 +80,12 @@ const TRACK_LABELS: Record<Track, string> = {
   both: '双语',
 };
 
+const SHORT_TRACK_LABELS: Record<Track, string> = {
+  zh: '中文',
+  en: 'Major',
+  both: '双语',
+};
+
 export const FlashcardView: React.FC = () => {
   const pegs = usePegStore((s) => s.pegs);
   const pegMap = usePegStore((s) => s.pegMap);
@@ -77,6 +97,7 @@ export const FlashcardView: React.FC = () => {
   const pegResetAt = useProgressStore((s) => s.pegResetAt);
   const progressResetAt = useProgressStore((s) => s.progressResetAt);
   const recordReview = useProgressStore((s) => s.recordReview);
+  const undoReview = useProgressStore((s) => s.undoReview);
   const completeDailyQuest = useProgressStore((s) => s.completeDailyQuest);
 
   const settings = useSyncStore((s) => s.settings);
@@ -103,6 +124,7 @@ export const FlashcardView: React.FC = () => {
   const [sessionUniqueNums, setSessionUniqueNums] = useState<string[]>([]);
   const [retryCount, setRetryCount] = useState(0);
   const [requeueHint, setRequeueHint] = useState<string | null>(null);
+  const [undoStack, setUndoStack] = useState<FlashcardUndoEntry[]>([]);
 
   const cardShownAtRef = useRef<number>(performance.now());
   const handledIntentNonceRef = useRef<number>(0);
@@ -325,6 +347,7 @@ export const FlashcardView: React.FC = () => {
     setSessionCount(0);
     setRetryCount(0);
     setRequeueHint(null);
+    setUndoStack([]);
     setSessionUniqueNums(Array.from(new Set(items.map((it) => it.peg.num))));
     cardShownAtRef.current = performance.now();
   }, []);
@@ -440,8 +463,20 @@ export const FlashcardView: React.FC = () => {
       if (!revealed || !currentItem || submittingRef.current) return;
       submittingRef.current = true;
       try {
+        const snapshotBase = {
+          index,
+          queue,
+          responseMs,
+          sessionCount,
+          retryCount,
+          requeueHint,
+          questMissedNums,
+          firstAttemptMissed: Array.from(firstAttemptMissedRef.current),
+          firstAttemptTimes: [...firstAttemptTimesRef.current],
+        };
+
         const rating: RatingLevel = passed ? autoPassRating : 1;
-        await recordReview({
+        const log = await recordReview({
           num: currentItem.peg.num,
           track,
           direction: currentItem.direction,
@@ -474,6 +509,12 @@ export const FlashcardView: React.FC = () => {
         }
 
         const nextIdx = index + 1;
+        if (nextIdx < nextQueueLen) {
+          setUndoStack((prev) => [...prev, { reviewLogId: log.id, ...snapshotBase }]);
+        } else {
+          setUndoStack([]);
+        }
+
         if (activeQuest && nextIdx >= nextQueueLen) {
           const totalInitial = initialQueueSizeRef.current || queue.length;
           const firstPassCorrect = Math.max(0, totalInitial - firstAttemptMissedRef.current.size);
@@ -500,13 +541,39 @@ export const FlashcardView: React.FC = () => {
       completeDailyQuest,
       currentItem,
       index,
-      queue.length,
+      questMissedNums,
+      queue,
       recordReview,
+      requeueHint,
       responseMs,
+      retryCount,
       revealed,
+      sessionCount,
       track,
     ]
   );
+
+  const handleUndo = useCallback(async () => {
+    if (finished || undoStack.length === 0 || submittingRef.current) return;
+    submittingRef.current = true;
+    try {
+      const entry = undoStack[undoStack.length - 1];
+      await undoReview(entry.reviewLogId);
+      firstAttemptMissedRef.current = new Set(entry.firstAttemptMissed);
+      firstAttemptTimesRef.current = [...entry.firstAttemptTimes];
+      setUndoStack((prev) => prev.slice(0, -1));
+      setQueue(entry.queue);
+      setIndex(entry.index);
+      setResponseMs(entry.responseMs);
+      setSessionCount(entry.sessionCount);
+      setRetryCount(entry.retryCount);
+      setRequeueHint(entry.requeueHint);
+      setQuestMissedNums(entry.questMissedNums);
+      setRevealed(true);
+    } finally {
+      submittingRef.current = false;
+    }
+  }, [finished, undoReview, undoStack]);
 
   const rebuildSession = useCallback(
     (nextTrack: Track, nextDir: DirectionSelection, nextScope: ScopeMode) => {
@@ -531,6 +598,7 @@ export const FlashcardView: React.FC = () => {
     onReveal: handleReveal,
     onPass: () => void handleJudge(true),
     onFail: () => void handleJudge(false),
+    onUndo: undoStack.length > 0 ? () => void handleUndo() : undefined,
     onSpeak:
       livePeg && (track === 'en' || track === 'both')
         ? () =>
@@ -565,24 +633,10 @@ export const FlashcardView: React.FC = () => {
     <div
       className={
         isStageActive
-          ? 'flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3'
+          ? 'flex-1 min-h-0 flex flex-col gap-2 sm:gap-2.5'
           : 'space-y-2.5 sm:space-y-3'
       }
     >
-      {activeQuest && (
-        <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
-      )}
-
-      {/* Sleek single-row summary capsule + collapsible filter drawer */}
-      <TrainingFilterBar
-        track={track}
-        dirMode={dirMode}
-        scope={scope}
-        scopeCounts={scopeCounts}
-        dailyNewLimit={settings.dailyNewLimit}
-        onChange={rebuildSession}
-      />
-
       {/* Stage */}
       {finished || !livePeg || !currentItem ? (
         activeQuest && sessionCount > 0 ? (
@@ -600,87 +654,138 @@ export const FlashcardView: React.FC = () => {
             onReplayStage={() => startQuestQueue(activeQuest)}
           />
         ) : (
-          <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-7 sm:p-8 text-center space-y-4">
-            <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400">
-              <CheckCircle2 className="w-7 h-7" />
-            </div>
-            <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">
-              {sessionCount > 0 ? '本轮 FSRS 闪卡训练已完成！' : '当前筛选范围暂无待复习卡片'}
-            </h3>
-            <p className="text-sm text-slate-500 dark:text-slate-400 tabular-nums">
-              {sessionCount > 0
-                ? `本次共完成 ${sessionCount} 次回忆（${TRACK_LABELS[track]}：已学 ${scopeCounts.learned}/110，未学 ${scopeCounts.unseen} 个）。`
-                : `当前【${TRACK_LABELS[track]}】已学 ${scopeCounts.learned}/110、未学 ${scopeCounts.unseen} 个，可切换到「仅未学新桩」或「仅已学巩固」。`}
-            </p>
-            <div className="flex flex-wrap justify-center gap-2 pt-2">
-              {scopeCounts.unseen > 0 && (
-                <button
-                  type="button"
-                  onClick={() => rebuildSession(track, dirMode, 'unseen')}
-                  className="touch-btn inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition-colors cursor-pointer tabular-nums"
-                >
-                  <Sparkles className="w-4 h-4" /> 继续学下一批{' '}
-                  {Math.min(scopeCounts.unseen, settings.dailyNewLimit)} 个新桩
-                </button>
-              )}
-              {sessionUniqueNums.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    launchTrain({
-                      subTab: 'speed',
-                      track,
-                      direction: dirForStats,
-                      specificNums: sessionUniqueNums,
-                    })
-                  }
-                  className="touch-btn inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 text-white text-sm font-semibold hover:bg-amber-600 transition-colors cursor-pointer tabular-nums"
-                >
-                  <Zap className="w-4 h-4" /> 用刚练的 {sessionUniqueNums.length} 桩跑竞速
-                </button>
-              )}
-              {scopeCounts.learned > 0 && (
-                <button
-                  type="button"
-                  onClick={() => rebuildSession(track, dirMode, 'learned')}
-                  className="touch-btn inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer tabular-nums"
-                >
-                  <RotateCcw className="w-4 h-4" /> 巩固已学桩（{scopeCounts.learned}）
-                </button>
-              )}
-            </div>
-          </div>
-        )
-      ) : (
-        <div className="flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3">
-          {/* Progress & leaf timer bar */}
-          <div className="shrink-0 space-y-1.5">
-            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-0.5">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
-                  {index + 1} / {queue.length}
-                </span>
-                <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 text-[11px] font-medium">
-                  {currentItem.direction === 'forward' ? '正向：数字 → 桩' : '反向：桩 → 数字'}
-                </span>
-                {retryCount > 0 && (
-                  <span className="px-2 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-[11px] font-semibold tabular-nums">
-                    队尾重练 +{retryCount}
-                  </span>
+          <>
+            <TrainingFilterBar
+              track={track}
+              dirMode={dirMode}
+              scope={scope}
+              scopeCounts={scopeCounts}
+              dailyNewLimit={settings.dailyNewLimit}
+              onChange={rebuildSession}
+            />
+            <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-7 sm:p-8 text-center space-y-4">
+              <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400">
+                <CheckCircle2 className="w-7 h-7" />
+              </div>
+              <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+                {sessionCount > 0 ? '本轮 FSRS 闪卡训练已完成！' : '当前筛选范围暂无待复习卡片'}
+              </h3>
+              <p className="text-sm text-slate-500 dark:text-slate-400 tabular-nums">
+                {sessionCount > 0
+                  ? `本次共完成 ${sessionCount} 次回忆（${TRACK_LABELS[track]}：已学 ${scopeCounts.learned}/110，未学 ${scopeCounts.unseen} 个）。`
+                  : `当前【${TRACK_LABELS[track]}】已学 ${scopeCounts.learned}/110、未学 ${scopeCounts.unseen} 个，可切换到「仅未学新桩」或「仅已学巩固」。`}
+              </p>
+              <div className="flex flex-wrap justify-center gap-2 pt-2">
+                {scopeCounts.unseen > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => rebuildSession(track, dirMode, 'unseen')}
+                    className="touch-btn inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition-colors cursor-pointer tabular-nums"
+                  >
+                    <Sparkles className="w-4 h-4" /> 继续学下一批{' '}
+                    {Math.min(scopeCounts.unseen, settings.dailyNewLimit)} 个新桩
+                  </button>
+                )}
+                {sessionUniqueNums.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      launchTrain({
+                        subTab: 'speed',
+                        track,
+                        direction: dirForStats,
+                        specificNums: sessionUniqueNums,
+                      })
+                    }
+                    className="touch-btn inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 text-white text-sm font-semibold hover:bg-amber-600 transition-colors cursor-pointer tabular-nums"
+                  >
+                    <Zap className="w-4 h-4" /> 用刚练的 {sessionUniqueNums.length} 桩跑竞速
+                  </button>
+                )}
+                {scopeCounts.learned > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => rebuildSession(track, dirMode, 'learned')}
+                    className="touch-btn inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer tabular-nums"
+                  >
+                    <RotateCcw className="w-4 h-4" /> 巩固已学桩（{scopeCounts.learned}）
+                  </button>
                 )}
               </div>
-              {settings.showTimerDuringCard && (
-                <LiveElapsedTimer
-                  key={`${index}-${currentItem.peg.num}-${sessionCount}`}
-                  running={!revealed && !finished}
-                  startedAtRef={cardShownAtRef}
-                  frozenMs={responseMs}
-                  targetMs={settings.targetResponseMs}
-                  showIcon
-                  className="text-xs text-slate-500 dark:text-slate-400"
-                />
-              )}
             </div>
+          </>
+        )
+      ) : (
+        <div className="flex-1 min-h-0 flex flex-col gap-2 sm:gap-2.5">
+          {/* Row 2: Compact quest/filter bar + progress & timer + thin progress strip */}
+          <div className="shrink-0 space-y-1.5">
+            {activeQuest ? (
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 px-0.5 min-w-0">
+                <QuestInlineBadge
+                  stage={activeQuest}
+                  detail={`${SHORT_TRACK_LABELS[track]} · ${currentItem.direction === 'forward' ? '正向' : '反向'}`}
+                  desktopTitle={activeQuest.title}
+                />
+                <div className="shrink-0 flex items-center gap-2">
+                  {retryCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-[11px] font-semibold tabular-nums leading-tight">
+                      +{retryCount}
+                    </span>
+                  )}
+                  <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                    {index + 1}/{queue.length}
+                  </span>
+                  {settings.showTimerDuringCard && (
+                    <LiveElapsedTimer
+                      key={`${index}-${currentItem.peg.num}-${sessionCount}`}
+                      running={!revealed && !finished}
+                      startedAtRef={cardShownAtRef}
+                      frozenMs={responseMs}
+                      targetMs={settings.targetResponseMs}
+                      showIcon
+                      className="text-xs text-slate-500 dark:text-slate-400"
+                    />
+                  )}
+                </div>
+              </div>
+            ) : (
+              <TrainingFilterBar
+                track={track}
+                dirMode={dirMode}
+                scope={scope}
+                scopeCounts={scopeCounts}
+                dailyNewLimit={settings.dailyNewLimit}
+                onChange={rebuildSession}
+                rightSlot={
+                  <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                    {dirMode === 'mixed' && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 text-[10px] font-semibold leading-tight">
+                        {currentItem.direction === 'forward' ? '正' : '反'}
+                      </span>
+                    )}
+                    {retryCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-[11px] font-semibold tabular-nums leading-tight">
+                        +{retryCount}
+                      </span>
+                    )}
+                    <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                      {index + 1}/{queue.length}
+                    </span>
+                    {settings.showTimerDuringCard && (
+                      <LiveElapsedTimer
+                        key={`${index}-${currentItem.peg.num}-${sessionCount}`}
+                        running={!revealed && !finished}
+                        startedAtRef={cardShownAtRef}
+                        frozenMs={responseMs}
+                        targetMs={settings.targetResponseMs}
+                        showIcon
+                        className="text-xs text-slate-500 dark:text-slate-400"
+                      />
+                    )}
+                  </div>
+                }
+              />
+            )}
 
             {/* Progress strip */}
             <div className="h-1 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
@@ -717,6 +822,21 @@ export const FlashcardView: React.FC = () => {
               </div>
 
               <div className="shrink-0 flex items-center gap-1.5">
+                {undoStack.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleUndo();
+                    }}
+                    title="撤回上一张判定 (快捷键 Z / ⌘Z)"
+                    aria-label="撤回上一张判定"
+                    className="touch-btn inline-flex items-center gap-1 p-2 rounded-xl border border-transparent text-slate-400 hover:bg-slate-100 dark:hover:bg-[#1e293b] hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
+                  >
+                    <Undo2 className="w-4 h-4" />
+                    <kbd className="desktop-kbd">Z</kbd>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={(e) => {

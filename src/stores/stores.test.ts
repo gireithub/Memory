@@ -21,6 +21,7 @@ const storageMocks = vi.hoisted(() => ({
   loadLocalSnapshotMetas: vi.fn().mockResolvedValue([]),
   normalizeSyncPath: (p?: string) => p || '~/Downloads/Code/Memory/sync.json',
   replaceCardsStore: vi.fn().mockResolvedValue(undefined),
+  revertCardAndLog: vi.fn().mockResolvedValue(undefined),
   saveCardAndLog: vi.fn().mockResolvedValue(undefined),
   saveDailyNote: vi.fn().mockResolvedValue(undefined),
   saveDailyQuest: vi.fn().mockResolvedValue(undefined),
@@ -525,5 +526,59 @@ describe('Zustand domain stores', () => {
     expect(useUiStore.getState().launchNextDailyQuest('en', lastEnId2)).toBe(true);
     expect(useUiStore.getState().trainIntent.track).toBe('zh');
     expect(useUiStore.getState().trainIntent.questStage?.order).toBe(1);
+  });
+
+  it('reverts FSRS card state, reviewLogs, and cardLogIndex cleanly on undoReview (multi-step back to unseen)', async () => {
+    const key = makeCardKey('09', 'zh', 'forward');
+
+    const log1 = await useProgressStore.getState().recordReview({
+      num: '09',
+      track: 'zh',
+      direction: 'forward',
+      rating: 4,
+      responseMs: 950,
+      mode: 'flashcard',
+    });
+    const cardAfterLog1 = useProgressStore.getState().cards[key];
+    expect(cardAfterLog1?.reps).toBe(1);
+
+    const log2 = await useProgressStore.getState().recordReview({
+      num: '09',
+      track: 'zh',
+      direction: 'forward',
+      rating: 1,
+      responseMs: 2400,
+      mode: 'flashcard',
+    });
+    expect(useProgressStore.getState().cards[key]?.reps).toBe(2);
+    expect(useProgressStore.getState().cards[key]?.lapses).toBe(1);
+    expect(useProgressStore.getState().cardLogIndex.get(key)?.lastRating).toBe(1);
+
+    // Undo log2 -> restores exact post-log1 FSRS state and cardLogIndex
+    const undone2 = await useProgressStore.getState().undoReview(log2.id);
+    expect(undone2).toBe(true);
+    const stateAfterUndo2 = useProgressStore.getState();
+    expect(stateAfterUndo2.reviewLogs.map((l) => l.id)).toEqual([log1.id]);
+    expect(stateAfterUndo2.cards[key]?.reps).toBe(1);
+    expect(stateAfterUndo2.cards[key]?.lapses).toBe(0);
+    expect(stateAfterUndo2.cardLogIndex.get(key)?.lastRating).toBe(4);
+    expect(stateAfterUndo2.cardLogIndex.get(key)?.recentRatings).toEqual([4]);
+    expect(storageMocks.revertCardAndLog).toHaveBeenLastCalledWith(
+      key,
+      expect.objectContaining({ cardKey: key, reps: 1, lapses: 0 }),
+      log2.id
+    );
+
+    // Undo log1 -> removes card state completely (back to unseen)
+    const undone1 = await useProgressStore.getState().undoReview(log1.id);
+    expect(undone1).toBe(true);
+    const stateAfterUndo1 = useProgressStore.getState();
+    expect(stateAfterUndo1.reviewLogs).toEqual([]);
+    expect(stateAfterUndo1.cards[key]).toBeUndefined();
+    expect(stateAfterUndo1.cardLogIndex.has(key)).toBe(false);
+    expect(storageMocks.revertCardAndLog).toHaveBeenLastCalledWith(key, null, log1.id);
+
+    // Unknown logId safely returns false
+    expect(await useProgressStore.getState().undoReview('non-existent-id')).toBe(false);
   });
 });

@@ -8,6 +8,7 @@ export interface UseTrainingShortcutsOptions {
   onReveal: () => void;
   onPass: () => void;
   onFail: () => void;
+  onUndo?: () => void;
   onSpeak?: () => void;
   onEdit?: () => void;
 }
@@ -51,8 +52,18 @@ export function useTrainingShortcuts(options: UseTrainingShortcutsOptions): void
       const current = optionsRef.current;
       if ((current.enabled ?? true) === false || current.finished) return;
       if (useUiStore.getState().editingPegNum !== null) return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isEditableEventTarget(e.target)) return;
+
+      const isZKey = e.key === 'z' || e.key === 'Z' || e.code === 'KeyZ';
+      if (isZKey && !e.altKey && !e.shiftKey && current.onUndo) {
+        // Supports both bare `Z` and `⌘Z` / `Ctrl+Z`
+        e.preventDefault();
+        if (e.repeat) return;
+        current.onUndo();
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       const isSpace = e.code === 'Space' || e.key === ' ';
       if (isSpace) {

@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Eye, EyeOff, Flag, Play, RefreshCw, Sparkles, X } from 'lucide-react';
+import { Check, Eye, EyeOff, Flag, Play, RefreshCw, Sparkles, Undo2, X } from 'lucide-react';
 import { MajorCodeBadge } from '../../components/MajorCodeBadge';
-import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
+import {
+  QuestActiveBanner,
+  QuestCompletionCard,
+  QuestInlineBadge,
+} from '../../components/QuestStageChrome';
 import { TrackSegmentedControl } from '../../components/TrackDirectionBar';
 import type { DailyQuestStage } from '../../core/dailyQuests';
 import { chunkDigitsToPegs, generateRandomDigits, PI_DIGITS_100 } from '../../core/digitChunker';
@@ -200,6 +204,14 @@ export const DigitPracticeView: React.FC = () => {
   );
 
   const currentRecallChunk = phase === 'recall' ? chunks[recallIdx] : undefined;
+  const canUndoRecall = phase === 'recall' && recallIdx > 0 && recallMarks.length > 0;
+
+  const handleUndoRecall = useCallback(() => {
+    if (!canUndoRecall) return;
+    setRecallIdx((i) => Math.max(0, i - 1));
+    setRecallMarks((prev) => prev.slice(0, -1));
+    setChunkRevealed(true);
+  }, [canUndoRecall]);
 
   useTrainingShortcuts({
     enabled: phase === 'recall' && Boolean(currentRecallChunk),
@@ -208,6 +220,7 @@ export const DigitPracticeView: React.FC = () => {
     onReveal: () => setChunkRevealed(true),
     onPass: () => markRecall(true),
     onFail: () => markRecall(false),
+    onUndo: canUndoRecall ? handleUndoRecall : undefined,
     onSpeak:
       chunkRevealed && currentRecallChunk?.peg && (track === 'en' || track === 'both')
         ? () =>
@@ -447,17 +460,25 @@ export const DigitPracticeView: React.FC = () => {
   if (phase === 'recall') {
     const current = currentRecallChunk;
     return (
-      <div className="flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3">
-        {activeQuest && (
-          <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
-        )}
-
+      <div className="flex-1 min-h-0 flex flex-col gap-2 sm:gap-2.5">
         <div className="shrink-0 space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-0.5 tabular-nums">
-            <span className="font-semibold text-slate-700 dark:text-slate-200">
-              盲测回忆第 {recallIdx + 1} / {chunks.length} 段
-            </span>
-            <span>记忆用时 {memorizeElapsedSec}s</span>
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 px-0.5 tabular-nums min-w-0">
+            {activeQuest ? (
+              <QuestInlineBadge
+                stage={activeQuest}
+                detail={activeQuest.practiceRangeLabel ?? '数字实战'}
+              />
+            ) : (
+              <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
+                盲测回忆 · {TRACK_LABELS[track]}
+              </span>
+            )}
+            <div className="shrink-0 flex items-center gap-2">
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                {recallIdx + 1}/{chunks.length}
+              </span>
+              <span>记忆 {memorizeElapsedSec}s</span>
+            </div>
           </div>
           <div className="h-1 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
             <div
@@ -513,7 +534,27 @@ export const DigitPracticeView: React.FC = () => {
             {...cardTapProps}
             className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none touch-manipulation"
           >
-            <div className="flex-1 min-h-0 overflow-y-auto px-6 py-6 flex flex-col items-center text-center">
+            <div
+              data-no-back-tap="true"
+              className="shrink-0 h-11 px-3.5 pt-2 flex items-center justify-end"
+            >
+              {canUndoRecall && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleUndoRecall();
+                  }}
+                  title="撤回上一段判定 (快捷键 Z / ⌘Z)"
+                  aria-label="撤回上一段判定"
+                  className="touch-btn shrink-0 inline-flex items-center gap-1 p-2 rounded-xl border border-transparent text-slate-400 hover:bg-slate-100 dark:hover:bg-[#1e293b] hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
+                >
+                  <Undo2 className="w-4 h-4" />
+                  <kbd className="desktop-kbd">Z</kbd>
+                </button>
+              )}
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto px-6 pb-6 flex flex-col items-center text-center">
               {/* Upper prompt & digit slot (identical vertical position before & after reveal) */}
               <div className="w-full pt-3 sm:pt-6 pb-2 shrink-0 flex flex-col items-center">
                 <p className="text-xs text-slate-400 dark:text-slate-500 mb-2 tabular-nums">

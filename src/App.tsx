@@ -347,6 +347,9 @@ const AppShell: React.FC = () => {
               <span>·</span>
               <kbd className="desktop-kbd">1</kbd>
               <span>错</span>
+              <span>·</span>
+              <kbd className="desktop-kbd">Z</kbd>
+              <span>撤回</span>
             </div>
             <div className="flex items-center flex-wrap gap-1">
               <kbd className="desktop-kbd">R</kbd>

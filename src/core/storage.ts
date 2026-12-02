@@ -456,6 +456,22 @@ export async function saveCardAndLog(cardState: StoredCardState, log: ReviewLogE
   await Promise.all([tx.objectStore('cards').put(cardState), tx.objectStore('reviewLogs').put(log), tx.done]);
 }
 
+export async function revertCardAndLog(
+  cardKey: CardKey,
+  rebuiltCard: StoredCardState | null,
+  removedLogId: string
+): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction(['cards', 'reviewLogs'], 'readwrite');
+  await Promise.all([
+    rebuiltCard
+      ? tx.objectStore('cards').put(rebuiltCard)
+      : tx.objectStore('cards').delete(cardKey),
+    tx.objectStore('reviewLogs').delete(removedLogId),
+    tx.done,
+  ]);
+}
+
 export async function saveStudySession(session: StudySessionEvent): Promise<void> {
   const db = await getDb();
   await db.put('studySessions', session);

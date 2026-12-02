@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Flame, Play, RotateCcw, Trophy, X, Zap } from 'lucide-react';
+import { Check, Flame, Play, RotateCcw, Trophy, Undo2, X, Zap } from 'lucide-react';
 import { LiveElapsedTimer } from '../../components/LiveElapsedTimer';
 import { PegFrontFace, PegRevealFace } from '../../components/PegCardFaces';
-import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
+import { QuestCompletionCard, QuestInlineBadge } from '../../components/QuestStageChrome';
 import {
   DirectionSegmentedControl,
   TrackSegmentedControl,
@@ -34,9 +34,25 @@ interface SpeedResultItem {
   passed: boolean;
 }
 
+interface SpeedUndoEntry {
+  reviewLogId: string;
+  idx: number;
+  deck: SpeedDeckItem[];
+  responseMs: number;
+  firstAttemptResults: SpeedResultItem[];
+  retryCount: number;
+  requeueHint: string | null;
+}
+
 const TRACK_LABELS: Record<Track, string> = {
   zh: '中文',
   en: 'Major System',
+  both: '双语',
+};
+
+const SHORT_TRACK_LABELS: Record<Track, string> = {
+  zh: '中文',
+  en: 'Major',
   both: '双语',
 };
 
@@ -51,6 +67,7 @@ export const SpeedDrillView: React.FC = () => {
   const pegResetAt = useProgressStore((s) => s.pegResetAt);
   const progressResetAt = useProgressStore((s) => s.progressResetAt);
   const recordReview = useProgressStore((s) => s.recordReview);
+  const undoReview = useProgressStore((s) => s.undoReview);
   const completeDailyQuest = useProgressStore((s) => s.completeDailyQuest);
 
   const settings = useSyncStore((s) => s.settings);
@@ -76,6 +93,7 @@ export const SpeedDrillView: React.FC = () => {
   const [firstAttemptResults, setFirstAttemptResults] = useState<SpeedResultItem[]>([]);
   const [retryCount, setRetryCount] = useState(0);
   const [requeueHint, setRequeueHint] = useState<string | null>(null);
+  const [undoStack, setUndoStack] = useState<SpeedUndoEntry[]>([]);
 
   const shownAtRef = useRef<number>(performance.now());
   const handledNonceRef = useRef<number>(0);
@@ -148,6 +166,7 @@ export const SpeedDrillView: React.FC = () => {
       setFirstAttemptResults([]);
       setRetryCount(0);
       setRequeueHint(null);
+      setUndoStack([]);
       setPhase('running');
       shownAtRef.current = performance.now();
     },
@@ -230,6 +249,15 @@ export const SpeedDrillView: React.FC = () => {
       if (phase !== 'running' || !revealed || !currentItem || submittingRef.current) return;
       submittingRef.current = true;
       try {
+        const snapshotBase = {
+          idx,
+          deck,
+          responseMs,
+          firstAttemptResults,
+          retryCount,
+          requeueHint,
+        };
+
         const peg = pegMap.get(currentItem.peg.num) ?? currentItem.peg;
         const target = settings.targetResponseMs;
         let rating: RatingLevel = 1;
@@ -237,7 +265,7 @@ export const SpeedDrillView: React.FC = () => {
           rating = responseMs <= target ? 4 : responseMs <= target * 2 ? 3 : 2;
         }
 
-        await recordReview({
+        const log = await recordReview({
           num: peg.num,
           track,
           direction,
@@ -263,6 +291,7 @@ export const SpeedDrillView: React.FC = () => {
         }
 
         if (idx + 1 >= nextDeckLen) {
+          setUndoStack([]);
           setPhase('summary');
           if (activeQuest) {
             const passedCount = nextFirstResults.filter((r) => r.passed).length;
@@ -275,6 +304,7 @@ export const SpeedDrillView: React.FC = () => {
             }).then((res) => setQuestResult(res));
           }
         } else {
+          setUndoStack((prev) => [...prev, { reviewLogId: log.id, ...snapshotBase }]);
           shownAtRef.current = performance.now();
           setIdx((i) => i + 1);
           setRevealed(false);
@@ -287,19 +317,40 @@ export const SpeedDrillView: React.FC = () => {
       activeQuest,
       completeDailyQuest,
       currentItem,
-      deck.length,
+      deck,
       direction,
       firstAttemptResults,
       idx,
       pegMap,
       phase,
       recordReview,
+      requeueHint,
       responseMs,
+      retryCount,
       revealed,
       settings.targetResponseMs,
       track,
     ]
   );
+
+  const handleUndo = useCallback(async () => {
+    if (phase !== 'running' || undoStack.length === 0 || submittingRef.current) return;
+    submittingRef.current = true;
+    try {
+      const entry = undoStack[undoStack.length - 1];
+      await undoReview(entry.reviewLogId);
+      setUndoStack((prev) => prev.slice(0, -1));
+      setDeck(entry.deck);
+      setIdx(entry.idx);
+      setResponseMs(entry.responseMs);
+      setFirstAttemptResults(entry.firstAttemptResults);
+      setRetryCount(entry.retryCount);
+      setRequeueHint(entry.requeueHint);
+      setRevealed(true);
+    } finally {
+      submittingRef.current = false;
+    }
+  }, [phase, undoReview, undoStack]);
 
   useTrainingShortcuts({
     enabled: phase === 'running' && Boolean(current),
@@ -308,6 +359,7 @@ export const SpeedDrillView: React.FC = () => {
     onReveal: handleReveal,
     onPass: () => void handleJudge(true),
     onFail: () => void handleJudge(false),
+    onUndo: undoStack.length > 0 ? () => void handleUndo() : undefined,
     onSpeak:
       current && (track === 'en' || track === 'both')
         ? () =>
@@ -643,32 +695,39 @@ export const SpeedDrillView: React.FC = () => {
 
   // Running phase — 100dvh cockpit with self-contained leaf timer (0 parent re-renders)
   return (
-    <div className="flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3">
-      {activeQuest && (
-        <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
-      )}
-
+    <div className="flex-1 min-h-0 flex flex-col gap-2 sm:gap-2.5">
       <div className="shrink-0 space-y-1.5">
-        <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-0.5">
-          <div className="flex items-center gap-2">
-            <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
-              竞速 {idx + 1} / {deck.length}
+        <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 px-0.5 min-w-0">
+          {activeQuest ? (
+            <QuestInlineBadge
+              stage={activeQuest}
+              detail={`${SHORT_TRACK_LABELS[track]} · ${direction === 'forward' ? '正向' : '反向'}`}
+              desktopTitle={activeQuest.title}
+            />
+          ) : (
+            <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 truncate">
+              竞速 · {SHORT_TRACK_LABELS[track]} · {direction === 'forward' ? '正向' : '反向'}
             </span>
+          )}
+          <div className="shrink-0 flex items-center gap-2">
             {retryCount > 0 && (
-              <span className="px-2 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-[11px] font-semibold tabular-nums">
-                队尾重练 +{retryCount}
+              <span className="px-1.5 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-[11px] font-semibold tabular-nums leading-tight">
+                +{retryCount}
               </span>
             )}
+            <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+              {idx + 1}/{deck.length}
+            </span>
+            <LiveElapsedTimer
+              key={`${idx}-${current?.num ?? ''}`}
+              running={phase === 'running' && !revealed}
+              startedAtRef={shownAtRef}
+              frozenMs={responseMs}
+              targetMs={settings.targetResponseMs}
+              colorByTarget
+              className="text-xs sm:text-sm font-bold"
+            />
           </div>
-          <LiveElapsedTimer
-            key={`${idx}-${current?.num ?? ''}`}
-            running={phase === 'running' && !revealed}
-            startedAtRef={shownAtRef}
-            frozenMs={responseMs}
-            targetMs={settings.targetResponseMs}
-            colorByTarget
-            className="text-sm font-bold"
-          />
         </div>
 
         <div className="h-1 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
@@ -686,8 +745,11 @@ export const SpeedDrillView: React.FC = () => {
           {...cardTapProps}
           className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none touch-manipulation"
         >
-          {/* Fixed-height card top bar (zero layout shift for retry / requeue badges) */}
-          <div className="shrink-0 h-10 px-3.5 pt-2.5 flex items-center justify-between gap-2">
+          {/* Fixed-height card top bar (zero layout shift for retry / requeue badges & undo) */}
+          <div
+            data-no-back-tap="true"
+            className="shrink-0 h-11 px-3.5 pt-2 flex items-center justify-between gap-2"
+          >
             <div className="flex items-center gap-1.5 min-w-0">
               {currentItem.isRetry && (
                 <span className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25">
@@ -700,6 +762,21 @@ export const SpeedDrillView: React.FC = () => {
                 </span>
               )}
             </div>
+            {undoStack.length > 0 && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleUndo();
+                }}
+                title="撤回上一张判定 (快捷键 Z / ⌘Z)"
+                aria-label="撤回上一张判定"
+                className="touch-btn shrink-0 inline-flex items-center gap-1 p-2 rounded-xl border border-transparent text-slate-400 hover:bg-slate-100 dark:hover:bg-[#1e293b] hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
+              >
+                <Undo2 className="w-4 h-4" />
+                <kbd className="desktop-kbd">Z</kbd>
+              </button>
+            )}
           </div>
 
           {/* Scrollable interior: anchored upper prompt + lower reveal */}

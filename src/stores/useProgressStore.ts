@@ -18,6 +18,7 @@ import { resolveWeakTracks } from '../core/pegParser';
 import {
   clearAllProgress,
   replaceCardsStore,
+  revertCardAndLog,
   saveCardAndLog,
   saveDailyNote,
   saveDailyQuest,
@@ -68,7 +69,8 @@ export interface ProgressStoreState {
     rating: RatingLevel;
     responseMs: number;
     mode: DrillMode;
-  }) => Promise<void>;
+  }) => Promise<ReviewLogEvent>;
+  undoReview: (logId: string) => Promise<boolean>;
   recordStudySession: (params: {
     mode: 'warmup' | 'practice';
     track?: Track;
@@ -153,6 +155,46 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
     await saveCardAndLog(updatedCard, log);
     syncCoordinator.broadcastStateUpdated();
     syncCoordinator.scheduleAfterMutation();
+    return log;
+  },
+
+  undoReview: async (logId) => {
+    const prev = get();
+    const targetLog = prev.reviewLogs.find((l) => l.id === logId);
+    if (!targetLog) return false;
+
+    const cardKey = targetLog.cardKey;
+    const nextLogs = prev.reviewLogs.filter((l) => l.id !== logId);
+    const cardLogs = nextLogs.filter((l) => l.cardKey === cardKey);
+    const rebuiltMap = replayLogsToCardStates(cardLogs, prev.pegResetAt, prev.progressResetAt);
+    const rebuiltCard = rebuiltMap[cardKey] ?? null;
+
+    const nextCards: Record<CardKey, StoredCardState> = { ...prev.cards };
+    if (rebuiltCard) {
+      nextCards[cardKey] = rebuiltCard;
+    } else {
+      delete nextCards[cardKey];
+    }
+
+    const rebuiltIndex = buildCardLogIndex(cardLogs, prev.pegResetAt, prev.progressResetAt);
+    const nextCardLogIndex = new Map(prev.cardLogIndex);
+    const cardSummary = rebuiltIndex.get(cardKey);
+    if (cardSummary) {
+      nextCardLogIndex.set(cardKey, cardSummary);
+    } else {
+      nextCardLogIndex.delete(cardKey);
+    }
+
+    set({
+      cards: nextCards,
+      reviewLogs: nextLogs,
+      cardLogIndex: nextCardLogIndex,
+    });
+
+    await revertCardAndLog(cardKey, rebuiltCard, logId);
+    syncCoordinator.broadcastStateUpdated();
+    syncCoordinator.scheduleAfterMutation();
+    return true;
   },
 
   recordStudySession: async (params) => {
