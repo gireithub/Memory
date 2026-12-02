@@ -1,7 +1,23 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeCardKey } from './fsrsEngine';
-import { createDefaultSettings } from './storage';
-import { buildSyncBundle, exportFileForDevice, mergeSyncBundles } from './syncEngine';
+import {
+  fetchGistMediaFile,
+  GIST_MEDIA_FILENAME,
+  GIST_SYNC_FILENAME,
+  pullFromGitHubGist,
+  pushToGitHubGist,
+} from './gistSync';
+import { createDefaultSettings, DEFAULT_SYNC_PATH, normalizeSyncPath } from './storage';
+import {
+  buildSyncBundle,
+  exportFileForDevice,
+  mergeSyncBundles,
+  pullMacMedia,
+  pushMacMedia,
+  sendMacKeepaliveFlush,
+} from './syncEngine';
+import { coreBundlesEqual, createSyncMediaBundle, hashDataUrl } from './syncSchema';
+import type { MediaAssetRecord, SyncBundleV1 } from '../types/peg';
 
 describe('syncEngine conflict-free merge', () => {
   it('merges disjoint offline review logs from Mac and iPhone without data loss and resolves overrides by updatedAt', () => {
@@ -274,5 +290,497 @@ describe('syncEngine conflict-free merge', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('migrates legacy iCloud Documents sync path to Downloads/Code/Memory while preserving custom paths', () => {
+    expect(normalizeSyncPath('~/Documents/Code/Memory/sync.json')).toBe(DEFAULT_SYNC_PATH);
+    expect(
+      normalizeSyncPath('~/Library/Mobile Documents/com~apple~CloudDocs/MemoryPegSync/sync.json')
+    ).toBe(DEFAULT_SYNC_PATH);
+    expect(normalizeSyncPath('')).toBe(DEFAULT_SYNC_PATH);
+    expect(
+      normalizeSyncPath('~/Library/Mobile Documents/com~apple~CloudDocs/Custom/sync.json')
+    ).toBe('~/Library/Mobile Documents/com~apple~CloudDocs/Custom/sync.json');
+
+    const localSettings = createDefaultSettings();
+    const localBundle = buildSyncBundle({
+      deviceId: 'mac-new',
+      reviewLogs: [],
+      overrides: {},
+      settings: { ...localSettings, updatedAt: 1000 },
+    });
+    const incomingLegacy = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [],
+      overrides: {},
+      settings: {
+        ...localSettings,
+        icloudSyncPath: '~/Documents/Code/Memory/sync.json',
+        updatedAt: 5000,
+      },
+    });
+
+    const { mergedBundle } = mergeSyncBundles(localBundle, incomingLegacy);
+    expect(mergedBundle.settings.icloudSyncPath).toBe('~/Downloads/Code/Memory/sync.json');
+  });
+
+  it('builds SyncBundleV2 stripping imageDataUrl from overrides while recording mediaIndex', () => {
+    const img = 'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=';
+    const bundle = buildSyncBundle({
+      deviceId: 'mac-v2',
+      reviewLogs: [],
+      overrides: {
+        '01': { num: '01', personalNote: '带图', imageDataUrl: img, updatedAt: 4200 },
+      },
+      settings: createDefaultSettings(),
+      progressResetAt: 3000,
+    });
+
+    expect(bundle.version).toBe(2);
+    expect((bundle.overrides['01'] as Record<string, unknown>).imageDataUrl).toBeUndefined();
+    expect(bundle.overrides['01'].personalNote).toBe('带图');
+    expect(bundle.mediaIndex['01']).toEqual({ hash: hashDataUrl(img), updatedAt: 4200 });
+    expect(bundle.progressResetAt).toBe(3000);
+  });
+
+  it('losslessly migrates incoming V1 bundle with inline base64 images into V2 mediaAssets during merge', () => {
+    const imgA = 'data:image/webp;base64,AAAA1111';
+    const settings = createDefaultSettings();
+
+    const localV2 = buildSyncBundle({
+      deviceId: 'mac-v2',
+      reviewLogs: [],
+      overrides: {},
+      settings: { ...settings, updatedAt: 1000 },
+    });
+
+    const incomingV1: SyncBundleV1 = {
+      version: 1,
+      exportedAt: 2000,
+      deviceId: 'iphone-v1',
+      reviewLogs: [],
+      overrides: {
+        '05': { num: '05', personalNote: 'V1 配图', imageDataUrl: imgA, updatedAt: 2000 },
+      },
+      settings: { ...settings, updatedAt: 1500 },
+    };
+
+    const result = mergeSyncBundles(localV2, incomingV1);
+    expect(result.mergedBundle.version).toBe(2);
+    expect((result.mergedBundle.overrides['05'] as Record<string, unknown>).imageDataUrl).toBeUndefined();
+    expect(result.mergedBundle.overrides['05'].personalNote).toBe('V1 配图');
+    expect(result.mergedBundle.mediaIndex['05']).toEqual({
+      hash: hashDataUrl(imgA),
+      updatedAt: 2000,
+    });
+    expect(result.mergedMediaAssets['05']).toEqual({
+      num: '05',
+      hash: hashDataUrl(imgA),
+      dataUrl: imgA,
+      updatedAt: 2000,
+    });
+    expect(result.mediaChanged).toBe(true);
+    expect(result.summary.updatedMedia).toBe(1);
+  });
+
+  it('prevents cleared progress from resurrecting via progressResetAt CRDT max-register', () => {
+    const settings = createDefaultSettings();
+    const k00 = makeCardKey('00', 'zh', 'forward');
+    const k01 = makeCardKey('01', 'en', 'forward');
+
+    // Device A cleared all progress at t=5000
+    const clearedMac = buildSyncBundle({
+      deviceId: 'mac-cleared',
+      reviewLogs: [],
+      overrides: {},
+      settings,
+      progressResetAt: 5000,
+      dailyNotes: {
+        '2026-12-01': { date: '2026-12-01', content: '保留复盘笔记', updatedAt: 2000 },
+      },
+    });
+
+    // Device B still has stale logs/sessions/quests before t=5000, plus one post-reset log at t=6000
+    const stalePhone = buildSyncBundle({
+      deviceId: 'iphone-stale',
+      reviewLogs: [
+        { id: 'old-1', cardKey: k00, num: '00', track: 'zh', direction: 'forward', rating: 3, responseMs: 1400, mode: 'flashcard', ts: 1000 },
+        { id: 'old-2', cardKey: k00, num: '00', track: 'zh', direction: 'forward', rating: 4, responseMs: 1100, mode: 'speed', ts: 4999 },
+        { id: 'new-1', cardKey: k01, num: '01', track: 'en', direction: 'forward', rating: 3, responseMs: 1200, mode: 'flashcard', ts: 6000 },
+      ],
+      studySessions: [
+        { id: 'old-s', mode: 'warmup', ts: 2000, durationMs: 20_000, totalItems: 10, correctItems: 10, detail: '旧热身' },
+        { id: 'new-s', mode: 'practice', ts: 6500, durationMs: 30_000, totalItems: 8, correctItems: 8, detail: '新实战' },
+      ],
+      dailyQuests: {
+        '2026-12-01:zh:old': {
+          key: '2026-12-01:zh:old',
+          date: '2026-12-01',
+          track: 'zh',
+          questId: 'old',
+          mode: 'warmup',
+          title: '旧关',
+          completedAt: 3000,
+          totalItems: 10,
+          correctItems: 10,
+          accuracy: 100,
+          stars: 3,
+        },
+        '2026-12-01:zh:new': {
+          key: '2026-12-01:zh:new',
+          date: '2026-12-01',
+          track: 'zh',
+          questId: 'new',
+          mode: 'speed',
+          title: '新关',
+          completedAt: 7000,
+          totalItems: 10,
+          correctItems: 9,
+          accuracy: 90,
+          stars: 3,
+        },
+      },
+      overrides: {},
+      settings,
+    });
+
+    // Merge clearedMac <- stalePhone
+    const res1 = mergeSyncBundles(clearedMac, stalePhone);
+    expect(res1.mergedBundle.progressResetAt).toBe(5000);
+    expect(res1.mergedBundle.reviewLogs.map((l) => l.id)).toEqual(['new-1']);
+    expect(res1.mergedBundle.studySessions?.map((s) => s.id)).toEqual(['new-s']);
+    expect(Object.keys(res1.mergedBundle.dailyQuests ?? {})).toEqual(['2026-12-01:zh:new']);
+    expect(res1.mergedBundle.dailyNotes?.['2026-12-01']?.content).toBe('保留复盘笔记');
+    expect(res1.rebuiltCards[k00]).toBeUndefined();
+    expect(res1.rebuiltCards[k01]?.reps).toBe(1);
+
+    // Reverse direction (stalePhone <- clearedMac) must also wipe stale local data!
+    const res2 = mergeSyncBundles(stalePhone, clearedMac);
+    expect(res2.mergedBundle.progressResetAt).toBe(5000);
+    expect(res2.summary.progressResetUpdated).toBe(true);
+    expect(res2.mergedBundle.reviewLogs.map((l) => l.id)).toEqual(['new-1']);
+    expect(res2.mergedBundle.studySessions?.map((s) => s.id)).toEqual(['new-s']);
+    expect(Object.keys(res2.mergedBundle.dailyQuests ?? {})).toEqual(['2026-12-01:zh:new']);
+    expect(res2.rebuiltCards[k00]).toBeUndefined();
+    expect(res2.rebuiltCards[k01]?.reps).toBe(1);
+    expect(coreBundlesEqual(res1.mergedBundle, res2.mergedBundle)).toBe(true);
+  });
+
+  it('merges mediaIndex LWW with delete tombstones, garbage collects stale assets, and is idempotent', () => {
+    const img1 = 'data:image/webp;base64,IMG_ONE';
+    const img2 = 'data:image/webp;base64,IMG_TWO';
+    const h1 = hashDataUrl(img1);
+    const h2 = hashDataUrl(img2);
+    const settings = createDefaultSettings();
+
+    const localMedia: Record<string, MediaAssetRecord> = {
+      '01': { num: '01', hash: h1, dataUrl: img1, updatedAt: 1000 },
+      '02': { num: '02', hash: h1, dataUrl: img1, updatedAt: 1000 },
+    };
+    const localBundle = buildSyncBundle({
+      deviceId: 'mac',
+      reviewLogs: [],
+      overrides: {},
+      mediaIndex: {
+        '01': { hash: h1, updatedAt: 1000 },
+        '02': { hash: h1, updatedAt: 1000 },
+      },
+      settings,
+    });
+
+    const incomingMedia: Record<string, MediaAssetRecord> = {
+      '01': { num: '01', hash: h2, dataUrl: img2, updatedAt: 3000 },
+    };
+    const incomingBundle = buildSyncBundle({
+      deviceId: 'iphone',
+      reviewLogs: [],
+      overrides: {},
+      mediaIndex: {
+        '01': { hash: h2, updatedAt: 3000 }, // updated image
+        '02': { hash: '', updatedAt: 4000, deleted: true }, // deleted tombstone
+      },
+      settings,
+    });
+
+    const merged = mergeSyncBundles(localBundle, incomingBundle, localMedia, incomingMedia);
+    expect(merged.mediaChanged).toBe(true);
+    expect(merged.mergedBundle.mediaIndex['01']).toEqual({ hash: h2, updatedAt: 3000 });
+    expect(merged.mergedBundle.mediaIndex['02']).toEqual({
+      hash: '',
+      updatedAt: 4000,
+      deleted: true,
+    });
+    expect(merged.mergedMediaAssets['01']?.dataUrl).toBe(img2);
+    expect(merged.mergedMediaAssets['02']).toBeUndefined(); // garbage collected!
+
+    // Idempotency: merging identical V2 bundles + assets again yields mediaChanged === false
+    const second = mergeSyncBundles(
+      merged.mergedBundle,
+      merged.mergedBundle,
+      merged.mergedMediaAssets,
+      merged.mergedMediaAssets
+    );
+    expect(second.mediaChanged).toBe(false);
+    expect(second.mergedMediaAssets['01']?.dataUrl).toBe(img2);
+    expect(second.mergedMediaAssets['02']).toBeUndefined();
+  });
+
+  it('is commutative / deterministic regardless of merge direction (A+B == B+A)', () => {
+    const settings = createDefaultSettings();
+    const k00 = makeCardKey('00', 'zh', 'forward');
+    const imgA = 'data:image/webp;base64,AAA_DATA';
+    const imgB = 'data:image/webp;base64,BBB_DATA';
+
+    const mediaA: Record<string, MediaAssetRecord> = {
+      '01': { num: '01', hash: hashDataUrl(imgA), dataUrl: imgA, updatedAt: 1000 },
+    };
+    const mediaB: Record<string, MediaAssetRecord> = {
+      '02': { num: '02', hash: hashDataUrl(imgB), dataUrl: imgB, updatedAt: 2000 },
+    };
+
+    const bundleA = buildSyncBundle({
+      deviceId: 'mac',
+      reviewLogs: [
+        { id: 'log-a', cardKey: k00, num: '00', track: 'zh', direction: 'forward', rating: 3, responseMs: 1300, mode: 'flashcard', ts: 1_700_000_000_000 },
+      ],
+      overrides: { '01': { num: '01', personalNote: 'A', updatedAt: 1000 } },
+      mediaIndex: { '01': { hash: hashDataUrl(imgA), updatedAt: 1000 } },
+      settings: { ...settings, dailyNewLimit: 10, updatedAt: 1000 },
+      pegResetAt: { '03:zh': 1500 },
+    });
+
+    const bundleB = buildSyncBundle({
+      deviceId: 'iphone',
+      reviewLogs: [
+        { id: 'log-b', cardKey: k00, num: '00', track: 'zh', direction: 'forward', rating: 4, responseMs: 900, mode: 'speed', ts: 1_700_000_060_000 },
+      ],
+      overrides: { '02': { num: '02', personalNote: 'B', updatedAt: 2000 } },
+      mediaIndex: { '02': { hash: hashDataUrl(imgB), updatedAt: 2000 } },
+      settings: { ...settings, dailyNewLimit: 18, updatedAt: 2000 },
+      pegResetAt: { '03:zh': 2500 },
+    });
+
+    const ab = mergeSyncBundles(bundleA, bundleB, mediaA, mediaB);
+    const ba = mergeSyncBundles(bundleB, bundleA, mediaB, mediaA);
+
+    expect(coreBundlesEqual(ab.mergedBundle, ba.mergedBundle)).toBe(true);
+    expect(ab.mergedMediaAssets).toEqual(ba.mergedMediaAssets);
+    expect(ab.rebuiltCards[k00].reps).toBe(ba.rebuiltCards[k00].reps);
+    expect(ab.rebuiltCards[k00].card.due.getTime()).toBe(ba.rebuiltCards[k00].card.due.getTime());
+  });
+});
+
+describe('gistSync V2 ETag, dual-file media & resilience', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('returns notModified on HTTP 304 using If-None-Match ETag with zero JSON parse', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(null, {
+        status: 304,
+        headers: { ETag: '"etag-v2-1"' },
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await pullFromGitHubGist(
+      { token: 'ghp_test', gistId: 'gist-123', autoSync: true },
+      { etag: '"etag-v2-1"', retryDelayMs: 0 }
+    );
+
+    expect(res.notModified).toBe(true);
+    expect(res.exists).toBe(true);
+    expect(res.bundle).toBeNull();
+    expect(res.etag).toBe('"etag-v2-1"');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const reqInit = fetchMock.mock.calls[0][1] as { headers: Record<string, string> };
+    expect(reqInit.headers['If-None-Match']).toBe('"etag-v2-1"');
+  });
+
+  it('pulls core bundle without fetching remote media file until fetchGistMediaFile is called', async () => {
+    const coreBundle = buildSyncBundle({
+      deviceId: 'mac',
+      reviewLogs: [],
+      overrides: {},
+      mediaIndex: { '01': { hash: hashDataUrl('data:image/webp;base64,XYZ'), updatedAt: 1000 } },
+      settings: createDefaultSettings(),
+    });
+    const mediaBundle = createSyncMediaBundle(
+      {
+        '01': {
+          num: '01',
+          hash: hashDataUrl('data:image/webp;base64,XYZ'),
+          dataUrl: 'data:image/webp;base64,XYZ',
+          updatedAt: 1000,
+        },
+      },
+      1000
+    );
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'gist-123',
+            updated_at: '2026-12-02T01:00:00Z',
+            files: {
+              [GIST_SYNC_FILENAME]: { content: JSON.stringify(coreBundle), truncated: false },
+              [GIST_MEDIA_FILENAME]: {
+                truncated: true,
+                raw_url: 'https://gist.githubusercontent.com/raw/media.json',
+              },
+            },
+          }),
+          { status: 200, headers: { ETag: '"etag-v2-2"' } }
+        )
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify(mediaBundle), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pulled = await pullFromGitHubGist(
+      { token: 'ghp_test', gistId: 'gist-123', autoSync: true },
+      { retryDelayMs: 0 }
+    );
+    expect(pulled.exists).toBe(true);
+    expect(pulled.etag).toBe('"etag-v2-2"');
+    expect(pulled.hasRemoteMedia).toBe(true);
+    expect(pulled.remoteMediaRawUrl).toBe('https://gist.githubusercontent.com/raw/media.json');
+    expect(fetchMock).toHaveBeenCalledTimes(1); // Did NOT download media file yet!
+
+    const fetchedMedia = await fetchGistMediaFile({
+      rawUrl: pulled.remoteMediaRawUrl,
+      inlineContent: pulled.remoteMediaInlineContent,
+      truncated: pulled.remoteMediaTruncated,
+      retryDelayMs: 0,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchedMedia?.assets['01']?.dataUrl).toBe('data:image/webp;base64,XYZ');
+  });
+
+  it('pushes compact JSON (no indentation) and omits GIST_MEDIA_FILENAME when mediaBundle is not passed', async () => {
+    const coreBundle = buildSyncBundle({
+      deviceId: 'mac',
+      reviewLogs: [],
+      overrides: {},
+      settings: createDefaultSettings(),
+      embeddedMedia: {
+        '01': { num: '01', hash: 'h1', dataUrl: 'data:image/webp;base64,SHOULD_STRIP', updatedAt: 10 },
+      },
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: 'gist-123', updated_at: '2026-12-02T02:00:00Z' }), {
+        status: 200,
+        headers: { ETag: '"etag-pushed"' },
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pushed = await pushToGitHubGist(
+      { token: 'ghp_test', gistId: 'gist-123', autoSync: true },
+      coreBundle,
+      { retryDelayMs: 0 }
+    );
+
+    expect(pushed.gistId).toBe('gist-123');
+    expect(pushed.etag).toBe('"etag-pushed"');
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string) as {
+      files: Record<string, { content: string }>;
+    };
+    expect(body.files[GIST_MEDIA_FILENAME]).toBeUndefined();
+    expect(body.files[GIST_SYNC_FILENAME].content).not.toContain('\n  ');
+    expect(body.files[GIST_SYNC_FILENAME].content).not.toContain('SHOULD_STRIP');
+  });
+
+  it('retries once on transient HTTP 502 and does not retry on HTTP 401', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('Bad Gateway', { status: 502 }))
+      .mockResolvedValueOnce(
+        new Response(null, { status: 304, headers: { ETag: '"etag-ok"' } })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await pullFromGitHubGist(
+      { token: 'ghp_test', gistId: 'gist-123', autoSync: true },
+      { etag: '"etag-ok"', retryDelayMs: 0 }
+    );
+    expect(res.notModified).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 401 should fail immediately without retry
+    const authFailMock = vi.fn().mockResolvedValue(new Response('Unauthorized', { status: 401 }));
+    vi.stubGlobal('fetch', authFailMock);
+    await expect(
+      pullFromGitHubGist(
+        { token: 'bad', gistId: 'gist-123', autoSync: true },
+        { retryDelayMs: 0 }
+      )
+    ).rejects.toThrow(/Token/);
+    expect(authFailMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Mac local bridge media & keepalive clients', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('pulls and pushes SyncMediaBundleV2 and sends lightweight beacon flush', async () => {
+    const mediaBundle = createSyncMediaBundle(
+      {
+        '03': {
+          num: '03',
+          hash: hashDataUrl('data:image/webp;base64,ABC'),
+          dataUrl: 'data:image/webp;base64,ABC',
+          updatedAt: 500,
+        },
+      },
+      500
+    );
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ exists: true, bundle: mediaBundle, mtimeMs: 900 }), {
+          status: 200,
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true, savedPath: '/tmp/sync-media.json', mtimeMs: 950 }), {
+          status: 200,
+        })
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pulled = await pullMacMedia('~/Downloads/Code/Memory/sync.json');
+    expect(pulled.exists).toBe(true);
+    expect(pulled.bundle?.assets['03']?.dataUrl).toBe('data:image/webp;base64,ABC');
+
+    const pushed = await pushMacMedia(mediaBundle, '~/Downloads/Code/Memory/sync.json');
+    expect(pushed.ok).toBe(true);
+
+    const coreWithEmbedded = buildSyncBundle({
+      deviceId: 'mac',
+      reviewLogs: [],
+      overrides: {},
+      settings: createDefaultSettings(),
+      embeddedMedia: mediaBundle.assets,
+    });
+    const flushed = await sendMacKeepaliveFlush(
+      coreWithEmbedded,
+      '~/Downloads/Code/Memory/sync.json'
+    );
+    expect(flushed).toBe(true);
+    const flushBody = JSON.parse(fetchMock.mock.calls[2][1].body as string) as {
+      mode: string;
+      bundle: Record<string, unknown>;
+    };
+    expect(flushBody.mode).toBe('beacon');
+    expect(flushBody.bundle.embeddedMedia).toBeUndefined();
+    expect(fetchMock.mock.calls[2][1].keepalive).toBe(true);
   });
 });

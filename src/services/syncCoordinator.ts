@@ -1,0 +1,1337 @@
+import { formatLocalDate } from '../core/curriculum';
+import { replayLogsToCardStates } from '../core/fsrsEngine';
+import {
+  fetchGistMediaFile,
+  pullFromGitHubGist,
+  pushToGitHubGist,
+} from '../core/gistSync';
+import { migrateLegacyWeakOverrides } from '../core/pegParser';
+import {
+  createDefaultSettings,
+  getLocalSnapshotPayload,
+  loadAllLocalData,
+  normalizeSyncPath,
+  replaceAllAfterMerge,
+  saveGistEtag,
+  saveGistSyncConfig,
+  saveLastSyncedAt,
+  saveLocalSnapshot,
+} from '../core/storage';
+import {
+  buildSyncBundle,
+  mergeSyncBundles,
+  pullFromMacICloud,
+  pullMacMedia,
+  pushMacMedia,
+  pushToMacICloud,
+  restoreMacBackupFile,
+  sendMacKeepaliveFlush,
+  type LocalBridgeStatus,
+} from '../core/syncEngine';
+import {
+  computeMediaDiff,
+  coreBundlesEqual,
+  createSyncMediaBundle,
+  isValidSyncBundle,
+  normalizeIncomingSyncBundle,
+  stripImageFromOverride,
+} from '../core/syncSchema';
+import { usePegStore } from '../stores/usePegStore';
+import { useProgressStore } from '../stores/useProgressStore';
+import {
+  useSyncStore,
+  type AutoSaveState,
+  type CorruptedSyncInfo,
+  type GistSyncState,
+} from '../stores/useSyncStore';
+import { useUiStore } from '../stores/useUiStore';
+import type {
+  AnySyncBundle,
+  CardKey,
+  CorePegOverride,
+  DailyQuestCompletion,
+  DailyStudyNote,
+  GistSyncConfig,
+  MediaAssetRecord,
+  MediaIndexEntry,
+  MergeSummary,
+  ReviewLogEvent,
+  StoredCardState,
+  StudySessionEvent,
+  SyncBundleV2,
+  UserSettings,
+} from '../types/peg';
+
+export const SYNC_BROADCAST_CHANNEL = 'memory-peg-sync-bus';
+
+export interface CoordinatorSnapshot {
+  deviceId: string;
+  cards: Record<CardKey, StoredCardState>;
+  reviewLogs: ReviewLogEvent[];
+  overrides: Record<string, CorePegOverride>;
+  mediaAssets: Record<string, MediaAssetRecord>;
+  mediaIndex: Record<string, MediaIndexEntry>;
+  settings: UserSettings;
+  rawMarkdown: string;
+  pegsMarkdownUpdatedAt: number;
+  studySessions: StudySessionEvent[];
+  dailyNotes: Record<string, DailyStudyNote>;
+  dailyQuests: Record<string, DailyQuestCompletion>;
+  pegResetAt: Record<string, number>;
+  progressResetAt: number;
+  gistConfig: GistSyncConfig;
+  gistEtag: string | null;
+  localBridge: LocalBridgeStatus;
+}
+
+export interface AppliedSyncState {
+  cards: Record<CardKey, StoredCardState>;
+  reviewLogs: ReviewLogEvent[];
+  overrides: Record<string, CorePegOverride>;
+  mediaAssets: Record<string, MediaAssetRecord>;
+  mediaIndex: Record<string, MediaIndexEntry>;
+  settings: UserSettings;
+  rawMarkdown: string;
+  pegsMarkdownUpdatedAt: number;
+  studySessions: StudySessionEvent[];
+  dailyNotes: Record<string, DailyStudyNote>;
+  dailyQuests: Record<string, DailyQuestCompletion>;
+  pegResetAt: Record<string, number>;
+  progressResetAt: number;
+}
+
+export interface SyncCoordinatorDeps {
+  getSnapshot: () => CoordinatorSnapshot;
+  applyMergedState: (next: AppliedSyncState) => void;
+  persistMergedState: typeof replaceAllAfterMerge;
+  saveLastSyncedAt: typeof saveLastSyncedAt;
+  saveGistSyncConfig: typeof saveGistSyncConfig;
+  saveGistEtag: typeof saveGistEtag;
+  saveLocalSnapshot: typeof saveLocalSnapshot;
+  getLocalSnapshotPayload: typeof getLocalSnapshotPayload;
+  loadAllLocalData: typeof loadAllLocalData;
+  pullFromMacICloud: typeof pullFromMacICloud;
+  pushToMacICloud: typeof pushToMacICloud;
+  pullMacMedia: typeof pullMacMedia;
+  pushMacMedia: typeof pushMacMedia;
+  sendMacKeepaliveFlush: typeof sendMacKeepaliveFlush;
+  restoreMacBackupFile: typeof restoreMacBackupFile;
+  pullFromGitHubGist: typeof pullFromGitHubGist;
+  pushToGitHubGist: typeof pushToGitHubGist;
+  fetchGistMediaFile: typeof fetchGistMediaFile;
+  setAutoSaveState: (patch: Partial<AutoSaveState>) => void;
+  setGistSyncState: (patch: Partial<GistSyncState>) => void;
+  setCorruptedSyncInfo: (info: CorruptedSyncInfo | null) => void;
+  setLastSyncedAt: (ts: number | null) => void;
+  setGistEtag: (etag: string | null) => void;
+  setGistConfig: (config: GistSyncConfig) => void;
+  refreshBackups: () => Promise<void>;
+  toast: (message: string, tone?: 'info' | 'success' | 'error') => void;
+  createBroadcastChannel?: (name: string) => BroadcastChannel | null;
+  macDebounceMs?: number;
+  gistDebounceMs?: number;
+  localSnapshotDebounceMs?: number;
+}
+
+export type SyncReason = 'manual' | 'startup' | 'focus' | 'mutation';
+
+export interface SyncCoordinator {
+  enqueue: <T>(task: () => Promise<T>) => Promise<T>;
+  scheduleAfterMutation: (options?: { mediaChanged?: boolean }) => void;
+  scheduleLocalDailySnapshot: () => void;
+  cancelPendingMacAutoSave: () => void;
+  runStartupSync: () => Promise<void>;
+  runFocusSync: () => Promise<void>;
+  syncMacNow: (options?: { reason?: SyncReason; silent?: boolean }) => Promise<MergeSummary>;
+  syncGistNow: (options?: { reason?: SyncReason; silent?: boolean }) => Promise<MergeSummary>;
+  retryMacAutoSave: () => Promise<void>;
+  flushOnPageHide: () => boolean;
+  saveTodayLocalSnapshot: () => Promise<void>;
+  savePreRestoreSnapshot: () => Promise<void>;
+  restoreFromBackup: (source: 'mac-file' | 'browser-local', id: string) => Promise<void>;
+  importSyncFile: (file: File) => Promise<MergeSummary>;
+  setLastKnownSyncMtime: (mtime: number | null) => void;
+  getLastKnownSyncMtime: () => number | null;
+  setLastKnownPegsMdMtime: (mtime: number | null) => void;
+  getLastKnownPegsMdMtime: () => number | null;
+  startBroadcastListener: () => void;
+  stopBroadcastListener: () => void;
+  broadcastStateUpdated: () => void;
+  dispose: () => void;
+}
+
+function defaultGetSnapshot(): CoordinatorSnapshot {
+  const peg = usePegStore.getState();
+  const prog = useProgressStore.getState();
+  const sync = useSyncStore.getState();
+  return {
+    deviceId: sync.deviceId,
+    cards: prog.cards,
+    reviewLogs: prog.reviewLogs,
+    overrides: peg.overrides,
+    mediaAssets: peg.mediaAssets,
+    mediaIndex: peg.mediaIndex,
+    settings: sync.settings,
+    rawMarkdown: peg.rawMarkdown,
+    pegsMarkdownUpdatedAt: peg.pegsMarkdownUpdatedAt,
+    studySessions: prog.studySessions,
+    dailyNotes: prog.dailyNotes,
+    dailyQuests: prog.dailyQuests,
+    pegResetAt: prog.pegResetAt,
+    progressResetAt: prog.progressResetAt,
+    gistConfig: sync.gistConfig,
+    gistEtag: sync.gistEtag,
+    localBridge: sync.localBridge,
+  };
+}
+
+function defaultApplyMergedState(next: AppliedSyncState): void {
+  usePegStore.getState().hydrate({
+    rawMarkdown: next.rawMarkdown,
+    pegsMarkdownUpdatedAt: next.pegsMarkdownUpdatedAt,
+    overrides: next.overrides,
+    mediaAssets: next.mediaAssets,
+    mediaIndex: next.mediaIndex,
+  });
+  useProgressStore.getState().hydrate({
+    cards: next.cards,
+    reviewLogs: next.reviewLogs,
+    studySessions: next.studySessions,
+    dailyNotes: next.dailyNotes,
+    dailyQuests: next.dailyQuests,
+    pegResetAt: next.pegResetAt,
+    progressResetAt: next.progressResetAt,
+  });
+  const sync = useSyncStore.getState();
+  sync.hydrate({
+    deviceId: sync.deviceId,
+    settings: next.settings,
+    gistConfig: sync.gistConfig,
+    gistEtag: sync.gistEtag,
+    lastSyncedAt: sync.lastSyncedAt,
+  });
+}
+
+function buildCoreBundleFromSnapshot(snap: CoordinatorSnapshot): SyncBundleV2 {
+  return buildSyncBundle({
+    deviceId: snap.deviceId,
+    reviewLogs: snap.reviewLogs,
+    overrides: snap.overrides,
+    mediaIndex: snap.mediaIndex,
+    settings: snap.settings,
+    pegsMarkdown: snap.rawMarkdown || undefined,
+    pegsMarkdownUpdatedAt: snap.pegsMarkdownUpdatedAt || undefined,
+    studySessions: snap.studySessions,
+    dailyNotes: snap.dailyNotes,
+    dailyQuests: snap.dailyQuests,
+    pegResetAt: snap.pegResetAt,
+    progressResetAt: snap.progressResetAt || undefined,
+  });
+}
+
+function makeEmptySummary(snap: CoordinatorSnapshot): MergeSummary {
+  return {
+    addedLogs: 0,
+    totalLogs: snap.reviewLogs.length,
+    updatedOverrides: 0,
+    settingsUpdated: false,
+    pegsMarkdownUpdated: false,
+    addedSessions: 0,
+    updatedDailyNotes: 0,
+    updatedDailyQuests: 0,
+    updatedMedia: 0,
+    progressResetUpdated: false,
+    rebuiltCards: Object.keys(snap.cards).length,
+  };
+}
+
+function formatMergeSummaryToast(summary: MergeSummary): string {
+  const parts: string[] = [`合入 ${summary.addedLogs} 条复习`];
+  if ((summary.updatedDailyQuests ?? 0) > 0) parts.push(`${summary.updatedDailyQuests} 个闯关小关`);
+  if ((summary.addedSessions ?? 0) > 0) parts.push(`${summary.addedSessions} 轮热身/实战`);
+  if ((summary.updatedDailyNotes ?? 0) > 0) parts.push(`${summary.updatedDailyNotes} 篇笔记`);
+  if (summary.updatedOverrides > 0) parts.push(`${summary.updatedOverrides} 条自定义桩`);
+  if ((summary.updatedMedia ?? 0) > 0) parts.push(`${summary.updatedMedia} 张配图`);
+  return parts.join('、');
+}
+
+function defaultCreateBroadcastChannel(name: string): BroadcastChannel | null {
+  if (typeof BroadcastChannel === 'undefined') return null;
+  try {
+    return new BroadcastChannel(name);
+  } catch {
+    return null;
+  }
+}
+
+export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>): SyncCoordinator {
+  const deps: SyncCoordinatorDeps = {
+    getSnapshot: defaultGetSnapshot,
+    applyMergedState: defaultApplyMergedState,
+    persistMergedState: replaceAllAfterMerge,
+    saveLastSyncedAt,
+    saveGistSyncConfig,
+    saveGistEtag,
+    saveLocalSnapshot,
+    getLocalSnapshotPayload,
+    loadAllLocalData,
+    pullFromMacICloud,
+    pushToMacICloud,
+    pullMacMedia,
+    pushMacMedia,
+    sendMacKeepaliveFlush,
+    restoreMacBackupFile,
+    pullFromGitHubGist,
+    pushToGitHubGist,
+    fetchGistMediaFile,
+    setAutoSaveState: (patch) => useSyncStore.getState().setAutoSaveState(patch),
+    setGistSyncState: (patch) => useSyncStore.getState().setGistSyncState(patch),
+    setCorruptedSyncInfo: (info) => useSyncStore.getState().setCorruptedSyncInfo(info),
+    setLastSyncedAt: (ts) => useSyncStore.getState().setLastSyncedAt(ts),
+    setGistEtag: (etag) => useSyncStore.getState().setGistEtag(etag),
+    setGistConfig: (cfg) => useSyncStore.getState().setGistConfig(cfg),
+    refreshBackups: () => useSyncStore.getState().refreshBackups(),
+    toast: (msg, tone) => useUiStore.getState().toast(msg, tone),
+    createBroadcastChannel: defaultCreateBroadcastChannel,
+    macDebounceMs: 1500,
+    gistDebounceMs: 3000,
+    localSnapshotDebounceMs: 2500,
+    ...overrides,
+  };
+
+  // Single-queue global serialization mutex
+  let activePromise: Promise<void> | null = null;
+  let pendingMac = false;
+  let pendingGist = false;
+  let localDirtyForMac = false;
+  let localDirtyForGist = false;
+  let localMediaDirtyForGist = false;
+
+  let lastKnownSyncMtime: number | null = null;
+  let lastKnownPegsMdMtime: number | null = null;
+
+  let macDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let gistDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let snapshotDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const senderTabId = `tab-${Math.random().toString(36).slice(2, 10)}`;
+  let channel: BroadcastChannel | null = null;
+  let disposed = false;
+
+  function enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const prev = activePromise ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(task);
+    const settled = run.then(
+      () => undefined,
+      () => undefined
+    );
+    activePromise = settled;
+    void settled.finally(() => {
+      if (activePromise === settled) {
+        activePromise = null;
+      }
+    });
+    return run;
+  }
+
+  function broadcastStateUpdated(): void {
+    if (!channel) return;
+    try {
+      channel.postMessage({
+        type: 'state-updated',
+        senderTabId,
+        ts: Date.now(),
+      });
+    } catch {
+      // Ignore closed channel errors
+    }
+  }
+
+  function clearMacTimer(): void {
+    if (macDebounceTimer !== null) {
+      clearTimeout(macDebounceTimer);
+      macDebounceTimer = null;
+    }
+  }
+
+  function clearGistTimer(): void {
+    if (gistDebounceTimer !== null) {
+      clearTimeout(gistDebounceTimer);
+      gistDebounceTimer = null;
+    }
+  }
+
+  function clearSnapshotTimer(): void {
+    if (snapshotDebounceTimer !== null) {
+      clearTimeout(snapshotDebounceTimer);
+      snapshotDebounceTimer = null;
+    }
+  }
+
+  async function saveTodayLocalSnapshot(): Promise<void> {
+    const snap = deps.getSnapshot();
+    const hasMeaningfulData =
+      snap.reviewLogs.length > 0 ||
+      snap.studySessions.length > 0 ||
+      Object.keys(snap.overrides).length > 0 ||
+      Object.keys(snap.dailyNotes).length > 0 ||
+      Boolean(snap.rawMarkdown);
+    if (!hasMeaningfulData) return;
+
+    const now = Date.now();
+    const id = `daily-${formatLocalDate(new Date(now))}`;
+    const bundle = buildCoreBundleFromSnapshot(snap);
+    await deps.saveLocalSnapshot({
+      id,
+      kind: 'daily',
+      savedAt: now,
+      bundle,
+    });
+  }
+
+  async function savePreRestoreSnapshot(): Promise<void> {
+    const snap = deps.getSnapshot();
+    const now = Date.now();
+    const bundle = buildCoreBundleFromSnapshot(snap);
+    await deps.saveLocalSnapshot({
+      id: `pre-restore-${now}`,
+      kind: 'pre-restore',
+      savedAt: now,
+      bundle,
+    });
+  }
+
+  function scheduleLocalDailySnapshot(): void {
+    clearSnapshotTimer();
+    snapshotDebounceTimer = setTimeout(() => {
+      snapshotDebounceTimer = null;
+      if (disposed) return;
+      void saveTodayLocalSnapshot()
+        .then(() => deps.refreshBackups())
+        .catch(() => {});
+    }, deps.localSnapshotDebounceMs ?? 2500);
+  }
+
+  function canSyncMac(snap: CoordinatorSnapshot): boolean {
+    return Boolean(
+      snap.localBridge.available && !snap.localBridge.pathError && snap.settings.autoSaveEnabled
+    );
+  }
+
+  function canSyncGistAuto(snap: CoordinatorSnapshot): boolean {
+    return Boolean(snap.gistConfig.token.trim() && snap.gistConfig.autoSync);
+  }
+
+  async function executeMacSync(options: {
+    reason: SyncReason;
+    silent: boolean;
+  }): Promise<{ summary: MergeSummary; remoteChanged: boolean }> {
+    const snap = deps.getSnapshot();
+    if (!snap.localBridge.available) {
+      if (!options.silent) {
+        throw new Error('当前未连接到 Mac 本地同步服务');
+      }
+      return { summary: makeEmptySummary(snap), remoteChanged: false };
+    }
+    if (snap.localBridge.pathError) {
+      if (!options.silent) {
+        throw new Error(snap.localBridge.pathError);
+      }
+      return { summary: makeEmptySummary(snap), remoteChanged: false };
+    }
+
+    pendingMac = false;
+    deps.setAutoSaveState({ status: 'saving', errorMessage: null });
+
+    try {
+      const localBundle = buildCoreBundleFromSnapshot(snap);
+      const syncPath = snap.settings.icloudSyncPath;
+      const remote = await deps.pullFromMacICloud(syncPath);
+
+      if (remote.corrupted) {
+        const info: CorruptedSyncInfo = {
+          error: remote.error || '本地 sync.json 已损坏，请从备份恢复',
+          latestBackup: remote.latestBackup
+            ? { ...remote.latestBackup, source: 'mac-file' }
+            : null,
+        };
+        deps.setCorruptedSyncInfo(info);
+        deps.setAutoSaveState({ status: 'error', errorMessage: info.error });
+        throw new Error(info.error);
+      }
+
+      deps.setCorruptedSyncInfo(null);
+
+      let finalBundle: SyncBundleV2 = localBundle;
+      let finalMediaAssets: Record<string, MediaAssetRecord> = snap.mediaAssets;
+      let rebuiltCards: Record<CardKey, StoredCardState> = snap.cards;
+      let summary: MergeSummary = makeEmptySummary(snap);
+      let mediaChanged = false;
+      let remoteNormCore: SyncBundleV2 | null = null;
+      let remoteMigratedFromV1 = false;
+
+      if (remote.exists && remote.bundle && isValidSyncBundle(remote.bundle)) {
+        const remoteNorm = normalizeIncomingSyncBundle(remote.bundle);
+        remoteNormCore = remoteNorm.core;
+        remoteMigratedFromV1 = remoteNorm.migratedFromV1;
+
+        const diff = computeMediaDiff(localBundle.mediaIndex, remoteNorm.core.mediaIndex);
+        let incomingMedia: Record<string, MediaAssetRecord> = { ...remoteNorm.extractedMedia };
+
+        // Media diff discipline: ONLY fetch sync-media.json when remote has newer/missing images not already extracted
+        const missingPullNums = diff.needPull.filter((num) => !incomingMedia[num]);
+        if (missingPullNums.length > 0) {
+          const pulledMedia = await deps.pullMacMedia(syncPath);
+          if (pulledMedia.exists && pulledMedia.bundle) {
+            incomingMedia = { ...incomingMedia, ...pulledMedia.bundle.assets };
+          }
+        }
+
+        const merged = mergeSyncBundles(
+          localBundle,
+          remote.bundle,
+          snap.mediaAssets,
+          incomingMedia
+        );
+        finalBundle = merged.mergedBundle;
+        finalMediaAssets = merged.mergedMediaAssets;
+        rebuiltCards = merged.rebuiltCards;
+        summary = merged.summary;
+        mediaChanged = merged.mediaChanged;
+      }
+
+      // Absorb iCloud conflict duplicate files if present
+      const absorbedDuplicates: string[] = [];
+      if (remote.extraBundles && remote.extraBundles.length > 0) {
+        for (const extra of remote.extraBundles) {
+          if (!isValidSyncBundle(extra.bundle)) continue;
+          const mergedExtra = mergeSyncBundles(
+            finalBundle,
+            extra.bundle,
+            finalMediaAssets
+          );
+          finalBundle = mergedExtra.mergedBundle;
+          finalMediaAssets = mergedExtra.mergedMediaAssets;
+          rebuiltCards = mergedExtra.rebuiltCards;
+          mediaChanged = mediaChanged || mergedExtra.mediaChanged;
+          summary = {
+            ...summary,
+            addedLogs: summary.addedLogs + mergedExtra.summary.addedLogs,
+            totalLogs: mergedExtra.summary.totalLogs,
+            updatedOverrides: summary.updatedOverrides + mergedExtra.summary.updatedOverrides,
+            addedSessions: (summary.addedSessions ?? 0) + (mergedExtra.summary.addedSessions ?? 0),
+            updatedDailyNotes:
+              (summary.updatedDailyNotes ?? 0) + (mergedExtra.summary.updatedDailyNotes ?? 0),
+            updatedDailyQuests:
+              (summary.updatedDailyQuests ?? 0) + (mergedExtra.summary.updatedDailyQuests ?? 0),
+            updatedMedia: (summary.updatedMedia ?? 0) + (mergedExtra.summary.updatedMedia ?? 0),
+            settingsUpdated: summary.settingsUpdated || mergedExtra.summary.settingsUpdated,
+            pegsMarkdownUpdated:
+              Boolean(summary.pegsMarkdownUpdated) ||
+              Boolean(mergedExtra.summary.pegsMarkdownUpdated),
+            progressResetUpdated:
+              Boolean(summary.progressResetUpdated) ||
+              Boolean(mergedExtra.summary.progressResetUpdated),
+            rebuiltCards: mergedExtra.summary.rebuiltCards,
+          };
+          absorbedDuplicates.push(extra.filename);
+        }
+      }
+
+      const now = Date.now();
+      const localCoreChanged = !coreBundlesEqual(localBundle, finalBundle);
+      const localStateChanged = localCoreChanged || mediaChanged;
+
+      if (localStateChanged) {
+        const mergedMd = finalBundle.pegsMarkdown ?? snap.rawMarkdown;
+        const mergedMdTs = finalBundle.pegsMarkdownUpdatedAt ?? snap.pegsMarkdownUpdatedAt;
+        const mergedSessions = finalBundle.studySessions ?? [];
+        const mergedNotes = finalBundle.dailyNotes ?? {};
+        const mergedQuests = finalBundle.dailyQuests ?? {};
+        const mergedResets = finalBundle.pegResetAt ?? {};
+        const mergedProgressResetAt = finalBundle.progressResetAt ?? 0;
+
+        await deps.persistMergedState({
+          cards: rebuiltCards,
+          reviewLogs: finalBundle.reviewLogs,
+          overrides: finalBundle.overrides,
+          mediaAssets: mediaChanged ? finalMediaAssets : undefined,
+          mediaIndex: finalBundle.mediaIndex,
+          settings: finalBundle.settings,
+          syncedAt: now,
+          pegsMarkdown: mergedMd || undefined,
+          pegsMarkdownUpdatedAt: mergedMdTs || undefined,
+          studySessions: mergedSessions,
+          dailyNotes: mergedNotes,
+          dailyQuests: mergedQuests,
+          pegResetAt: mergedResets,
+          progressResetAt: mergedProgressResetAt,
+        });
+
+        deps.applyMergedState({
+          cards: rebuiltCards,
+          reviewLogs: finalBundle.reviewLogs,
+          overrides: finalBundle.overrides,
+          mediaAssets: finalMediaAssets,
+          mediaIndex: finalBundle.mediaIndex,
+          settings: finalBundle.settings,
+          rawMarkdown: mergedMd,
+          pegsMarkdownUpdatedAt: mergedMdTs,
+          studySessions: mergedSessions,
+          dailyNotes: mergedNotes,
+          dailyQuests: mergedQuests,
+          pegResetAt: mergedResets,
+          progressResetAt: mergedProgressResetAt,
+        });
+        broadcastStateUpdated();
+      } else {
+        await deps.saveLastSyncedAt(now);
+      }
+
+      // Push core sync.json ONLY if missing, V1-upgraded, duplicates absorbed, or core differs
+      const needCorePush =
+        !remote.exists ||
+        !remoteNormCore ||
+        remoteMigratedFromV1 ||
+        absorbedDuplicates.length > 0 ||
+        !coreBundlesEqual(finalBundle, remoteNormCore);
+
+      if (needCorePush) {
+        const pushed = await deps.pushToMacICloud(finalBundle, syncPath, {
+          absorbedDuplicates: absorbedDuplicates.length > 0 ? absorbedDuplicates : undefined,
+        });
+        lastKnownSyncMtime = pushed.mtimeMs;
+      } else if (remote.mtimeMs) {
+        lastKnownSyncMtime = remote.mtimeMs;
+      }
+
+      // Media diff discipline: ONLY push sync-media.json if remote media actually needs updating
+      const postDiff = computeMediaDiff(
+        finalBundle.mediaIndex,
+        remoteNormCore?.mediaIndex ?? {}
+      );
+      const hasAnyFinalMedia = Object.keys(finalMediaAssets).length > 0;
+      const needMediaPush =
+        postDiff.hasPush ||
+        (remoteMigratedFromV1 && hasAnyFinalMedia) ||
+        (!remote.exists && hasAnyFinalMedia);
+
+      if (needMediaPush) {
+        await deps.pushMacMedia(createSyncMediaBundle(finalMediaAssets, now), syncPath);
+      }
+
+      localDirtyForMac = false;
+      deps.setLastSyncedAt(now);
+      deps.setAutoSaveState({ status: 'saved', lastSavedAt: now, errorMessage: null });
+
+      if (localStateChanged) {
+        localDirtyForGist = true;
+        if (mediaChanged) localMediaDirtyForGist = true;
+      }
+
+      if (!options.silent) {
+        deps.toast(`本地 sync.json 双向同步成功：${formatMergeSummaryToast(summary)}`, 'success');
+      }
+
+      return { summary, remoteChanged: localStateChanged };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '本地同步失败';
+      deps.setAutoSaveState({ status: 'error', errorMessage: msg });
+      if (!options.silent) {
+        deps.toast(`本地同步失败：${msg}`, 'error');
+      }
+      throw err;
+    }
+  }
+
+  async function executeGistSync(options: {
+    reason: SyncReason;
+    silent: boolean;
+  }): Promise<{ summary: MergeSummary; remoteChanged: boolean; skippedNotModified?: boolean }> {
+    const snap = deps.getSnapshot();
+    if (!snap.gistConfig.token.trim()) {
+      if (!options.silent) {
+        throw new Error('请先填写 GitHub Personal Access Token（仅需勾选 gist 权限）');
+      }
+      return { summary: makeEmptySummary(snap), remoteChanged: false };
+    }
+
+    pendingGist = false;
+    deps.setGistSyncState({ status: 'syncing', errorMessage: null });
+
+    try {
+      const localBundle = buildCoreBundleFromSnapshot(snap);
+      const pulled = await deps.pullFromGitHubGist(snap.gistConfig, {
+        etag: snap.gistEtag ?? undefined,
+      });
+
+      const now = Date.now();
+
+      // ETag 304 Not Modified fast path
+      if (pulled.notModified) {
+        if (pulled.etag && pulled.etag !== snap.gistEtag) {
+          deps.setGistEtag(pulled.etag);
+          await deps.saveGistEtag(pulled.etag);
+        }
+
+        const shouldPushLocalChanges = localDirtyForGist || options.reason === 'mutation';
+        if (!shouldPushLocalChanges) {
+          deps.setGistSyncState({ status: 'synced', lastSyncedAt: now, errorMessage: null });
+          if (!options.silent) {
+            deps.toast('云端 Gist 已是最新（304 无变更）', 'success');
+          }
+          return {
+            summary: makeEmptySummary(snap),
+            remoteChanged: false,
+            skippedNotModified: true,
+          };
+        }
+
+        // Remote unchanged, push only local mutations (media file only if media was mutated locally)
+        const pushed = await deps.pushToGitHubGist(
+          snap.gistConfig,
+          localBundle,
+          localMediaDirtyForGist
+            ? { mediaBundle: createSyncMediaBundle(snap.mediaAssets, now) }
+            : undefined
+        );
+        if (pushed.etag) {
+          deps.setGistEtag(pushed.etag);
+          await deps.saveGistEtag(pushed.etag);
+        }
+        await deps.saveLastSyncedAt(now);
+        localDirtyForGist = false;
+        localMediaDirtyForGist = false;
+        deps.setLastSyncedAt(now);
+        deps.setGistSyncState({ status: 'synced', lastSyncedAt: now, errorMessage: null });
+
+        if (!options.silent) {
+          deps.toast('私有 Gist 云同步成功：已推送本地最新变更', 'success');
+        }
+        return { summary: makeEmptySummary(snap), remoteChanged: false };
+      }
+
+      let effectiveGistConfig = snap.gistConfig;
+      if (pulled.gistId && pulled.gistId !== snap.gistConfig.gistId) {
+        effectiveGistConfig = { ...snap.gistConfig, gistId: pulled.gistId };
+        deps.setGistConfig(effectiveGistConfig);
+        await deps.saveGistSyncConfig(effectiveGistConfig);
+      }
+
+      let finalBundle: SyncBundleV2 = localBundle;
+      let finalMediaAssets: Record<string, MediaAssetRecord> = snap.mediaAssets;
+      let rebuiltCards: Record<CardKey, StoredCardState> = snap.cards;
+      let summary: MergeSummary = makeEmptySummary(snap);
+      let mediaChanged = false;
+      let remoteNormCore: SyncBundleV2 | null = null;
+      let remoteMigratedFromV1 = false;
+
+      if (pulled.exists && pulled.bundle && isValidSyncBundle(pulled.bundle)) {
+        const remoteNorm = normalizeIncomingSyncBundle(pulled.bundle);
+        remoteNormCore = remoteNorm.core;
+        remoteMigratedFromV1 = remoteNorm.migratedFromV1;
+
+        const diff = computeMediaDiff(localBundle.mediaIndex, remoteNorm.core.mediaIndex);
+        let incomingMedia: Record<string, MediaAssetRecord> = { ...remoteNorm.extractedMedia };
+
+        // Media diff discipline: ONLY fetch/parse memory-peg-media.json when diff.needPull is non-empty!
+        const missingPullNums = diff.needPull.filter((num) => !incomingMedia[num]);
+        if (missingPullNums.length > 0 && pulled.hasRemoteMedia) {
+          const remoteMedia = await deps.fetchGistMediaFile({
+            rawUrl: pulled.remoteMediaRawUrl,
+            inlineContent: pulled.remoteMediaInlineContent,
+            truncated: pulled.remoteMediaTruncated,
+          });
+          if (remoteMedia) {
+            incomingMedia = { ...incomingMedia, ...remoteMedia.assets };
+          }
+        }
+
+        const merged = mergeSyncBundles(
+          localBundle,
+          pulled.bundle,
+          snap.mediaAssets,
+          incomingMedia
+        );
+        finalBundle = merged.mergedBundle;
+        finalMediaAssets = merged.mergedMediaAssets;
+        rebuiltCards = merged.rebuiltCards;
+        summary = merged.summary;
+        mediaChanged = merged.mediaChanged;
+      }
+
+      const localCoreChanged = !coreBundlesEqual(localBundle, finalBundle);
+      const localStateChanged = localCoreChanged || mediaChanged;
+
+      const needCorePush =
+        !pulled.exists ||
+        !remoteNormCore ||
+        remoteMigratedFromV1 ||
+        !coreBundlesEqual(finalBundle, remoteNormCore);
+
+      const postDiff = computeMediaDiff(
+        finalBundle.mediaIndex,
+        remoteNormCore?.mediaIndex ?? {}
+      );
+      const hasAnyFinalMedia = Object.keys(finalMediaAssets).length > 0;
+      const needMediaPush =
+        postDiff.hasPush ||
+        (remoteMigratedFromV1 && hasAnyFinalMedia) ||
+        (!pulled.hasRemoteMedia && hasAnyFinalMedia);
+
+      let nextEtag: string | null = pulled.etag ?? snap.gistEtag;
+
+      if (needCorePush || needMediaPush) {
+        const pushed = await deps.pushToGitHubGist(
+          effectiveGistConfig,
+          finalBundle,
+          needMediaPush
+            ? { mediaBundle: createSyncMediaBundle(finalMediaAssets, now) }
+            : undefined
+        );
+        if (pushed.gistId && pushed.gistId !== effectiveGistConfig.gistId) {
+          effectiveGistConfig = { ...effectiveGistConfig, gistId: pushed.gistId };
+          deps.setGistConfig(effectiveGistConfig);
+          await deps.saveGistSyncConfig(effectiveGistConfig);
+        }
+        if (pushed.etag) {
+          nextEtag = pushed.etag;
+        }
+      }
+
+      if (localStateChanged) {
+        const mergedMd = finalBundle.pegsMarkdown ?? snap.rawMarkdown;
+        const mergedMdTs = finalBundle.pegsMarkdownUpdatedAt ?? snap.pegsMarkdownUpdatedAt;
+        const mergedSessions = finalBundle.studySessions ?? [];
+        const mergedNotes = finalBundle.dailyNotes ?? {};
+        const mergedQuests = finalBundle.dailyQuests ?? {};
+        const mergedResets = finalBundle.pegResetAt ?? {};
+        const mergedProgressResetAt = finalBundle.progressResetAt ?? 0;
+
+        await deps.persistMergedState({
+          cards: rebuiltCards,
+          reviewLogs: finalBundle.reviewLogs,
+          overrides: finalBundle.overrides,
+          mediaAssets: mediaChanged ? finalMediaAssets : undefined,
+          mediaIndex: finalBundle.mediaIndex,
+          settings: finalBundle.settings,
+          syncedAt: now,
+          pegsMarkdown: mergedMd || undefined,
+          pegsMarkdownUpdatedAt: mergedMdTs || undefined,
+          studySessions: mergedSessions,
+          dailyNotes: mergedNotes,
+          dailyQuests: mergedQuests,
+          pegResetAt: mergedResets,
+          progressResetAt: mergedProgressResetAt,
+          gistEtag: nextEtag,
+        });
+
+        deps.applyMergedState({
+          cards: rebuiltCards,
+          reviewLogs: finalBundle.reviewLogs,
+          overrides: finalBundle.overrides,
+          mediaAssets: finalMediaAssets,
+          mediaIndex: finalBundle.mediaIndex,
+          settings: finalBundle.settings,
+          rawMarkdown: mergedMd,
+          pegsMarkdownUpdatedAt: mergedMdTs,
+          studySessions: mergedSessions,
+          dailyNotes: mergedNotes,
+          dailyQuests: mergedQuests,
+          pegResetAt: mergedResets,
+          progressResetAt: mergedProgressResetAt,
+        });
+        broadcastStateUpdated();
+      } else {
+        await deps.saveLastSyncedAt(now);
+        if (nextEtag !== snap.gistEtag) {
+          await deps.saveGistEtag(nextEtag);
+        }
+      }
+
+      if (nextEtag !== snap.gistEtag) {
+        deps.setGistEtag(nextEtag);
+      }
+
+      localDirtyForGist = false;
+      localMediaDirtyForGist = false;
+      deps.setLastSyncedAt(now);
+      deps.setGistSyncState({ status: 'synced', lastSyncedAt: now, errorMessage: null });
+
+      if (!options.silent) {
+        deps.toast(`私有 Gist 云同步成功：${formatMergeSummaryToast(summary)}`, 'success');
+      }
+
+      return { summary, remoteChanged: localStateChanged };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'GitHub Gist 同步失败';
+      deps.setGistSyncState({ status: 'error', errorMessage: msg });
+      if (!options.silent) {
+        deps.toast(`Gist 云同步失败：${msg}`, 'error');
+      }
+      throw err;
+    }
+  }
+
+  async function runSerializedCycle(params: {
+    mac: boolean;
+    gist: boolean;
+    reason: SyncReason;
+    silent: boolean;
+  }): Promise<void> {
+    await enqueue(async () => {
+      if (params.mac) {
+        const snapBeforeMac = deps.getSnapshot();
+        if (canSyncMac(snapBeforeMac)) {
+          try {
+            await executeMacSync({ reason: params.reason, silent: params.silent });
+          } catch {
+            // Keep serialized cycle moving to Gist even if Mac failed on background sync
+            if (!params.silent) throw new Error('Mac sync failed');
+          }
+        }
+      }
+
+      if (params.gist) {
+        const snapBeforeGist = deps.getSnapshot();
+        if (canSyncGistAuto(snapBeforeGist)) {
+          try {
+            const gistRes = await executeGistSync({
+              reason: params.reason,
+              silent: params.silent,
+            });
+            // Follow-up Mac write-back if Gist brought remote changes!
+            if (gistRes.remoteChanged) {
+              const snapAfterGist = deps.getSnapshot();
+              if (canSyncMac(snapAfterGist)) {
+                await executeMacSync({ reason: 'mutation', silent: true }).catch(() => {});
+              }
+            }
+          } catch {
+            if (!params.silent) throw new Error('Gist sync failed');
+          }
+        }
+      }
+    });
+  }
+
+  function scheduleAfterMutation(options?: { mediaChanged?: boolean }): void {
+    if (disposed) return;
+    scheduleLocalDailySnapshot();
+
+    const snap = deps.getSnapshot();
+    localDirtyForMac = true;
+    localDirtyForGist = true;
+    if (options?.mediaChanged) {
+      localMediaDirtyForGist = true;
+    }
+
+    if (canSyncMac(snap)) {
+      pendingMac = true;
+      deps.setAutoSaveState({ status: 'pending', errorMessage: null });
+      clearMacTimer();
+      macDebounceTimer = setTimeout(() => {
+        macDebounceTimer = null;
+        if (disposed || !pendingMac) return;
+        void enqueue(async () => {
+          const latest = deps.getSnapshot();
+          if (!canSyncMac(latest)) return;
+          await executeMacSync({ reason: 'mutation', silent: true }).catch(() => {});
+        });
+      }, deps.macDebounceMs ?? 1500);
+    }
+
+    if (canSyncGistAuto(snap)) {
+      pendingGist = true;
+      clearGistTimer();
+      gistDebounceTimer = setTimeout(() => {
+        gistDebounceTimer = null;
+        if (disposed || !pendingGist) return;
+        void enqueue(async () => {
+          const latest = deps.getSnapshot();
+          if (!canSyncGistAuto(latest)) return;
+          const gistRes = await executeGistSync({ reason: 'mutation', silent: true }).catch(
+            () => null
+          );
+          if (gistRes?.remoteChanged && canSyncMac(deps.getSnapshot())) {
+            await executeMacSync({ reason: 'mutation', silent: true }).catch(() => {});
+          }
+        });
+      }, deps.gistDebounceMs ?? 3000);
+    }
+  }
+
+  function cancelPendingMacAutoSave(): void {
+    clearMacTimer();
+    pendingMac = false;
+  }
+
+  async function runStartupSync(): Promise<void> {
+    const snap = deps.getSnapshot();
+    const hasLocalData =
+      Boolean(snap.rawMarkdown) ||
+      snap.reviewLogs.length > 0 ||
+      snap.studySessions.length > 0 ||
+      Object.keys(snap.overrides).length > 0;
+    const shouldMac =
+      canSyncMac(snap) && (Boolean(snap.localBridge.syncFileExists) || hasLocalData);
+    const shouldGist = canSyncGistAuto(snap);
+
+    if (!shouldMac && canSyncMac(snap)) {
+      deps.setAutoSaveState({ status: 'saved', lastSavedAt: useSyncStore.getState().lastSyncedAt });
+    }
+
+    if (!shouldMac && !shouldGist) return;
+    await runSerializedCycle({ mac: shouldMac, gist: shouldGist, reason: 'startup', silent: true });
+  }
+
+  async function runFocusSync(): Promise<void> {
+    const snap = deps.getSnapshot();
+    const shouldMac = canSyncMac(snap);
+    const shouldGist = canSyncGistAuto(snap);
+    if (!shouldMac && !shouldGist) return;
+    await runSerializedCycle({ mac: shouldMac, gist: shouldGist, reason: 'focus', silent: true });
+  }
+
+  async function syncMacNow(options?: {
+    reason?: SyncReason;
+    silent?: boolean;
+  }): Promise<MergeSummary> {
+    clearMacTimer();
+    pendingMac = false;
+    return enqueue(async () => {
+      const res = await executeMacSync({
+        reason: options?.reason ?? 'manual',
+        silent: options?.silent ?? false,
+      });
+      return res.summary;
+    });
+  }
+
+  async function syncGistNow(options?: {
+    reason?: SyncReason;
+    silent?: boolean;
+  }): Promise<MergeSummary> {
+    clearGistTimer();
+    pendingGist = false;
+    return enqueue(async () => {
+      const res = await executeGistSync({
+        reason: options?.reason ?? 'manual',
+        silent: options?.silent ?? false,
+      });
+      if (res.remoteChanged && canSyncMac(deps.getSnapshot())) {
+        await executeMacSync({ reason: 'mutation', silent: true }).catch(() => {});
+      }
+      return res.summary;
+    });
+  }
+
+  async function retryMacAutoSave(): Promise<void> {
+    clearMacTimer();
+    pendingMac = false;
+    await enqueue(async () => {
+      await executeMacSync({ reason: 'mutation', silent: true });
+    });
+  }
+
+  function flushOnPageHide(): boolean {
+    clearMacTimer();
+    const snap = deps.getSnapshot();
+    if (!canSyncMac(snap)) return false;
+    if (!localDirtyForMac && !pendingMac) return false;
+
+    pendingMac = false;
+    localDirtyForMac = false;
+    const coreBundle = buildCoreBundleFromSnapshot(snap);
+    void deps.sendMacKeepaliveFlush(coreBundle, snap.settings.icloudSyncPath);
+    return true;
+  }
+
+  async function applyRestoredBundle(
+    rawBundle: AnySyncBundle,
+    label: string,
+    mtimeMs?: number
+  ): Promise<void> {
+    const snap = deps.getSnapshot();
+    const normalized = normalizeIncomingSyncBundle(rawBundle);
+    const bundle = normalized.core;
+    const restoredResets = bundle.pegResetAt ?? {};
+    const restoredProgressResetAt = bundle.progressResetAt ?? 0;
+
+    const restoredSettings: UserSettings = {
+      ...createDefaultSettings(),
+      ...bundle.settings,
+      icloudSyncPath: normalizeSyncPath(bundle.settings.icloudSyncPath),
+      autoSaveEnabled: bundle.settings.autoSaveEnabled ?? snap.settings.autoSaveEnabled ?? true,
+    };
+
+    const migratedOvRaw = migrateLegacyWeakOverrides(
+      bundle.overrides,
+      bundle.reviewLogs,
+      restoredSettings.primaryTrack
+    ).overrides;
+    const migratedOv: Record<string, CorePegOverride> = {};
+    for (const [num, ov] of Object.entries(migratedOvRaw)) {
+      migratedOv[num] = stripImageFromOverride(ov);
+    }
+
+    const rebuiltCards = replayLogsToCardStates(
+      bundle.reviewLogs,
+      restoredResets,
+      restoredProgressResetAt
+    );
+
+    const hasExtractedMedia = Object.keys(normalized.extractedMedia).length > 0;
+    const nextMediaAssets = hasExtractedMedia
+      ? { ...snap.mediaAssets, ...normalized.extractedMedia }
+      : snap.mediaAssets;
+    const nextMediaIndex =
+      Object.keys(bundle.mediaIndex).length > 0 ? bundle.mediaIndex : snap.mediaIndex;
+
+    const now = Date.now();
+    const restoredMd = bundle.pegsMarkdown ?? snap.rawMarkdown;
+    const restoredMdTs = bundle.pegsMarkdownUpdatedAt ?? (restoredMd ? now : 0);
+    const restoredSessions = bundle.studySessions ?? [];
+    const restoredNotes = bundle.dailyNotes ?? {};
+    const restoredQuests = bundle.dailyQuests ?? {};
+
+    await deps.persistMergedState({
+      cards: rebuiltCards,
+      reviewLogs: bundle.reviewLogs,
+      overrides: migratedOv,
+      mediaAssets: hasExtractedMedia ? nextMediaAssets : undefined,
+      mediaIndex: nextMediaIndex,
+      settings: restoredSettings,
+      syncedAt: now,
+      pegsMarkdown: restoredMd || undefined,
+      pegsMarkdownUpdatedAt: restoredMdTs || undefined,
+      studySessions: restoredSessions,
+      dailyNotes: restoredNotes,
+      dailyQuests: restoredQuests,
+      pegResetAt: restoredResets,
+      progressResetAt: restoredProgressResetAt,
+    });
+
+    deps.applyMergedState({
+      cards: rebuiltCards,
+      reviewLogs: bundle.reviewLogs,
+      overrides: migratedOv,
+      mediaAssets: nextMediaAssets,
+      mediaIndex: nextMediaIndex,
+      settings: restoredSettings,
+      rawMarkdown: restoredMd,
+      pegsMarkdownUpdatedAt: restoredMdTs,
+      studySessions: restoredSessions,
+      dailyNotes: restoredNotes,
+      dailyQuests: restoredQuests,
+      pegResetAt: restoredResets,
+      progressResetAt: restoredProgressResetAt,
+    });
+
+    if (mtimeMs) {
+      lastKnownSyncMtime = mtimeMs;
+    }
+
+    deps.setLastSyncedAt(now);
+    deps.setCorruptedSyncInfo(null);
+    deps.setAutoSaveState({ status: 'saved', lastSavedAt: now, errorMessage: null });
+    broadcastStateUpdated();
+
+    await deps.refreshBackups();
+    deps.toast(
+      `已成功恢复到备份版本（${label}），共恢复 ${bundle.reviewLogs.length} 条复习记录`,
+      'success'
+    );
+  }
+
+  async function restoreFromBackup(
+    source: 'mac-file' | 'browser-local',
+    id: string
+  ): Promise<void> {
+    clearMacTimer();
+    clearGistTimer();
+    pendingMac = false;
+    pendingGist = false;
+
+    await enqueue(async () => {
+      await savePreRestoreSnapshot();
+      const snap = deps.getSnapshot();
+
+      if (source === 'mac-file') {
+        const res = await deps.restoreMacBackupFile(id, snap.settings.icloudSyncPath);
+        await applyRestoredBundle(res.bundle, id, res.mtimeMs);
+      } else {
+        const payload = await deps.getLocalSnapshotPayload(id);
+        if (!payload || !isValidSyncBundle(payload)) {
+          throw new Error('选中的本机快照不存在或已失效');
+        }
+        let mtimeMs: number | undefined;
+        if (snap.localBridge.available && !snap.localBridge.pathError) {
+          const pushed = await deps.pushToMacICloud(payload, snap.settings.icloudSyncPath);
+          mtimeMs = pushed.mtimeMs;
+        }
+        await applyRestoredBundle(payload, id, mtimeMs);
+      }
+    });
+  }
+
+  async function importSyncFile(file: File): Promise<MergeSummary> {
+    const text = await file.text();
+    const parsed: unknown = JSON.parse(text);
+    if (!isValidSyncBundle(parsed)) {
+      throw new Error('文件不是有效的数字桩同步包（sync.json）');
+    }
+
+    return enqueue(async () => {
+      await savePreRestoreSnapshot();
+
+      const snap = deps.getSnapshot();
+      const localBundle = buildCoreBundleFromSnapshot(snap);
+      const merged = mergeSyncBundles(localBundle, parsed, snap.mediaAssets);
+      const now = Date.now();
+      const mergedMd = merged.mergedBundle.pegsMarkdown ?? snap.rawMarkdown;
+      const mergedMdTs = merged.mergedBundle.pegsMarkdownUpdatedAt ?? snap.pegsMarkdownUpdatedAt;
+      const mergedSessions = merged.mergedBundle.studySessions ?? [];
+      const mergedNotes = merged.mergedBundle.dailyNotes ?? {};
+      const mergedQuests = merged.mergedBundle.dailyQuests ?? {};
+      const mergedResets = merged.mergedBundle.pegResetAt ?? {};
+      const mergedProgressResetAt = merged.mergedBundle.progressResetAt ?? 0;
+
+      await deps.persistMergedState({
+        cards: merged.rebuiltCards,
+        reviewLogs: merged.mergedBundle.reviewLogs,
+        overrides: merged.mergedBundle.overrides,
+        mediaAssets: merged.mediaChanged ? merged.mergedMediaAssets : undefined,
+        mediaIndex: merged.mergedBundle.mediaIndex,
+        settings: merged.mergedBundle.settings,
+        syncedAt: now,
+        pegsMarkdown: mergedMd || undefined,
+        pegsMarkdownUpdatedAt: mergedMdTs || undefined,
+        studySessions: mergedSessions,
+        dailyNotes: mergedNotes,
+        dailyQuests: mergedQuests,
+        pegResetAt: mergedResets,
+        progressResetAt: mergedProgressResetAt,
+      });
+
+      deps.applyMergedState({
+        cards: merged.rebuiltCards,
+        reviewLogs: merged.mergedBundle.reviewLogs,
+        overrides: merged.mergedBundle.overrides,
+        mediaAssets: merged.mergedMediaAssets,
+        mediaIndex: merged.mergedBundle.mediaIndex,
+        settings: merged.mergedBundle.settings,
+        rawMarkdown: mergedMd,
+        pegsMarkdownUpdatedAt: mergedMdTs,
+        studySessions: mergedSessions,
+        dailyNotes: mergedNotes,
+        dailyQuests: mergedQuests,
+        pegResetAt: mergedResets,
+        progressResetAt: mergedProgressResetAt,
+      });
+
+      deps.setLastSyncedAt(now);
+      broadcastStateUpdated();
+
+      if (!mergedMd) {
+        deps.toast(
+          `已合入 ${merged.summary.addedLogs} 条记录，但该 sync.json 尚不含词库；请在 Mac 端打开一次自动写入，或直接导入 数字桩.md`,
+          'info'
+        );
+      } else {
+        deps.toast(`导入合并成功：${formatMergeSummaryToast(merged.summary)}`, 'success');
+      }
+
+      scheduleAfterMutation({ mediaChanged: merged.mediaChanged });
+      void deps.refreshBackups();
+      return merged.summary;
+    });
+  }
+
+  function startBroadcastListener(): void {
+    if (channel) return;
+    const factory = deps.createBroadcastChannel ?? defaultCreateBroadcastChannel;
+    const ch = factory(SYNC_BROADCAST_CHANNEL);
+    if (!ch) return;
+    channel = ch;
+
+    ch.onmessage = (event: MessageEvent) => {
+      const payload = event.data as { type?: string; senderTabId?: string } | null;
+      if (!payload || payload.type !== 'state-updated' || payload.senderTabId === senderTabId) {
+        return;
+      }
+      // Reload from IndexedDB cleanly without setting dirty flags or triggering a push loop
+      void enqueue(async () => {
+        const data = await deps.loadAllLocalData();
+        deps.applyMergedState({
+          cards: data.cards,
+          reviewLogs: data.reviewLogs,
+          overrides: data.overrides,
+          mediaAssets: data.mediaAssets,
+          mediaIndex: data.mediaIndex,
+          settings: data.settings,
+          rawMarkdown: data.pegsMarkdown ?? '',
+          pegsMarkdownUpdatedAt: data.pegsMarkdownUpdatedAt,
+          studySessions: data.studySessions,
+          dailyNotes: data.dailyNotes,
+          dailyQuests: data.dailyQuests,
+          pegResetAt: data.pegResetAt,
+          progressResetAt: data.progressResetAt,
+        });
+        deps.setGistConfig(data.gistConfig);
+        deps.setGistEtag(data.gistEtag);
+        deps.setLastSyncedAt(data.lastSyncedAt);
+      }).catch(() => {});
+    };
+  }
+
+  function stopBroadcastListener(): void {
+    if (!channel) return;
+    try {
+      channel.onmessage = null;
+      channel.close();
+    } catch {
+      // Ignore close errors
+    }
+    channel = null;
+  }
+
+  function dispose(): void {
+    disposed = true;
+    clearMacTimer();
+    clearGistTimer();
+    clearSnapshotTimer();
+    stopBroadcastListener();
+  }
+
+  return {
+    enqueue,
+    scheduleAfterMutation,
+    scheduleLocalDailySnapshot,
+    cancelPendingMacAutoSave,
+    runStartupSync,
+    runFocusSync,
+    syncMacNow,
+    syncGistNow,
+    retryMacAutoSave,
+    flushOnPageHide,
+    saveTodayLocalSnapshot,
+    savePreRestoreSnapshot,
+    restoreFromBackup,
+    importSyncFile,
+    setLastKnownSyncMtime: (mtime) => {
+      lastKnownSyncMtime = mtime;
+    },
+    getLastKnownSyncMtime: () => lastKnownSyncMtime,
+    setLastKnownPegsMdMtime: (mtime) => {
+      lastKnownPegsMdMtime = mtime;
+    },
+    getLastKnownPegsMdMtime: () => lastKnownPegsMdMtime,
+    startBroadcastListener,
+    stopBroadcastListener,
+    broadcastStateUpdated,
+    dispose,
+  };
+}
+
+export const syncCoordinator = createSyncCoordinator();

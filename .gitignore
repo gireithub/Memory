@@ -3,6 +3,8 @@ dist/
 data/
 backups/
 sync.json
+sync-media.json
+sync-media*.json
 数字桩.md
 .DS_Store
 *.local

@@ -77,14 +77,71 @@ print_github_links() {
 }
 
 assert_no_private_files_tracked() {
-  local tracked_backups
+  local tracked_backups tracked_media
   tracked_backups="$(git -c core.quotepath=false ls-files "backups/" 2>/dev/null || true)"
+  tracked_media="$(git -c core.quotepath=false ls-files "sync-media*.json" 2>/dev/null || true)"
   if git -c core.quotepath=false ls-files --error-unmatch "数字桩.md" >/dev/null 2>&1 \
     || git -c core.quotepath=false ls-files --error-unmatch "sync.json" >/dev/null 2>&1 \
+    || git -c core.quotepath=false ls-files --error-unmatch "sync-media.json" >/dev/null 2>&1 \
+    || [ -n "$tracked_media" ] \
     || [ -n "$tracked_backups" ]; then
-    echo "🛑 安全拦截：检测到隐私文件（数字桩.md / sync.json / backups/）处于 Git 跟踪或暂存状态，已中止操作！"
+    echo "🛑 安全拦截：检测到隐私文件（数字桩.md / sync.json / sync-media.json / backups/）处于 Git 跟踪或暂存状态，已中止操作！"
     exit 1
   fi
+}
+
+read_working_package_version() {
+  node -e '
+    const fs = require("fs");
+    try {
+      const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+      const v = typeof pkg.version === "string" ? pkg.version.trim() : "";
+      process.stdout.write(v || "1.0.0");
+    } catch {
+      process.stdout.write("1.0.0");
+    }
+  '
+}
+
+read_head_package_version() {
+  local head_pkg
+  head_pkg="$(git show HEAD:package.json 2>/dev/null || true)"
+  if [ -z "$head_pkg" ]; then
+    return 0
+  fi
+  printf '%s' "$head_pkg" | node -e '
+    const fs = require("fs");
+    try {
+      const raw = fs.readFileSync(0, "utf8");
+      const pkg = JSON.parse(raw);
+      const v = typeof pkg.version === "string" ? pkg.version.trim() : "";
+      process.stdout.write(v);
+    } catch {
+      // Ignore invalid HEAD package.json
+    }
+  '
+}
+
+sync_lockfile_version() {
+  local target_version="$1"
+  node -e '
+    const fs = require("fs");
+    const next = process.argv[1];
+    if (!next || !fs.existsSync("package-lock.json")) process.exit(0);
+    const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+    let changed = false;
+    if (lock.version !== next) {
+      lock.version = next;
+      changed = true;
+    }
+    if (lock.packages && lock.packages[""] && lock.packages[""].version !== next) {
+      lock.packages[""].version = next;
+      changed = true;
+    }
+    if (changed) {
+      fs.writeFileSync("package-lock.json", JSON.stringify(lock, null, 2) + "\n", "utf8");
+    }
+  ' "$target_version"
 }
 
 bump_project_version() {
@@ -94,7 +151,7 @@ bump_project_version() {
     const level = process.argv[1] || "patch";
     const pkgPath = "package.json";
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-    const parts = String(pkg.version || "0.2.0").split(".").map((n) => parseInt(n, 10) || 0);
+    const parts = String(pkg.version || "1.0.0").split(".").map((n) => parseInt(n, 10) || 0);
     while (parts.length < 3) parts.push(0);
     if (level === "major") {
       parts[0] += 1; parts[1] = 0; parts[2] = 0;
@@ -180,11 +237,20 @@ sync_to_github() {
     fi
 
     if [ "$bump_level" != "none" ]; then
-      bumped_version="$(bump_project_version "$bump_level")"
-      echo "🏷️  自动递增版本号至：v${bumped_version}"
+      local head_version working_version
+      head_version="$(read_head_package_version)"
+      working_version="$(read_working_package_version)"
+      if [ -n "$head_version" ] && [ -n "$working_version" ] && [ "$working_version" != "$head_version" ]; then
+        bumped_version="$working_version"
+        sync_lockfile_version "$working_version"
+        echo "🏷️  检测到工作区已变更版本号（v${head_version} → v${working_version}），沿用当前版本不重复递增"
+      else
+        bumped_version="$(bump_project_version "$bump_level")"
+        echo "🏷️  自动递增版本号至：v${bumped_version}"
+      fi
     fi
 
-    echo "📦 正在暂存变更（数字桩.md、sync.json、backups/ 等隐私文件由 .gitignore 自动忽略）..."
+    echo "📦 正在暂存变更（数字桩.md、sync.json、sync-media.json、backups/ 等隐私文件由 .gitignore 自动忽略）..."
     git add -A
     assert_no_private_files_tracked
 

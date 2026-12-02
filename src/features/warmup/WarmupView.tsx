@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Check, Eye, RotateCcw, Sparkles, X } from 'lucide-react';
 import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
-import { useApp } from '../../context/AppContext';
 import type { DailyQuestStage, WarmupSubMode } from '../../core/dailyQuests';
 import { MAJOR_SYSTEM_RULES } from '../../core/pegParser';
+import { shuffleArray } from '../../core/shuffle';
+import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
+import { useProgressStore, useUiStore } from '../../stores';
 import type { DailyQuestCompletion } from '../../types/peg';
 
 const WARMUP_MODE_LABELS: Record<WarmupSubMode, string> = {
@@ -75,7 +77,7 @@ function buildWarmupDeck(mode: WarmupSubMode, limit?: number): WarmupCard[] {
     }
   } else {
     const count = limit ?? 20;
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < count; i += 1) {
       const r1 = MAJOR_SYSTEM_RULES[Math.floor(Math.random() * 10)];
       const r2 = MAJOR_SYSTEM_RULES[Math.floor(Math.random() * 10)];
       const s1 = r1.sounds[Math.floor(Math.random() * r1.sounds.length)];
@@ -95,7 +97,7 @@ function buildWarmupDeck(mode: WarmupSubMode, limit?: number): WarmupCard[] {
       });
     }
   }
-  const shuffled = cards.sort(() => Math.random() - 0.5);
+  const shuffled = shuffleArray(cards);
   return limit ? shuffled.slice(0, limit) : shuffled;
 }
 
@@ -108,8 +110,8 @@ const SoundPillList: React.FC<{
   const resolvedAlign = align ?? (size === 'lg' ? 'center' : 'left');
   const pillCls =
     size === 'lg'
-      ? 'inline-flex items-center justify-center min-w-[3.25rem] px-4 py-2 rounded-2xl font-mono text-3xl sm:text-4xl font-extrabold tracking-tight bg-indigo-50 text-indigo-700 border border-indigo-200/90 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-400/35 shadow-xs'
-      : 'inline-flex items-center justify-center min-w-[1.85rem] px-2 py-0.5 rounded-lg font-mono text-xs sm:text-sm font-bold bg-indigo-50 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-400/30';
+      ? 'inline-flex items-center justify-center min-w-[3.25rem] px-4 py-2 rounded-xl font-mono text-3xl sm:text-4xl font-extrabold tracking-tight bg-indigo-50/80 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-500/35'
+      : 'inline-flex items-center justify-center min-w-[1.85rem] px-2 py-0.5 rounded-md font-mono text-xs sm:text-sm font-bold bg-indigo-50/80 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-500/30';
 
   return (
     <div
@@ -130,7 +132,7 @@ const SoundPillList: React.FC<{
       </div>
       {extraNote && (
         <span
-          className={`inline-flex items-center rounded-full border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 font-medium ${
+          className={`inline-flex items-center rounded-full border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#1e293b]/70 text-slate-600 dark:text-slate-300 font-medium ${
             size === 'lg' ? 'px-3 py-1 text-xs sm:text-sm' : 'px-2 py-0.5 text-[11px]'
           }`}
         >
@@ -142,14 +144,13 @@ const SoundPillList: React.FC<{
 };
 
 export const WarmupView: React.FC = () => {
-  const {
-    trainIntent,
-    recordStudySession,
-    completeDailyQuest,
-    launchNextDailyQuest,
-    setActiveTab,
-    setMobileTrainingActive,
-  } = useApp();
+  const trainIntent = useUiStore((s) => s.trainIntent);
+  const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
+  const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
+
+  const recordStudySession = useProgressStore((s) => s.recordStudySession);
+  const completeDailyQuest = useProgressStore((s) => s.completeDailyQuest);
 
   const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
   const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
@@ -168,7 +169,6 @@ export const WarmupView: React.FC = () => {
   const sessionLoggedRef = useRef<boolean>(false);
   const handledNonceRef = useRef<number>(0);
   const isMistakeRetryRef = useRef<boolean>(false);
-  const initialCountRef = useRef<number>(10);
 
   const current = deck[idx];
   const finished = idx >= deck.length;
@@ -185,7 +185,6 @@ export const WarmupView: React.FC = () => {
       isRetry: false,
     }));
     isMistakeRetryRef.current = Boolean(customCards);
-    initialCountRef.current = nextDeck.length;
     setActiveQuest(stage);
     setQuestResult(null);
     setMode(subMode);
@@ -237,7 +236,6 @@ export const WarmupView: React.FC = () => {
 
   const restart = useCallback((nextMode: WarmupSubMode) => {
     const nextDeck = buildWarmupDeck(nextMode);
-    initialCountRef.current = nextDeck.length;
     setActiveQuest(null);
     setQuestResult(null);
     setMode(nextMode);
@@ -268,7 +266,6 @@ export const WarmupView: React.FC = () => {
             prev.some((c) => c.id === current.id) ? prev : [...prev, current]
           );
         }
-        // Always append wrong card to the end of the training queue
         setDeck((prev) => [...prev, { ...current, isRetry: true }]);
         setRetryCount((n) => n + 1);
         setRequeueHint(`「${current.prompt}」已加入队尾重练`);
@@ -279,24 +276,14 @@ export const WarmupView: React.FC = () => {
     [current, finished, revealed]
   );
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.code === 'Space') {
-        e.preventDefault();
-        if (!revealed && !finished) setRevealed(true);
-        else if (revealed) handleJudge(true);
-      } else if (revealed && (e.key === '1' || e.key === 'ArrowLeft' || e.key === 'x' || e.key === 'X')) {
-        e.preventDefault();
-        handleJudge(false);
-      } else if (revealed && (e.key === '2' || e.key === 'ArrowRight')) {
-        e.preventDefault();
-        handleJudge(true);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [finished, handleJudge, revealed]);
+  useTrainingShortcuts({
+    enabled: !finished && Boolean(current),
+    revealed,
+    finished,
+    onReveal: () => setRevealed(true),
+    onPass: () => handleJudge(true),
+    onFail: () => handleJudge(false),
+  });
 
   const accuracy = useMemo(() => {
     const total = firstPassed + firstMissed;
@@ -304,56 +291,67 @@ export const WarmupView: React.FC = () => {
   }, [firstMissed, firstPassed]);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       {activeQuest && (
         <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
       )}
 
-      {/* Mode selector */}
+      {/* Mode selector + rule table toggle */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="inline-flex rounded-xl bg-slate-200/70 dark:bg-slate-800/80 p-1">
-          {[
-            { id: 'digit-to-sound', label: '数字 → 辅音' },
-            { id: 'sound-to-digit', label: '辅音 → 数字' },
-            { id: 'pair-decode', label: '双辅音解码' },
-          ].map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => restart(item.id as WarmupSubMode)}
-              className={`px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer ${
-                mode === item.id
-                  ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
+        <div
+          role="tablist"
+          aria-label="热身子模式"
+          className="inline-flex items-center p-0.5 rounded-xl bg-slate-100/90 dark:bg-[#0b1120] border border-slate-200/80 dark:border-slate-800"
+        >
+          {(
+            [
+              { id: 'digit-to-sound', label: '数字 → 辅音' },
+              { id: 'sound-to-digit', label: '辅音 → 数字' },
+              { id: 'pair-decode', label: '双辅音解码' },
+            ] as const
+          ).map((item) => {
+            const active = mode === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => restart(item.id)}
+                className={`touch-btn px-2.5 sm:px-3 py-1 rounded-[10px] text-xs font-semibold transition-colors cursor-pointer border ${
+                  active
+                    ? 'bg-white dark:bg-[#1e293b] text-slate-900 dark:text-slate-100 border-slate-200/90 dark:border-slate-700/80'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
         </div>
 
         <button
           type="button"
           onClick={() => setShowTable((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-400 transition cursor-pointer"
+          className="touch-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 hover:border-indigo-400 dark:hover:border-indigo-500/70 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
         >
-          <BookOpen className="w-3.5 h-3.5 text-indigo-500" />
-          {showTable ? '收起速记表' : '展开 0～9 规则速记表'}
+          <BookOpen className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+          {showTable ? '收起速记表' : '0～9 规则速记表'}
         </button>
       </div>
 
       {showTable && (
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 overflow-x-auto">
-          <p className="text-xs text-slate-500 mb-3">
+        <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-4 overflow-x-auto">
+          <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
             Major System 核心：只看发音不看拼写，元音 a/e/i/o/u 及 w/h/y 全部忽略，双写同音算 1 个。
           </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {MAJOR_SYSTEM_RULES.map((r) => (
               <div
                 key={r.digit}
-                className="flex items-start gap-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 px-3 py-2.5 text-sm"
+                className="flex items-start gap-3 rounded-xl bg-slate-50 dark:bg-[#1e293b]/55 border border-slate-200/70 dark:border-slate-800 px-3 py-2.5 text-sm"
               >
-                <span className="w-8 h-8 rounded-lg bg-indigo-600 text-white font-mono font-bold flex items-center justify-center shrink-0 mt-0.5">
+                <span className="w-8 h-8 rounded-lg bg-indigo-600 text-white font-mono font-bold tabular-nums flex items-center justify-center shrink-0 mt-0.5">
                   {r.digit}
                 </span>
                 <div className="min-w-0 space-y-1">
@@ -366,7 +364,7 @@ export const WarmupView: React.FC = () => {
         </div>
       )}
 
-      {/* Main Card Stage */}
+      {/* Main Stage */}
       {finished ? (
         activeQuest ? (
           <QuestCompletionCard
@@ -381,28 +379,31 @@ export const WarmupView: React.FC = () => {
             onReplayStage={() => startQuestDeck(activeQuest)}
           />
         ) : (
-          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4">
-            <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
-              <Sparkles className="w-7 h-7" />
+          <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-7 sm:p-8 text-center space-y-4">
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400">
+              <Sparkles className="w-6 h-6" />
             </div>
-            <h3 className="text-xl font-bold">本轮规则热身完成！</h3>
-            <p className="text-sm text-slate-500">
-              首答正确率 <span className="font-bold text-emerald-600 dark:text-emerald-400">{accuracy}%</span>
+            <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">本轮规则热身完成！</h3>
+            <p className="text-sm text-slate-500 dark:text-slate-400 tabular-nums">
+              首答正确率{' '}
+              <span className="font-bold text-emerald-600 dark:text-emerald-400">{accuracy}%</span>
               （首答过关 {firstPassed} 次 · 队尾重练 {retryCount} 次）
             </p>
             <div className="flex flex-wrap justify-center gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => restart(mode)}
-                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 cursor-pointer"
+                className="touch-btn inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" /> 再练一轮
               </button>
               {mode !== 'pair-decode' && (
                 <button
                   type="button"
-                  onClick={() => restart(mode === 'digit-to-sound' ? 'sound-to-digit' : 'pair-decode')}
-                  className="px-5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                  onClick={() =>
+                    restart(mode === 'digit-to-sound' ? 'sound-to-digit' : 'pair-decode')
+                  }
+                  className="touch-btn px-5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                 >
                   进入下一难度 →
                 </button>
@@ -411,19 +412,31 @@ export const WarmupView: React.FC = () => {
           </div>
         )
       ) : (
-        <div className="flex flex-col gap-3.5">
-          <div className="flex items-center justify-between text-xs text-slate-500 px-1">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold tabular-nums">
-                进度 {idx + 1} / {deck.length}
-              </span>
-              {retryCount > 0 && (
-                <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-300 text-[11px] font-semibold">
-                  队尾重练 +{retryCount}
+        <div className="min-h-[calc(100dvh-10.5rem)] md:min-h-0 flex flex-col gap-3">
+          {/* Progress header */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-0.5 tabular-nums">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                  {idx + 1} / {deck.length}
                 </span>
-              )}
+                {retryCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-[11px] font-semibold">
+                    队尾重练 +{retryCount}
+                  </span>
+                )}
+              </div>
+              <span>首答正确率 {accuracy}%</span>
             </div>
-            <span>首答正确率 {accuracy}%</span>
+
+            <div className="h-1 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-indigo-600 transition-all duration-300"
+                style={{
+                  width: `${Math.min(100, ((idx + (revealed ? 1 : 0)) / Math.max(1, deck.length)) * 100)}%`,
+                }}
+              />
+            </div>
           </div>
 
           {requeueHint && (
@@ -432,129 +445,149 @@ export const WarmupView: React.FC = () => {
             </div>
           )}
 
-          <div
-            onClick={() => !revealed && setRevealed(true)}
-            className="relative min-h-[260px] sm:min-h-[330px] rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none active:scale-[0.995] transition"
-          >
-            {current.isRetry && (
-              <span className="absolute top-4 left-4 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
-                错题重练
-              </span>
-            )}
+          {/* Centered card stage */}
+          <div className="flex-1 flex flex-col justify-center">
+            <div
+              onClick={() => !revealed && setRevealed(true)}
+              className="relative min-h-[260px] sm:min-h-[330px] rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none active:scale-[0.995] transition-transform"
+            >
+              {current.isRetry && (
+                <span className="absolute top-3.5 left-3.5 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25">
+                  错题重练
+                </span>
+              )}
 
-            <p className="text-xs font-medium text-slate-400 mb-4">{current.promptSub}</p>
+              <p className="text-xs font-medium text-slate-400 dark:text-slate-500 mb-4">
+                {current.promptSub}
+              </p>
 
-            {/* Front Prompt */}
-            {current.kind === 'digit-to-sound' ? (
-              <div className="font-mono text-7xl sm:text-8xl font-extrabold tracking-tight text-slate-900 dark:text-white tabular-nums">
-                {current.prompt}
-              </div>
-            ) : current.kind === 'sound-to-digit' ? (
-              <div className="inline-flex items-center justify-center min-w-[5.5rem] px-6 py-3 rounded-3xl font-mono text-5xl sm:text-6xl font-extrabold tracking-tight bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-500/15 dark:text-indigo-200 dark:border-indigo-400/35 shadow-xs">
-                {current.prompt}
-              </div>
-            ) : (
-              <div className="flex items-center justify-center gap-3 sm:gap-4">
-                {(current.promptTokens ?? []).map((tok, tokIdx) => (
-                  <React.Fragment key={`${tok}-${tokIdx}`}>
-                    {tokIdx > 0 && (
-                      <span className="text-2xl font-bold text-slate-300 dark:text-slate-600">+</span>
-                    )}
-                    <span className="inline-flex items-center justify-center min-w-[4.5rem] px-5 py-3 rounded-2xl font-mono text-4xl sm:text-5xl font-extrabold tracking-tight bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-500/15 dark:text-indigo-200 dark:border-indigo-400/35 shadow-xs">
-                      {tok}
-                    </span>
-                  </React.Fragment>
-                ))}
-              </div>
-            )}
+              {/* Front Prompt */}
+              {current.kind === 'digit-to-sound' ? (
+                <div className="font-mono text-7xl sm:text-8xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50 tabular-nums leading-none">
+                  {current.prompt}
+                </div>
+              ) : current.kind === 'sound-to-digit' ? (
+                <div className="inline-flex items-center justify-center min-w-[5.5rem] px-6 py-3 rounded-2xl font-mono text-5xl sm:text-6xl font-extrabold tracking-tight bg-indigo-50/80 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-200 dark:border-indigo-500/35">
+                  {current.prompt}
+                </div>
+              ) : (
+                <div className="flex items-center justify-center gap-3 sm:gap-4">
+                  {(current.promptTokens ?? []).map((tok, tokIdx) => (
+                    <React.Fragment key={`${tok}-${tokIdx}`}>
+                      {tokIdx > 0 && (
+                        <span className="text-2xl font-bold text-slate-300 dark:text-slate-600">
+                          +
+                        </span>
+                      )}
+                      <span className="inline-flex items-center justify-center min-w-[4.5rem] px-5 py-3 rounded-2xl font-mono text-4xl sm:text-5xl font-extrabold tracking-tight bg-indigo-50/80 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-200 dark:border-indigo-500/35">
+                        {tok}
+                      </span>
+                    </React.Fragment>
+                  ))}
+                </div>
+              )}
 
-            {/* Revealed Answer */}
-            {revealed ? (
-              <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800 w-full max-w-md space-y-3 animate-fadeIn">
-                {current.kind === 'digit-to-sound' && current.answerSounds ? (
-                  <SoundPillList
-                    sounds={current.answerSounds}
-                    extraNote={current.answerExtraNote}
-                    size="lg"
-                  />
-                ) : current.kind === 'sound-to-digit' ? (
-                  <div className="flex flex-col items-center gap-3">
-                    <div className="font-mono text-5xl sm:text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums">
-                      {current.answer}
-                    </div>
-                    {current.answerSounds && (
-                      <div className="flex flex-col items-center gap-1.5">
-                        <span className="text-[11px] text-slate-400">同数字全部辅音</span>
-                        <SoundPillList
-                          sounds={current.answerSounds}
-                          extraNote={current.answerExtraNote}
-                          size="sm"
-                          align="center"
-                        />
+              {/* Revealed Answer */}
+              {revealed ? (
+                <div className="mt-6 pt-5 border-t border-slate-200/80 dark:border-slate-800 w-full max-w-md space-y-3">
+                  {current.kind === 'digit-to-sound' && current.answerSounds ? (
+                    <SoundPillList
+                      sounds={current.answerSounds}
+                      extraNote={current.answerExtraNote}
+                      size="lg"
+                    />
+                  ) : current.kind === 'sound-to-digit' ? (
+                    <div className="flex flex-col items-center gap-3">
+                      <div className="font-mono text-5xl sm:text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums leading-none">
+                        {current.answer}
                       </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center gap-3">
-                    <div className="font-mono text-5xl sm:text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums">
-                      {current.answer}
-                    </div>
-                    {current.pairBreakdown && (
-                      <div className="flex items-center justify-center gap-2">
-                        {current.pairBreakdown.map((item, i) => (
-                          <span
-                            key={`${item.sound}-${i}`}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 font-mono text-xs font-bold text-slate-700 dark:text-slate-200"
-                          >
-                            <span className="text-indigo-600 dark:text-indigo-400">{item.sound}</span>
-                            <span className="text-slate-400">→</span>
-                            <span>{item.digit}</span>
+                      {current.answerSounds && (
+                        <div className="flex flex-col items-center gap-1.5">
+                          <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                            同数字全部辅音
                           </span>
-                        ))}
+                          <SoundPillList
+                            sounds={current.answerSounds}
+                            extraNote={current.answerExtraNote}
+                            size="sm"
+                            align="center"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-center gap-3">
+                      <div className="font-mono text-5xl sm:text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums leading-none">
+                        {current.answer}
                       </div>
-                    )}
-                  </div>
-                )}
-                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">{current.tip}</p>
-              </div>
-            ) : (
-              <div className="mt-8 inline-flex items-center gap-1.5 text-xs text-slate-400">
-                <Eye className="w-4 h-4" />
-                <span>点击卡片或按空格键翻面核对</span>
-              </div>
-            )}
+                      {current.pairBreakdown && (
+                        <div className="flex items-center justify-center gap-2">
+                          {current.pairBreakdown.map((item, i) => (
+                            <span
+                              key={`${item.sound}-${i}`}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 font-mono text-xs font-bold text-slate-700 dark:text-slate-200 tabular-nums"
+                            >
+                              <span className="text-indigo-600 dark:text-indigo-400">
+                                {item.sound}
+                              </span>
+                              <span className="text-slate-400">→</span>
+                              <span>{item.digit}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                    {current.tip}
+                  </p>
+                </div>
+              ) : (
+                <div className="mt-8 inline-flex items-center gap-1.5 text-xs text-slate-400 dark:text-slate-500">
+                  <Eye className="w-4 h-4" />
+                  <span>点击卡片翻面核对</span>
+                  <kbd className="desktop-kbd ml-1">Space</kbd>
+                </div>
+              )}
+            </div>
           </div>
 
-          <div className="pb-[calc(1rem+env(safe-area-inset-bottom,0px))] md:pb-0">
+          {/* Bottom thumb-zone controls */}
+          <div className="pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:pb-0">
             {!revealed ? (
               <button
                 type="button"
                 onClick={() => setRevealed(true)}
-                className="w-full py-4 rounded-2xl bg-indigo-600 text-white font-semibold text-base shadow-sm hover:bg-indigo-700 active:scale-[0.99] transition cursor-pointer"
+                className="touch-btn w-full py-4 rounded-2xl bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
               >
-                翻面核对 <span className="hidden sm:inline opacity-75 text-xs ml-1">[Space]</span>
+                <span>翻面核对</span>
+                <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
+                  Space
+                </kbd>
               </button>
             ) : (
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
                   onClick={() => handleJudge(false)}
-                  className="flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-rose-50 text-rose-700 border-2 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900 font-bold active:scale-[0.98] transition cursor-pointer"
+                  className="touch-btn flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-1.5 text-base">
-                    <X className="w-5 h-5" /> 错 · 卡壳
-                    <span className="hidden sm:inline text-xs font-normal opacity-70">[1]</span>
+                    <X className="w-5 h-5" /> 卡壳
+                    <kbd className="desktop-kbd">1</kbd>
                   </span>
                   <span className="text-[11px] font-medium opacity-75 mt-0.5">加入队尾重练</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => handleJudge(true)}
-                  className="flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-emerald-600 text-white border-2 border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition cursor-pointer shadow-xs"
+                  className="touch-btn flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-1.5 text-base">
-                    <Check className="w-5 h-5" /> 对 · 过关
-                    <span className="hidden sm:inline text-xs font-normal opacity-80">[Space]</span>
+                    <Check className="w-5 h-5" /> 过关
+                    <kbd className="desktop-kbd bg-emerald-500/40 border-emerald-300/40 text-white">
+                      Space
+                    </kbd>
                   </span>
                   <span className="text-[11px] font-medium text-emerald-100 mt-0.5">继续下一题</span>
                 </button>

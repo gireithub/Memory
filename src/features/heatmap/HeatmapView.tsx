@@ -1,40 +1,54 @@
 import React, { useMemo, useState } from 'react';
 import { Flame, PencilLine } from 'lucide-react';
-import { useApp } from '../../context/AppContext';
+import {
+  DirectionSegmentedControl,
+  TrackSegmentedControl,
+} from '../../components/TrackDirectionBar';
 import { computePegMastery } from '../../core/fsrsEngine';
+import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
 import type { Direction, MasteryStatus, Track } from '../../types/peg';
 
 const STATUS_STYLE: Record<MasteryStatus, { label: string; cell: string; dot: string }> = {
   unseen: {
     label: '未学',
-    cell: 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-800/70 dark:text-slate-400 dark:border-slate-800',
+    cell: 'bg-slate-50 text-slate-500 border-slate-200/80 hover:border-slate-300 dark:bg-[#0b1120] dark:text-slate-400 dark:border-slate-800 dark:hover:border-slate-700',
     dot: 'bg-slate-300 dark:bg-slate-600',
   },
   weak: {
     label: '弱桩/易忘',
-    cell: 'bg-rose-100 text-rose-900 border-rose-300 dark:bg-rose-950/80 dark:text-rose-200 dark:border-rose-800',
+    cell: 'bg-rose-50/90 text-rose-900 border-rose-200/90 hover:border-rose-400 dark:bg-rose-950/60 dark:text-rose-200 dark:border-rose-800/80 dark:hover:border-rose-700',
     dot: 'bg-rose-500',
   },
   slow: {
     label: '慢桩 (>3s)',
-    cell: 'bg-orange-100 text-orange-900 border-orange-300 dark:bg-orange-950/70 dark:text-orange-200 dark:border-orange-800',
+    cell: 'bg-orange-50/90 text-orange-900 border-orange-200/90 hover:border-orange-400 dark:bg-orange-950/55 dark:text-orange-200 dark:border-orange-800/80 dark:hover:border-orange-700',
     dot: 'bg-orange-500',
   },
   familiar: {
     label: '基本熟练',
-    cell: 'bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-800',
+    cell: 'bg-amber-50/90 text-amber-900 border-amber-200/90 hover:border-amber-400 dark:bg-amber-950/50 dark:text-amber-200 dark:border-amber-800/80 dark:hover:border-amber-700',
     dot: 'bg-amber-400',
   },
   reflex: {
     label: '条件反射',
-    cell: 'bg-emerald-100 text-emerald-900 border-emerald-300 dark:bg-emerald-950/70 dark:text-emerald-200 dark:border-emerald-800',
+    cell: 'bg-emerald-50/90 text-emerald-900 border-emerald-200/90 hover:border-emerald-400 dark:bg-emerald-950/55 dark:text-emerald-200 dark:border-emerald-800/80 dark:hover:border-emerald-700',
     dot: 'bg-emerald-500',
   },
 };
 
 export const HeatmapView: React.FC = () => {
-  const { pegs, cards, reviewLogs, pegResetAt, settings, launchTrain, setEditingPegNum } = useApp();
-  const [track, setTrack] = useState<Track>(settings.primaryTrack);
+  const pegs = usePegStore((s) => s.pegs);
+  const cards = useProgressStore((s) => s.cards);
+  const reviewLogs = useProgressStore((s) => s.reviewLogs);
+  const cardLogIndex = useProgressStore((s) => s.cardLogIndex);
+  const pegResetAt = useProgressStore((s) => s.pegResetAt);
+  const progressResetAt = useProgressStore((s) => s.progressResetAt);
+  const primaryTrack = useSyncStore((s) => s.settings.primaryTrack);
+  const targetResponseMs = useSyncStore((s) => s.settings.targetResponseMs);
+  const launchTrain = useUiStore((s) => s.launchTrain);
+  const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
+
+  const [track, setTrack] = useState<Track>(primaryTrack);
   const [direction, setDirection] = useState<Direction>('forward');
 
   const { singles, doubles, counts, weakSlowNums } = useMemo(() => {
@@ -55,10 +69,12 @@ export const HeatmapView: React.FC = () => {
         direction,
         cards,
         reviewLogs,
-        settings.targetResponseMs,
+        targetResponseMs,
         now,
         peg.flaggedWeakTracks[track],
-        pegResetAt
+        pegResetAt,
+        cardLogIndex,
+        progressResetAt
       );
       countsMap[m.status] += 1;
       if (m.status === 'weak' || m.status === 'slow') {
@@ -73,14 +89,26 @@ export const HeatmapView: React.FC = () => {
       counts: countsMap,
       weakSlowNums: weakNums,
     };
-  }, [cards, direction, pegResetAt, pegs, reviewLogs, settings.targetResponseMs, track]);
+  }, [
+    cardLogIndex,
+    cards,
+    direction,
+    pegResetAt,
+    pegs,
+    progressResetAt,
+    reviewLogs,
+    targetResponseMs,
+    track,
+  ]);
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-xl font-extrabold">0～9 & 00～99 反应时热力图</h2>
-          <p className="text-xs text-slate-500">点击任意数字格子可查看/编辑个人画面笔记、配图或替换弱桩</p>
+          <h2 className="text-xl font-extrabold tracking-tight">0～9 &amp; 00～99 反应时热力图</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            点击任意数字格子可查看/编辑个人画面笔记、配图或替换弱桩
+          </p>
         </div>
 
         {weakSlowNums.length > 0 && (
@@ -94,7 +122,7 @@ export const HeatmapView: React.FC = () => {
                 specificNums: weakSlowNums,
               })
             }
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 text-white text-xs sm:text-sm font-bold hover:bg-rose-700 cursor-pointer"
+            className="touch-btn inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 text-white text-xs sm:text-sm font-bold hover:bg-rose-700 transition-colors cursor-pointer tabular-nums"
           >
             <Flame className="w-4 h-4" /> 轰炸全部红/橙慢桩 ({weakSlowNums.length})
           </button>
@@ -102,56 +130,24 @@ export const HeatmapView: React.FC = () => {
       </div>
 
       {/* Controls & Legend */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5 text-xs">
-            {[
-              { id: 'zh', label: '中文' },
-              { id: 'en', label: 'Major System' },
-              { id: 'both', label: '双语' },
-            ].map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTrack(t.id as Track)}
-                className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
-                  track === t.id
-                    ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs'
-                    : 'text-slate-500'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5 text-xs">
-            {[
-              { id: 'forward', label: '正向' },
-              { id: 'reverse', label: '反向' },
-            ].map((d) => (
-              <button
-                key={d.id}
-                type="button"
-                onClick={() => setDirection(d.id as Direction)}
-                className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
-                  direction === d.id
-                    ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs'
-                    : 'text-slate-500'
-                }`}
-              >
-                {d.label}
-              </button>
-            ))}
-          </div>
+          <TrackSegmentedControl value={track} onChange={setTrack} includeBoth size="sm" />
+          <DirectionSegmentedControl
+            value={direction}
+            onChange={setDirection}
+            includeMixed={false}
+            size="sm"
+          />
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-xs">
           {(['reflex', 'familiar', 'slow', 'weak', 'unseen'] as MasteryStatus[]).map((st) => (
             <span key={st} className="inline-flex items-center gap-1.5">
-              <span className={`w-2.5 h-2.5 rounded-full ${STATUS_STYLE[st].dot}`} />
+              <span className={`w-2 h-2 rounded-full ${STATUS_STYLE[st].dot}`} />
               <span className="text-slate-600 dark:text-slate-300">
-                {STATUS_STYLE[st].label} <strong className="tabular-nums">{counts[st]}</strong>
+                {STATUS_STYLE[st].label}{' '}
+                <strong className="font-mono tabular-nums">{counts[st]}</strong>
               </span>
             </span>
           ))}
@@ -159,8 +155,8 @@ export const HeatmapView: React.FC = () => {
       </div>
 
       {/* 0-9 Row */}
-      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3 sm:p-4 space-y-2">
-        <div className="text-xs font-bold text-slate-500">单位数 0～9</div>
+      <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 sm:p-4 space-y-2">
+        <div className="text-xs font-bold text-slate-500 dark:text-slate-400">单位数 0～9</div>
         <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
           {singles.map(({ peg, metrics }) => (
             <button
@@ -168,7 +164,7 @@ export const HeatmapView: React.FC = () => {
               type="button"
               onClick={() => setEditingPegNum(peg.num)}
               title={`${peg.num} ${peg.zhWord} / ${peg.enWord}`}
-              className={`rounded-xl border p-1.5 sm:p-2 text-center transition hover:scale-[1.03] cursor-pointer ${
+              className={`touch-btn rounded-xl border p-1.5 sm:p-2 text-center transition-colors cursor-pointer ${
                 STATUS_STYLE[metrics.status].cell
               }`}
             >
@@ -187,9 +183,11 @@ export const HeatmapView: React.FC = () => {
       </div>
 
       {/* 00-99 10x10 Grid */}
-      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3 sm:p-4 space-y-2">
+      <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 sm:p-4 space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-xs font-bold text-slate-500">两位数 00～99 矩阵</span>
+          <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
+            两位数 00～99 矩阵
+          </span>
           <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
             <PencilLine className="w-3 h-3" /> 点击格子编辑笔记/配图
           </span>
@@ -201,7 +199,7 @@ export const HeatmapView: React.FC = () => {
               type="button"
               onClick={() => setEditingPegNum(peg.num)}
               title={`${peg.num} ${peg.zhWord} / ${peg.enWord} (${peg.enCode})`}
-              className={`rounded-xl border p-1.5 sm:p-2 text-center transition hover:scale-[1.03] cursor-pointer ${
+              className={`touch-btn rounded-xl border p-1.5 sm:p-2 text-center transition-colors cursor-pointer ${
                 STATUS_STYLE[metrics.status].cell
               }`}
             >

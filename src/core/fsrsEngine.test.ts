@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyReviewToCard,
+  buildCardLogIndex,
   computePegMastery,
   makeCardKey,
   replayLogsToCardStates,
+  updateCardLogIndex,
 } from './fsrsEngine';
-import type { ReviewLogEvent } from '../types/peg';
+import type { Direction, RatingLevel, ReviewLogEvent, Track } from '../types/peg';
 
 describe('fsrsEngine', () => {
   it('tracks independent schedules per track x direction and advances due dates', () => {
@@ -85,5 +87,195 @@ describe('fsrsEngine', () => {
     const cardsAfter = replayLogsToCardStates(logsAfter, pegResetAt);
     expect(cardsAfter[zhKey]?.reps).toBe(1);
     expect(computePegMastery('09', 'zh', 'forward', cardsAfter, logsAfter, 1500, tAfter + 1000, false, pegResetAt).status).toBe('familiar');
+  });
+
+  it('matches linear scan 100% identically across random logs, pegResetAt, and progressResetAt', () => {
+    // Deterministic LCG PRNG for reproducible exhaustive verification
+    let seed = 421337;
+    const nextInt = (max: number): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % max;
+    };
+
+    const nums = ['0', '3', '7', '00', '05', '12', '24', '39', '58', '71', '88', '99'];
+    const tracks: Track[] = ['zh', 'en', 'both'];
+    const directions: Direction[] = ['forward', 'reverse'];
+    const ratings: RatingLevel[] = [1, 2, 3, 4];
+
+    const baseTs = new Date('2026-11-01T00:00:00Z').getTime();
+    const logs: ReviewLogEvent[] = [];
+
+    for (let i = 0; i < 600; i += 1) {
+      const num = nums[nextInt(nums.length)];
+      const track = tracks[nextInt(tracks.length)];
+      const direction = directions[nextInt(directions.length)];
+      const rating = ratings[nextInt(ratings.length)];
+      const responseMs = 400 + nextInt(5200);
+      const ts = baseTs + i * 3_600_000 + nextInt(1000);
+      logs.push({
+        id: `rand-${i}`,
+        cardKey: makeCardKey(num, track, direction),
+        num,
+        track,
+        direction,
+        rating,
+        responseMs,
+        mode: i % 3 === 0 ? 'speed' : 'flashcard',
+        ts,
+      });
+    }
+
+    const midTs = baseTs + 250 * 3_600_000;
+    const lateTs = baseTs + 420 * 3_600_000;
+    const nowMs = baseTs + 650 * 3_600_000;
+
+    const pegResetAt: Record<string, number> = {
+      '00:zh': midTs,
+      '12:en': lateTs,
+      '58:both': midTs + 50_000,
+      '99:zh': nowMs + 10_000, // resets all logs for 99:zh
+    };
+
+    const scenarios = [
+      { pegReset: undefined, progressResetAt: 0 },
+      { pegReset: pegResetAt, progressResetAt: 0 },
+      { pegReset: undefined, progressResetAt: midTs },
+      { pegReset: pegResetAt, progressResetAt: midTs - 10 * 3_600_000 },
+      { pegReset: pegResetAt, progressResetAt: lateTs },
+    ];
+
+    for (const scenario of scenarios) {
+      const cards = replayLogsToCardStates(logs, scenario.pegReset, scenario.progressResetAt);
+      const logIndex = buildCardLogIndex(logs, scenario.pegReset, scenario.progressResetAt);
+
+      for (const num of nums) {
+        for (const track of tracks) {
+          for (const direction of directions) {
+            for (const flaggedWeak of [false, true]) {
+              const linear = computePegMastery(
+                num,
+                track,
+                direction,
+                cards,
+                logs,
+                1500,
+                nowMs,
+                flaggedWeak,
+                scenario.pegReset,
+                undefined,
+                scenario.progressResetAt
+              );
+              const indexed = computePegMastery(
+                num,
+                track,
+                direction,
+                cards,
+                [], // pass empty logs to prove O(1) index path never scans logs
+                1500,
+                nowMs,
+                flaggedWeak,
+                scenario.pegReset,
+                logIndex,
+                scenario.progressResetAt
+              );
+              expect(indexed).toEqual(linear);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('respects progressResetAt watermark in replayLogsToCardStates and stale cards in computePegMastery', () => {
+    const t0 = new Date('2026-12-01T08:00:00Z').getTime();
+    const tReset = t0 + 100_000;
+    const tAfter = tReset + 20_000;
+
+    const keyA = makeCardKey('10', 'zh', 'forward');
+    const keyB = makeCardKey('11', 'zh', 'forward');
+
+    const logs: ReviewLogEvent[] = [
+      { id: 'a1', cardKey: keyA, num: '10', track: 'zh', direction: 'forward', rating: 4, responseMs: 800, mode: 'flashcard', ts: t0 },
+      { id: 'b1', cardKey: keyB, num: '11', track: 'zh', direction: 'forward', rating: 1, responseMs: 4000, mode: 'flashcard', ts: t0 + 10_000 },
+      { id: 'b2', cardKey: keyB, num: '11', track: 'zh', direction: 'forward', rating: 4, responseMs: 900, mode: 'speed', ts: tAfter },
+    ];
+
+    // Even if stale pre-reset cards remain in memory, progressResetAt treats keyA as unseen
+    const staleCards = replayLogsToCardStates(logs);
+    const indexWithReset = buildCardLogIndex(logs, undefined, tReset);
+
+    const masteryAIndexed = computePegMastery('10', 'zh', 'forward', staleCards, [], 1500, tAfter + 1000, false, undefined, indexWithReset, tReset);
+    const masteryALinear = computePegMastery('10', 'zh', 'forward', staleCards, logs, 1500, tAfter + 1000, false, undefined, undefined, tReset);
+    expect(masteryAIndexed.status).toBe('unseen');
+    expect(masteryAIndexed.reps).toBe(0);
+    expect(masteryAIndexed).toEqual(masteryALinear);
+
+    // Replay with progressResetAt excludes keyA and keeps only b2 for keyB
+    const replayed = replayLogsToCardStates(logs, undefined, tReset);
+    expect(replayed[keyA]).toBeUndefined();
+    expect(replayed[keyB]?.reps).toBe(1);
+    expect(replayed[keyB]?.lapses).toBe(0);
+
+    const masteryBIndexed = computePegMastery('11', 'zh', 'forward', replayed, [], 1500, tAfter + 1000, false, undefined, indexWithReset, tReset);
+    const masteryBLinear = computePegMastery('11', 'zh', 'forward', replayed, logs, 1500, tAfter + 1000, false, undefined, undefined, tReset);
+    expect(masteryBIndexed.accuracy).toBe(1);
+    expect(masteryBIndexed).toEqual(masteryBLinear);
+  });
+
+  it('incrementally updates CardLogIndex immutably via updateCardLogIndex and caps at last 6 ratings', () => {
+    const t0 = new Date('2026-12-01T08:00:00Z').getTime();
+    const key = makeCardKey('42', 'en', 'reverse');
+    const otherKey = makeCardKey('43', 'en', 'reverse');
+
+    const sequence: ReviewLogEvent[] = [
+      { id: '1', cardKey: key, num: '42', track: 'en', direction: 'reverse', rating: 1, responseMs: 4200, mode: 'flashcard', ts: t0 },
+      { id: '2', cardKey: otherKey, num: '43', track: 'en', direction: 'reverse', rating: 3, responseMs: 1600, mode: 'flashcard', ts: t0 + 1000 },
+      { id: '3', cardKey: key, num: '42', track: 'en', direction: 'reverse', rating: 2, responseMs: 2800, mode: 'flashcard', ts: t0 + 2000 },
+      { id: '4', cardKey: key, num: '42', track: 'en', direction: 'reverse', rating: 3, responseMs: 1800, mode: 'speed', ts: t0 + 3000 },
+      { id: '5', cardKey: key, num: '42', track: 'en', direction: 'reverse', rating: 4, responseMs: 1100, mode: 'speed', ts: t0 + 4000 },
+      { id: '6', cardKey: key, num: '42', track: 'en', direction: 'reverse', rating: 4, responseMs: 950, mode: 'speed', ts: t0 + 5000 },
+      { id: '7', cardKey: key, num: '42', track: 'en', direction: 'reverse', rating: 4, responseMs: 900, mode: 'speed', ts: t0 + 6000 },
+      { id: '8', cardKey: key, num: '42', track: 'en', direction: 'reverse', rating: 3, responseMs: 1400, mode: 'speed', ts: t0 + 7000 },
+    ];
+
+    let incremental = buildCardLogIndex([]);
+    const snapshots: Array<{ index: ReturnType<typeof buildCardLogIndex>; expectedRatings: RatingLevel[] }> = [];
+
+    for (let i = 0; i < sequence.length; i += 1) {
+      const prev = incremental;
+      incremental = updateCardLogIndex(prev, sequence[i]);
+
+      // Immutability check: returns a new Map and never mutates prior Map
+      expect(incremental).not.toBe(prev);
+
+      const rebuilt = buildCardLogIndex(sequence.slice(0, i + 1));
+      expect(incremental).toEqual(rebuilt);
+
+      const summary = incremental.get(key);
+      if (summary) {
+        snapshots.push({ index: incremental, expectedRatings: [...summary.recentRatings] });
+      }
+    }
+
+    // Earlier snapshots remain untouched after subsequent updates
+    for (const snap of snapshots) {
+      expect(snap.index.get(key)?.recentRatings).toEqual(snap.expectedRatings);
+    }
+
+    // Last 6 ratings for key drop the initial rating=1
+    expect(incremental.get(key)).toEqual({
+      recentRatings: [2, 3, 4, 4, 4, 3],
+      lastRating: 3,
+    });
+    expect(incremental.get(otherKey)).toEqual({
+      recentRatings: [3],
+      lastRating: 3,
+    });
+
+    const cards = replayLogsToCardStates(sequence);
+    const nowMs = t0 + 10_000;
+    expect(computePegMastery('42', 'en', 'reverse', cards, [], 1500, nowMs, false, undefined, incremental)).toEqual(
+      computePegMastery('42', 'en', 'reverse', cards, sequence, 1500, nowMs, false)
+    );
   });
 });

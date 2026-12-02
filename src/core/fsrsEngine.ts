@@ -135,21 +135,100 @@ export function applyReviewToCard(
   };
 }
 
+export interface CardLogSummary {
+  recentRatings: RatingLevel[];
+  lastRating?: RatingLevel;
+}
+
+export type CardLogIndex = Map<CardKey, CardLogSummary>;
+
+function resolveEffectiveResetTimestamp(
+  pegResetAt: Record<string, number> | undefined,
+  num: string,
+  track: Track,
+  progressResetAt = 0
+): number {
+  const globalReset = progressResetAt > 0 ? progressResetAt : 0;
+  const pegReset = getPegResetTimestamp(pegResetAt, num, track);
+  return pegReset > globalReset ? pegReset : globalReset;
+}
+
+/**
+ * Single O(L) pass building an O(1) lookup index of the last 6 valid ratings per cardKey.
+ * Ignores logs older than `progressResetAt` or `pegResetAt["${num}:${track}"]`.
+ */
+export function buildCardLogIndex(
+  logs: readonly ReviewLogEvent[],
+  pegResetAt?: Record<string, number>,
+  progressResetAt = 0
+): CardLogIndex {
+  const index: CardLogIndex = new Map();
+  const globalReset = progressResetAt > 0 ? progressResetAt : 0;
+
+  for (let i = 0; i < logs.length; i += 1) {
+    const log = logs[i];
+    const pegReset = getPegResetTimestamp(pegResetAt, log.num, log.track);
+    const effectiveResetTs = pegReset > globalReset ? pegReset : globalReset;
+    if (effectiveResetTs > 0 && log.ts < effectiveResetTs) {
+      continue;
+    }
+
+    const existing = index.get(log.cardKey);
+    if (existing) {
+      existing.recentRatings.push(log.rating);
+      if (existing.recentRatings.length > 6) {
+        existing.recentRatings.shift();
+      }
+      existing.lastRating = log.rating;
+    } else {
+      index.set(log.cardKey, {
+        recentRatings: [log.rating],
+        lastRating: log.rating,
+      });
+    }
+  }
+
+  return index;
+}
+
+/**
+ * Returns a new shallow-copied Map with O(1) incremental update for `log.cardKey`.
+ */
+export function updateCardLogIndex(
+  index: CardLogIndex,
+  log: ReviewLogEvent
+): CardLogIndex {
+  const next: CardLogIndex = new Map(index);
+  const prev = next.get(log.cardKey);
+  const recentRatings = prev ? [...prev.recentRatings, log.rating].slice(-6) : [log.rating];
+  next.set(log.cardKey, {
+    recentRatings,
+    lastRating: log.rating,
+  });
+  return next;
+}
+
 /**
  * Rebuilds StoredCardState map deterministically from sorted review logs.
- * Ignores logs older than `pegResetAt["${num}:${track}"]` so edited pegs cleanly reset to unseen.
+ * Ignores logs older than `progressResetAt` or `pegResetAt["${num}:${track}"]` so reset pegs cleanly return to unseen.
  * Ensures cross-device sync yields identical FSRS schedules.
  */
 export function replayLogsToCardStates(
-  logs: ReviewLogEvent[],
-  pegResetAt?: Record<string, number>
+  logs: readonly ReviewLogEvent[],
+  pegResetAt?: Record<string, number>,
+  progressResetAt = 0
 ): Record<CardKey, StoredCardState> {
   const sorted = [...logs].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
   const cards: Record<CardKey, StoredCardState> = {};
 
   for (const log of sorted) {
-    const resetTs = getPegResetTimestamp(pegResetAt, log.num, log.track);
-    if (resetTs > 0 && log.ts < resetTs) {
+    const effectiveResetTs = resolveEffectiveResetTimestamp(
+      pegResetAt,
+      log.num,
+      log.track,
+      progressResetAt
+    );
+    if (effectiveResetTs > 0 && log.ts < effectiveResetTs) {
       continue;
     }
     cards[log.cardKey] = applyReviewToCard(cards[log.cardKey], log);
@@ -169,16 +248,20 @@ export function computePegMastery(
   track: Track,
   direction: Direction,
   cards: Record<CardKey, StoredCardState>,
-  logs: ReviewLogEvent[],
+  logs: readonly ReviewLogEvent[],
   targetResponseMs: number,
   nowMs = Date.now(),
   flaggedWeak = false,
-  pegResetAt?: Record<string, number>
+  pegResetAt?: Record<string, number>,
+  logIndex?: CardLogIndex,
+  progressResetAt = 0
 ): PegMasteryMetrics {
   const key = makeCardKey(num, track, direction);
-  const resetTs = getPegResetTimestamp(pegResetAt, num, track);
+  const effectiveResetTs = resolveEffectiveResetTimestamp(pegResetAt, num, track, progressResetAt);
   const state = cards[key];
-  const isStaleState = Boolean(state && resetTs > 0 && (state.lastReviewedAt ?? 0) < resetTs);
+  const isStaleState = Boolean(
+    state && effectiveResetTs > 0 && (state.lastReviewedAt ?? 0) < effectiveResetTs
+  );
   if (!state || state.reps === 0 || isStaleState) {
     return {
       num,
@@ -192,18 +275,34 @@ export function computePegMastery(
     };
   }
 
-  const cardLogs = logs.filter((l) => l.cardKey === key && (resetTs === 0 || l.ts >= resetTs));
-  const recentLogs = cardLogs.slice(-6);
-  const passed = recentLogs.filter((l) => l.rating >= 2).length;
-  const accuracy = recentLogs.length > 0 ? passed / recentLogs.length : null;
-  const lastLog = recentLogs[recentLogs.length - 1];
+  let recentRatings: RatingLevel[];
+  let lastRating: RatingLevel | undefined;
+
+  if (logIndex) {
+    const summary = logIndex.get(key);
+    recentRatings = summary ? summary.recentRatings : [];
+    lastRating = summary?.lastRating;
+  } else {
+    const cardLogs = logs.filter(
+      (l) => l.cardKey === key && (effectiveResetTs === 0 || l.ts >= effectiveResetTs)
+    );
+    const recentLogs = cardLogs.slice(-6);
+    recentRatings = recentLogs.map((l) => l.rating);
+    lastRating = recentRatings[recentRatings.length - 1];
+  }
+
+  let passed = 0;
+  for (let i = 0; i < recentRatings.length; i += 1) {
+    if (recentRatings[i] >= 2) passed += 1;
+  }
+  const accuracy = recentRatings.length > 0 ? passed / recentRatings.length : null;
   const medianMs = computeMedian(state.recentMs.slice(-3));
   const card = normalizeFsrsCard(state.card);
   const dueAt = card.due.getTime();
   const isDue = dueAt <= nowMs;
 
   let status: MasteryStatus;
-  if (flaggedWeak || (lastLog && lastLog.rating === 1) || (accuracy !== null && accuracy < 0.7)) {
+  if (flaggedWeak || lastRating === 1 || (accuracy !== null && accuracy < 0.7)) {
     status = 'weak';
   } else if (medianMs !== null && medianMs > targetResponseMs * 2) {
     status = 'slow';

@@ -1,6 +1,13 @@
 import { formatLocalDate, getCurrentPlanDay, PLAN_21_DAYS } from './curriculum';
 import { PI_DIGITS_100 } from './digitChunker';
-import { computePegMastery, makeCardKey, normalizeFsrsCard } from './fsrsEngine';
+import {
+  buildCardLogIndex,
+  computePegMastery,
+  getPegResetTimestamp,
+  makeCardKey,
+  normalizeFsrsCard,
+  type CardLogIndex,
+} from './fsrsEngine';
 import type {
   CardKey,
   DailyQuestCompletion,
@@ -73,14 +80,33 @@ function seededShuffle<T>(items: readonly T[], seedKey: string): T[] {
   return arr;
 }
 
+function isActiveCardState(
+  state: StoredCardState | undefined,
+  num: string,
+  track: Track,
+  pegResetAt?: Record<string, number>,
+  progressResetAt = 0
+): state is StoredCardState {
+  if (!state || state.reps === 0) return false;
+  const globalReset = progressResetAt > 0 ? progressResetAt : 0;
+  const pegReset = getPegResetTimestamp(pegResetAt, num, track);
+  const effectiveResetTs = pegReset > globalReset ? pegReset : globalReset;
+  if (effectiveResetTs > 0 && (state.lastReviewedAt ?? 0) < effectiveResetTs) {
+    return false;
+  }
+  return true;
+}
+
 function pickPrioritizedPegNums(params: {
   pegs: MergedPeg[];
   cards: Record<CardKey, StoredCardState>;
-  reviewLogs: ReviewLogEvent[];
+  reviewLogs: readonly ReviewLogEvent[];
+  cardLogIndex: CardLogIndex;
   track: Track;
   direction: Direction;
   targetResponseMs: number;
   pegResetAt?: Record<string, number>;
+  progressResetAt?: number;
   fallbackGroupId?: string;
   limit: number;
   now: number;
@@ -90,10 +116,12 @@ function pickPrioritizedPegNums(params: {
     pegs,
     cards,
     reviewLogs,
+    cardLogIndex,
     track,
     direction,
     targetResponseMs,
     pegResetAt,
+    progressResetAt = 0,
     fallbackGroupId,
     limit,
     now,
@@ -115,7 +143,9 @@ function pickPrioritizedPegNums(params: {
       targetResponseMs,
       now,
       peg.flaggedWeakTracks[track],
-      pegResetAt
+      pegResetAt,
+      cardLogIndex,
+      progressResetAt
     );
     if (m.status === 'weak' || m.status === 'slow') {
       weakOrSlow.push(peg.num);
@@ -151,15 +181,20 @@ function buildRandom20DigitsFromLearned(params: {
   pegs: MergedPeg[];
   cards: Record<CardKey, StoredCardState>;
   track: Track;
+  pegResetAt?: Record<string, number>;
+  progressResetAt?: number;
   fallbackGroupId?: string;
   seedKey: string;
 }): string {
-  const { pegs, cards, track, fallbackGroupId, seedKey } = params;
+  const { pegs, cards, track, pegResetAt, progressResetAt = 0, fallbackGroupId, seedKey } = params;
   const twoDigitPegs = pegs.filter((p) => p.num.length === 2);
   const learnedTwoDigit = twoDigitPegs.filter((p) => {
     const fwd = cards[makeCardKey(p.num, track, 'forward')];
     const rev = cards[makeCardKey(p.num, track, 'reverse')];
-    return (fwd && fwd.reps > 0) || (rev && rev.reps > 0);
+    return (
+      isActiveCardState(fwd, p.num, track, pegResetAt, progressResetAt) ||
+      isActiveCardState(rev, p.num, track, pegResetAt, progressResetAt)
+    );
   });
 
   let pool = learnedTwoDigit.map((p) => p.num);
@@ -191,15 +226,20 @@ export function generateDailyQuests(params: {
   track: Track;
   pegs: MergedPeg[];
   cards: Record<CardKey, StoredCardState>;
-  reviewLogs: ReviewLogEvent[];
+  reviewLogs: readonly ReviewLogEvent[];
   settings: UserSettings;
   dailyQuests: Record<string, DailyQuestCompletion>;
   pegResetAt?: Record<string, number>;
+  cardLogIndex?: CardLogIndex;
+  progressResetAt?: number;
   now?: number;
 }): DailyQuestStage[] {
   const now = params.now ?? Date.now();
   const date = params.date ?? formatLocalDate(new Date(now));
   const { track, pegs, cards, reviewLogs, settings, dailyQuests, pegResetAt } = params;
+  const progressResetAt = params.progressResetAt ?? 0;
+  const cardLogIndex =
+    params.cardLogIndex ?? buildCardLogIndex(reviewLogs, pegResetAt, progressResetAt);
 
   const planDay = getCurrentPlanDay(settings.planStartDate, new Date(now));
   const todayPlan = PLAN_21_DAYS[planDay - 1] ?? PLAN_21_DAYS[0];
@@ -248,7 +288,7 @@ export function generateDailyQuests(params: {
   // =========================================================================
   const unseenPegs = pegs.filter((p) => {
     const state = cards[makeCardKey(p.num, track, 'forward')];
-    return !state || state.reps === 0;
+    return !isActiveCardState(state, p.num, track, pegResetAt, progressResetAt);
   });
 
   let newStageNums: string[] = [];
@@ -259,7 +299,7 @@ export function generateDailyQuests(params: {
   const targetGroupPegs = pegs.filter((p) => p.group === fallbackGroupId);
   const targetGroupUnseen = targetGroupPegs.filter((p) => {
     const st = cards[makeCardKey(p.num, track, 'forward')];
-    return !st || st.reps === 0;
+    return !isActiveCardState(st, p.num, track, pegResetAt, progressResetAt);
   });
 
   if (targetGroupUnseen.length > 0) {
@@ -277,10 +317,12 @@ export function generateDailyQuests(params: {
       pegs,
       cards,
       reviewLogs,
+      cardLogIndex,
       track,
       direction: newStageDir,
       targetResponseMs: settings.targetResponseMs,
       pegResetAt,
+      progressResetAt,
       fallbackGroupId,
       limit: QUEST_STAGE_SIZE,
       now,
@@ -308,6 +350,10 @@ export function generateDailyQuests(params: {
   const prefix = `${date}:${track}:flashcard-due-`;
   for (const key of Object.keys(dailyQuests)) {
     if (key.startsWith(prefix)) {
+      const done = dailyQuests[key];
+      if (progressResetAt > 0 && done.completedAt < progressResetAt) {
+        continue;
+      }
       const idx = Number(key.slice(prefix.length));
       if (Number.isInteger(idx) && idx > 0) {
         completedDueIndices.push(idx);
@@ -331,10 +377,12 @@ export function generateDailyQuests(params: {
         pegs,
         cards,
         reviewLogs,
+        cardLogIndex,
         track,
         direction: 'forward',
         targetResponseMs: settings.targetResponseMs,
         pegResetAt,
+        progressResetAt,
         fallbackGroupId,
         limit: QUEST_STAGE_SIZE,
         now,
@@ -348,11 +396,17 @@ export function generateDailyQuests(params: {
   const dueReverse: string[] = [];
   for (const peg of pegs) {
     const fState = cards[makeCardKey(peg.num, track, 'forward')];
-    if (fState && fState.reps > 0 && normalizeFsrsCard(fState.card).due.getTime() <= now) {
+    if (
+      isActiveCardState(fState, peg.num, track, pegResetAt, progressResetAt) &&
+      normalizeFsrsCard(fState.card).due.getTime() <= now
+    ) {
       dueForward.push(peg.num);
     }
     const rState = cards[makeCardKey(peg.num, track, 'reverse')];
-    if (rState && rState.reps > 0 && normalizeFsrsCard(rState.card).due.getTime() <= now) {
+    if (
+      isActiveCardState(rState, peg.num, track, pegResetAt, progressResetAt) &&
+      normalizeFsrsCard(rState.card).due.getTime() <= now
+    ) {
       dueReverse.push(peg.num);
     }
   }
@@ -392,10 +446,12 @@ export function generateDailyQuests(params: {
       pegs,
       cards,
       reviewLogs,
+      cardLogIndex,
       track,
       direction: 'reverse',
       targetResponseMs: settings.targetResponseMs,
       pegResetAt,
+      progressResetAt,
       fallbackGroupId,
       limit: QUEST_STAGE_SIZE,
       now,
@@ -421,10 +477,12 @@ export function generateDailyQuests(params: {
     pegs,
     cards,
     reviewLogs,
+    cardLogIndex,
     track,
     direction: 'forward',
     targetResponseMs: settings.targetResponseMs,
     pegResetAt,
+    progressResetAt,
     fallbackGroupId,
     limit: QUEST_STAGE_SIZE,
     now,
@@ -435,10 +493,12 @@ export function generateDailyQuests(params: {
     pegs,
     cards,
     reviewLogs,
+    cardLogIndex,
     track,
     direction: 'reverse',
     targetResponseMs: settings.targetResponseMs,
     pegResetAt,
+    progressResetAt,
     fallbackGroupId,
     limit: QUEST_STAGE_SIZE,
     now,
@@ -477,6 +537,8 @@ export function generateDailyQuests(params: {
     pegs,
     cards,
     track,
+    pegResetAt,
+    progressResetAt,
     fallbackGroupId,
     seedKey: `${date}:${track}:rand20`,
   });

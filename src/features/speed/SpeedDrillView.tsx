@@ -1,12 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Flame, Play, RotateCcw, Trophy, X, Zap } from 'lucide-react';
+import { LiveElapsedTimer } from '../../components/LiveElapsedTimer';
 import { PegFrontFace, PegRevealFace } from '../../components/PegCardFaces';
 import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
-import { useApp } from '../../context/AppContext';
+import {
+  DirectionSegmentedControl,
+  TrackSegmentedControl,
+} from '../../components/TrackDirectionBar';
 import type { DailyQuestStage } from '../../core/dailyQuests';
 import { computeMedian, computePegMastery } from '../../core/fsrsEngine';
 import { PEG_GROUPS } from '../../core/pegParser';
+import { shuffleArray } from '../../core/shuffle';
 import { speakEnglishWord } from '../../core/tts';
+import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
+import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
 import type {
   DailyQuestCompletion,
   Direction,
@@ -33,26 +40,30 @@ const TRACK_LABELS: Record<Track, string> = {
 };
 
 export const SpeedDrillView: React.FC = () => {
-  const {
-    pegs,
-    cards,
-    reviewLogs,
-    pegResetAt,
-    settings,
-    trainIntent,
-    recordReview,
-    flagPegsWeak,
-    completeDailyQuest,
-    launchNextDailyQuest,
-    setActiveTab,
-    setMobileTrainingActive,
-  } = useApp();
+  const pegs = usePegStore((s) => s.pegs);
+  const pegMap = usePegStore((s) => s.pegMap);
+  const flagPegsWeak = usePegStore((s) => s.flagPegsWeak);
+
+  const cards = useProgressStore((s) => s.cards);
+  const reviewLogs = useProgressStore((s) => s.reviewLogs);
+  const cardLogIndex = useProgressStore((s) => s.cardLogIndex);
+  const pegResetAt = useProgressStore((s) => s.pegResetAt);
+  const progressResetAt = useProgressStore((s) => s.progressResetAt);
+  const recordReview = useProgressStore((s) => s.recordReview);
+  const completeDailyQuest = useProgressStore((s) => s.completeDailyQuest);
+
+  const settings = useSyncStore((s) => s.settings);
+
+  const trainIntent = useUiStore((s) => s.trainIntent);
+  const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
+  const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
 
   const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
   const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
   const [track, setTrack] = useState<Track>(settings.primaryTrack);
   const [direction, setDirection] = useState<Direction>('forward');
-  const [pool, setPool] = useState<string>('learned'); // 'learned' | 'unseen' | 'weak' | 'all' | groupId
+  const [pool, setPool] = useState<string>('learned');
   const [count, setCount] = useState<number>(30);
   const [phase, setPhase] = useState<'setup' | 'running' | 'summary'>('setup');
 
@@ -61,7 +72,6 @@ export const SpeedDrillView: React.FC = () => {
   const [idx, setIdx] = useState(0);
   const [revealed, setRevealed] = useState(false);
   const [responseMs, setResponseMs] = useState(0);
-  const [liveMs, setLiveMs] = useState(0);
   const [firstAttemptResults, setFirstAttemptResults] = useState<SpeedResultItem[]>([]);
   const [retryCount, setRetryCount] = useState(0);
   const [requeueHint, setRequeueHint] = useState<string | null>(null);
@@ -88,7 +98,9 @@ export const SpeedDrillView: React.FC = () => {
         settings.targetResponseMs,
         now,
         p.flaggedWeakTracks[track],
-        pegResetAt
+        pegResetAt,
+        cardLogIndex,
+        progressResetAt
       );
       if (m.reps > 0) {
         learned.push(p);
@@ -101,7 +113,17 @@ export const SpeedDrillView: React.FC = () => {
       }
     }
     return { learned, unseen, weak, groupLearned };
-  }, [cards, direction, pegResetAt, pegs, reviewLogs, settings.targetResponseMs, track]);
+  }, [
+    cardLogIndex,
+    cards,
+    direction,
+    pegResetAt,
+    pegs,
+    progressResetAt,
+    reviewLogs,
+    settings.targetResponseMs,
+    track,
+  ]);
 
   // If user has 0 learned pegs in this track on setup, fall back gracefully to 'all'
   useEffect(() => {
@@ -113,7 +135,7 @@ export const SpeedDrillView: React.FC = () => {
   const startRound = useCallback(
     (items: MergedPeg[], nextTrack = track, nextDir = direction) => {
       if (items.length === 0) return;
-      const shuffled = [...items].sort(() => Math.random() - 0.5);
+      const shuffled = shuffleArray(items);
       submittingRef.current = false;
       setTrack(nextTrack);
       setDirection(nextDir);
@@ -121,6 +143,7 @@ export const SpeedDrillView: React.FC = () => {
       setDeck(shuffled.map((peg) => ({ peg })));
       setIdx(0);
       setRevealed(false);
+      setResponseMs(0);
       setFirstAttemptResults([]);
       setRetryCount(0);
       setRequeueHint(null);
@@ -149,8 +172,9 @@ export const SpeedDrillView: React.FC = () => {
       setActiveQuest(trainIntent.questStage);
       setQuestResult(null);
       const nums = trainIntent.questStage.targetNums ?? [];
-      const set = new Set(nums);
-      const selected = pegs.filter((p) => set.has(p.num));
+      const selected = nums
+        .map((n) => pegMap.get(n))
+        .filter((p): p is MergedPeg => Boolean(p));
       if (selected.length > 0) {
         startRound(selected, t, d);
       }
@@ -160,8 +184,9 @@ export const SpeedDrillView: React.FC = () => {
     setActiveQuest(null);
     setQuestResult(null);
     if (trainIntent.specificNums && trainIntent.specificNums.length > 0) {
-      const set = new Set(trainIntent.specificNums);
-      const selected = pegs.filter((p) => set.has(p.num));
+      const selected = trainIntent.specificNums
+        .map((n) => pegMap.get(n))
+        .filter((p): p is MergedPeg => Boolean(p));
       if (selected.length > 0) {
         startRound(selected, t, d);
       }
@@ -169,7 +194,7 @@ export const SpeedDrillView: React.FC = () => {
       setPool(trainIntent.groupId);
       setPhase('setup');
     }
-  }, [direction, pegs, startRound, track, trainIntent]);
+  }, [direction, pegMap, startRound, track, trainIntent]);
 
   const candidatePegs = useMemo(() => {
     if (pool === 'all') return pegs;
@@ -180,16 +205,12 @@ export const SpeedDrillView: React.FC = () => {
   }, [pegs, pool, poolStats.learned, poolStats.unseen, poolStats.weak]);
 
   const currentItem = deck[idx];
-  const current = currentItem?.peg;
+  const current = currentItem ? (pegMap.get(currentItem.peg.num) ?? currentItem.peg) : undefined;
 
+  // Reset high-precision start timestamp on each new unrevealed card (zero setInterval!)
   useEffect(() => {
     if (phase !== 'running' || revealed || !current) return;
     shownAtRef.current = performance.now();
-    setLiveMs(0);
-    const timer = window.setInterval(() => {
-      setLiveMs(Math.round(performance.now() - shownAtRef.current));
-    }, 50);
-    return () => window.clearInterval(timer);
   }, [current, idx, phase, revealed]);
 
   const handleReveal = useCallback(() => {
@@ -208,7 +229,7 @@ export const SpeedDrillView: React.FC = () => {
       if (phase !== 'running' || !revealed || !currentItem || submittingRef.current) return;
       submittingRef.current = true;
       try {
-        const peg = currentItem.peg;
+        const peg = pegMap.get(currentItem.peg.num) ?? currentItem.peg;
         const target = settings.targetResponseMs;
         let rating: RatingLevel = 1;
         if (passed) {
@@ -232,7 +253,6 @@ export const SpeedDrillView: React.FC = () => {
 
         let nextDeckLen = deck.length;
         if (!passed) {
-          // Append missed card to the end of the training queue
           nextDeckLen = deck.length + 1;
           setDeck((prev) => [...prev, { peg, isRetry: true }]);
           setRetryCount((n) => n + 1);
@@ -254,6 +274,7 @@ export const SpeedDrillView: React.FC = () => {
             }).then((res) => setQuestResult(res));
           }
         } else {
+          shownAtRef.current = performance.now();
           setIdx((i) => i + 1);
           setRevealed(false);
         }
@@ -269,6 +290,7 @@ export const SpeedDrillView: React.FC = () => {
       direction,
       firstAttemptResults,
       idx,
+      pegMap,
       phase,
       recordReview,
       responseMs,
@@ -278,24 +300,22 @@ export const SpeedDrillView: React.FC = () => {
     ]
   );
 
-  useEffect(() => {
-    if (phase !== 'running') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space') {
-        e.preventDefault();
-        if (!revealed) handleReveal();
-        else void handleJudge(true);
-      } else if (revealed && (e.key === '1' || e.key === 'ArrowLeft' || e.key === 'x' || e.key === 'X')) {
-        e.preventDefault();
-        void handleJudge(false);
-      } else if (revealed && (e.key === '2' || e.key === 'ArrowRight')) {
-        e.preventDefault();
-        void handleJudge(true);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleJudge, handleReveal, phase, revealed]);
+  useTrainingShortcuts({
+    enabled: phase === 'running' && Boolean(current),
+    revealed,
+    finished: phase !== 'running',
+    onReveal: handleReveal,
+    onPass: () => void handleJudge(true),
+    onFail: () => void handleJudge(false),
+    onSpeak:
+      current && (track === 'en' || track === 'both')
+        ? () =>
+            speakEnglishWord(current.enWord, {
+              rate: settings.ttsRate,
+              voiceName: settings.ttsVoiceName,
+            })
+        : undefined,
+  });
 
   const summaryStats = useMemo(() => {
     if (firstAttemptResults.length === 0) return null;
@@ -322,21 +342,23 @@ export const SpeedDrillView: React.FC = () => {
   if (phase === 'setup') {
     const effectiveCount = Math.min(count, candidatePegs.length);
     return (
-      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-5">
+      <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center">
-              <Zap className="w-6 h-6" />
+            <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+              <Zap className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-lg font-bold">条件反射竞速</h3>
-              <p className="text-xs text-slate-500">
+              <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
+                条件反射竞速
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                 目标：在 {(settings.targetResponseMs / 1000).toFixed(1)}s 内大脑自动弹出画面，错题自动加入队尾重练
               </p>
             </div>
           </div>
 
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-100/90 dark:bg-[#1e293b]/70 border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
             <span>已学 {poolStats.learned.length}/110</span>
             <span className="text-slate-300 dark:text-slate-600">·</span>
             <span className="text-indigo-600 dark:text-indigo-400 font-semibold">
@@ -347,60 +369,42 @@ export const SpeedDrillView: React.FC = () => {
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">训练体系</label>
-            <div className="grid grid-cols-3 gap-1.5">
-              {[
-                { id: 'zh', label: '中文' },
-                { id: 'en', label: 'Major System' },
-                { id: 'both', label: '双语' },
-              ].map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTrack(t.id as Track)}
-                  className={`py-2 px-1 rounded-xl text-xs sm:text-sm font-semibold border transition cursor-pointer ${
-                    track === t.id
-                      ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+              训练体系
+            </label>
+            <TrackSegmentedControl
+              value={track}
+              onChange={setTrack}
+              includeBoth
+              size="md"
+              className="w-full grid grid-cols-3"
+            />
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">方向</label>
-            <div className="grid grid-cols-2 gap-1.5">
-              {[
-                { id: 'forward', label: '正向 数字→桩' },
-                { id: 'reverse', label: '反向 桩→数字' },
-              ].map((d) => (
-                <button
-                  key={d.id}
-                  type="button"
-                  onClick={() => setDirection(d.id as Direction)}
-                  className={`py-2 rounded-xl text-sm font-semibold border transition cursor-pointer ${
-                    direction === d.id
-                      ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {d.label}
-                </button>
-              ))}
-            </div>
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+              回忆方向
+            </label>
+            <DirectionSegmentedControl
+              value={direction}
+              onChange={setDirection}
+              includeMixed={false}
+              size="md"
+              className="w-full grid grid-cols-2"
+            />
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
               抽题池（按【{TRACK_LABELS[track]}】区分已学 / 未学）
             </label>
             <select
               value={pool}
-              onChange={(e) => setPool(e.target.value)}
-              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2.5 text-sm font-medium"
+              onChange={(e) => {
+                setPool(e.target.value);
+                e.currentTarget.blur();
+              }}
+              className="w-full rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0b1120] px-3 py-2.5 text-sm font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/50"
             >
               <option value="learned">仅已学桩（{poolStats.learned.length} 个）</option>
               <option value="unseen">仅未学新桩（{poolStats.unseen.length} 个）</option>
@@ -421,17 +425,19 @@ export const SpeedDrillView: React.FC = () => {
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">单轮题量</label>
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+              单轮题量
+            </label>
             <div className="grid grid-cols-4 gap-1.5">
               {[10, 30, 50, 110].map((n) => (
                 <button
                   key={n}
                   type="button"
                   onClick={() => setCount(n)}
-                  className={`py-2 rounded-xl text-sm font-semibold border transition cursor-pointer ${
+                  className={`touch-btn py-2 rounded-xl text-sm font-semibold border transition-colors cursor-pointer tabular-nums ${
                     count === n
                       ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                      : 'bg-slate-50 dark:bg-[#0b1120] text-slate-700 dark:text-slate-200 border-slate-200/80 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                   }`}
                 >
                   {n === 110 ? '全量' : `${n} 题`}
@@ -445,10 +451,10 @@ export const SpeedDrillView: React.FC = () => {
           type="button"
           disabled={effectiveCount === 0}
           onClick={() => {
-            const picked = [...candidatePegs].sort(() => Math.random() - 0.5).slice(0, effectiveCount);
+            const picked = shuffleArray(candidatePegs).slice(0, effectiveCount);
             startRound(picked);
           }}
-          className="w-full flex items-center justify-center gap-2 py-4 rounded-2xl bg-indigo-600 text-white font-bold text-base hover:bg-indigo-700 disabled:opacity-40 transition cursor-pointer"
+          className="touch-btn w-full flex items-center justify-center gap-2 py-4 rounded-2xl bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 disabled:opacity-40 transition-colors cursor-pointer tabular-nums"
         >
           <Play className="w-5 h-5" />
           {effectiveCount === 0
@@ -482,8 +488,9 @@ export const SpeedDrillView: React.FC = () => {
                 : undefined
             }
             onReplayStage={() => {
-              const nums = new Set(activeQuest.targetNums ?? []);
-              const selected = pegs.filter((p) => nums.has(p.num));
+              const selected = (activeQuest.targetNums ?? [])
+                .map((n) => pegMap.get(n))
+                .filter((p): p is MergedPeg => Boolean(p));
               if (selected.length > 0) {
                 isMistakeRetryRef.current = false;
                 setQuestResult(null);
@@ -493,15 +500,17 @@ export const SpeedDrillView: React.FC = () => {
           />
         )}
 
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
-          <div className="flex items-center justify-between">
+        <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 space-y-5">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-                <Trophy className="w-6 h-6" />
+              <div className="w-11 h-11 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                <Trophy className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-lg font-bold">竞速体检报告（{TRACK_LABELS[track]}）</h3>
-                <p className="text-xs text-slate-500">
+                <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
+                  竞速体检报告（{TRACK_LABELS[track]}）
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                   共完成 {firstAttemptResults.length} 桩
                   {retryCount > 0 ? `（含 ${retryCount} 次队尾重练全部过关）` : ''} · 已自动写入热力图
                 </p>
@@ -510,15 +519,15 @@ export const SpeedDrillView: React.FC = () => {
             <button
               type="button"
               onClick={() => setPhase('setup')}
-              className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 cursor-pointer"
+              className="touch-btn px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
             >
               返回配置
             </button>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3.5 text-center">
-              <div className="text-xs text-slate-500">中位反应时</div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="rounded-xl bg-slate-50 dark:bg-[#1e293b]/55 border border-slate-200/80 dark:border-slate-800 p-3.5 text-center">
+              <div className="text-xs text-slate-500 dark:text-slate-400">中位反应时</div>
               <div
                 className={`text-2xl font-mono font-extrabold mt-1 tabular-nums ${
                   summaryStats.median <= settings.targetResponseMs
@@ -529,20 +538,20 @@ export const SpeedDrillView: React.FC = () => {
                 {(summaryStats.median / 1000).toFixed(2)}s
               </div>
             </div>
-            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3.5 text-center">
-              <div className="text-xs text-slate-500">P90 反应时</div>
-              <div className="text-2xl font-mono font-extrabold mt-1 tabular-nums">
+            <div className="rounded-xl bg-slate-50 dark:bg-[#1e293b]/55 border border-slate-200/80 dark:border-slate-800 p-3.5 text-center">
+              <div className="text-xs text-slate-500 dark:text-slate-400">P90 反应时</div>
+              <div className="text-2xl font-mono font-extrabold mt-1 text-slate-900 dark:text-slate-100 tabular-nums">
                 {(summaryStats.p90 / 1000).toFixed(2)}s
               </div>
             </div>
-            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3.5 text-center">
-              <div className="text-xs text-slate-500">首答正确率</div>
+            <div className="rounded-xl bg-slate-50 dark:bg-[#1e293b]/55 border border-slate-200/80 dark:border-slate-800 p-3.5 text-center">
+              <div className="text-xs text-slate-500 dark:text-slate-400">首答正确率</div>
               <div className="text-2xl font-mono font-extrabold mt-1 text-indigo-600 dark:text-indigo-400 tabular-nums">
                 {summaryStats.passRate}%
               </div>
             </div>
-            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3.5 text-center">
-              <div className="text-xs text-slate-500">
+            <div className="rounded-xl bg-slate-50 dark:bg-[#1e293b]/55 border border-slate-200/80 dark:border-slate-800 p-3.5 text-center">
+              <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                 ≤{(settings.targetResponseMs / 1000).toFixed(1)}s 秒出率
               </div>
               <div className="text-2xl font-mono font-extrabold mt-1 text-emerald-600 dark:text-emerald-400 tabular-nums">
@@ -554,31 +563,32 @@ export const SpeedDrillView: React.FC = () => {
           {/* Slowest Top 10 */}
           <div className="space-y-2">
             <div className="flex items-center justify-between flex-wrap gap-2">
-              <h4 className="text-sm font-bold flex items-center gap-1.5">
-                <Flame className="w-4 h-4 text-rose-500" /> 本轮最慢 / 卡壳 Top {summaryStats.slowest.length}
+              <h4 className="text-sm font-bold flex items-center gap-1.5 text-slate-900 dark:text-slate-100 tabular-nums">
+                <Flame className="w-4 h-4 text-rose-500" /> 本轮最慢 / 卡壳 Top{' '}
+                {summaryStats.slowest.length}
               </h4>
               {summaryStats.missedNums.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => flagPegsWeak(summaryStats.missedNums, track)}
-                  className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                  onClick={() => void flagPegsWeak(summaryStats.missedNums, track)}
+                  className="touch-btn text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer tabular-nums"
                 >
                   把 {summaryStats.missedNums.length} 个卡壳桩标为【{TRACK_LABELS[track]}】弱桩
                 </button>
               )}
             </div>
 
-            <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="divide-y divide-slate-200/70 dark:divide-slate-800 rounded-xl border border-slate-200/80 dark:border-slate-800 overflow-hidden">
               {summaryStats.slowest.map((item) => (
                 <div
                   key={`${item.peg.num}-${item.responseMs}`}
-                  className="flex items-center justify-between px-3.5 py-2.5 text-sm bg-white dark:bg-slate-900"
+                  className="flex items-center justify-between px-3.5 py-2.5 text-sm bg-white dark:bg-[#111827]"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400 w-7">
+                    <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400 w-7 tabular-nums">
                       {item.peg.num}
                     </span>
-                    <span className="font-medium truncate">
+                    <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
                       {track === 'en'
                         ? `${item.peg.enWord} (${item.peg.enMeaning})`
                         : track === 'both'
@@ -588,7 +598,7 @@ export const SpeedDrillView: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     {!item.passed && (
-                      <span className="px-2 py-0.5 rounded-md text-xs bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300">
+                      <span className="px-2 py-0.5 rounded-md text-xs font-semibold bg-rose-500/10 border border-rose-500/20 text-rose-700 dark:text-rose-300">
                         首答卡壳
                       </span>
                     )}
@@ -605,14 +615,14 @@ export const SpeedDrillView: React.FC = () => {
             <button
               type="button"
               onClick={() => startRound(summaryStats.slowest.map((s) => s.peg))}
-              className="flex-1 min-w-[200px] inline-flex items-center justify-center gap-2 py-3.5 rounded-2xl bg-rose-600 text-white font-semibold hover:bg-rose-700 cursor-pointer"
+              className="touch-btn flex-1 min-w-[200px] inline-flex items-center justify-center gap-2 py-3.5 rounded-2xl bg-rose-600 text-white font-semibold hover:bg-rose-700 transition-colors cursor-pointer tabular-nums"
             >
               <Flame className="w-4 h-4" /> 一键轰炸 Top {summaryStats.slowest.length} 最慢桩
             </button>
             <button
               type="button"
               onClick={() => startRound(initialDeckPegs)}
-              className="inline-flex items-center justify-center gap-1.5 px-5 py-3.5 rounded-2xl bg-slate-100 dark:bg-slate-800 font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+              className="touch-btn inline-flex items-center justify-center gap-1.5 px-5 py-3.5 rounded-2xl bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 font-semibold hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <RotateCcw className="w-4 h-4" /> 再刷同批
             </button>
@@ -622,40 +632,44 @@ export const SpeedDrillView: React.FC = () => {
     );
   }
 
-  // Running phase
-  const displayMs = revealed ? responseMs : liveMs;
-  const overTarget = displayMs > settings.targetResponseMs;
-
+  // Running phase — 100dvh cockpit with self-contained leaf timer (0 parent re-renders)
   return (
-    <div className="space-y-3">
+    <div className="min-h-[calc(100dvh-8.5rem)] md:min-h-0 flex flex-col gap-3">
       {activeQuest && (
         <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
       )}
-      <div className="flex items-center justify-between text-xs text-slate-500 px-1">
-        <div className="flex items-center gap-2">
-          <span className="font-semibold tabular-nums">
-            竞速 {idx + 1} / {deck.length}
-          </span>
-          {retryCount > 0 && (
-            <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-300 text-[11px] font-semibold">
-              队尾重练 +{retryCount}
-            </span>
-          )}
-        </div>
-        <span
-          className={`font-mono text-sm font-bold tabular-nums ${
-            overTarget ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'
-          }`}
-        >
-          {(displayMs / 1000).toFixed(2)}s
-        </span>
-      </div>
 
-      <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-        <div
-          className="h-full bg-amber-500 transition-all duration-150"
-          style={{ width: `${((idx + (revealed ? 1 : 0)) / Math.max(1, deck.length)) * 100}%` }}
-        />
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-0.5">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+              竞速 {idx + 1} / {deck.length}
+            </span>
+            {retryCount > 0 && (
+              <span className="px-2 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-[11px] font-semibold tabular-nums">
+                队尾重练 +{retryCount}
+              </span>
+            )}
+          </div>
+          <LiveElapsedTimer
+            key={`${idx}-${current?.num ?? ''}`}
+            running={phase === 'running' && !revealed}
+            startedAtRef={shownAtRef}
+            frozenMs={responseMs}
+            targetMs={settings.targetResponseMs}
+            colorByTarget
+            className="text-sm font-bold"
+          />
+        </div>
+
+        <div className="h-1 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+          <div
+            className="h-full bg-amber-500 transition-all duration-150"
+            style={{
+              width: `${((idx + (revealed ? 1 : 0)) / Math.max(1, deck.length)) * 100}%`,
+            }}
+          />
+        </div>
       </div>
 
       {requeueHint && (
@@ -664,69 +678,76 @@ export const SpeedDrillView: React.FC = () => {
         </div>
       )}
 
-      {current && currentItem && (
-        <div
-          onClick={() => !revealed && handleReveal()}
-          className="relative min-h-[260px] sm:min-h-[340px] rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-5 sm:p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none"
-        >
-          {currentItem.isRetry && (
-            <span className="absolute top-4 left-4 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
-              错题重练
-            </span>
-          )}
+      <div className="flex-1 flex flex-col justify-center">
+        {current && currentItem && (
+          <div
+            onClick={() => !revealed && handleReveal()}
+            className="relative min-h-[260px] sm:min-h-[340px] rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none"
+          >
+            {currentItem.isRetry && (
+              <span className="absolute top-3.5 left-3.5 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25">
+                错题重练
+              </span>
+            )}
 
-          <PegFrontFace
-            peg={current}
-            track={track}
-            direction={direction}
-            revealed={revealed}
-            ttsRate={settings.ttsRate}
-            ttsVoiceName={settings.ttsVoiceName}
-          />
-
-          {revealed && (
-            <PegRevealFace
+            <PegFrontFace
               peg={current}
               track={track}
               direction={direction}
+              revealed={revealed}
               ttsRate={settings.ttsRate}
               ttsVoiceName={settings.ttsVoiceName}
-              showMedia={false}
             />
-          )}
-        </div>
-      )}
 
-      <div className="pb-[calc(1rem+env(safe-area-inset-bottom,0px))] md:pb-0">
+            {revealed && (
+              <PegRevealFace
+                peg={current}
+                track={track}
+                direction={direction}
+                ttsRate={settings.ttsRate}
+                ttsVoiceName={settings.ttsVoiceName}
+                showMedia={false}
+              />
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:pb-0">
         {!revealed ? (
           <button
             type="button"
             onClick={handleReveal}
-            className="w-full py-4 rounded-2xl bg-indigo-600 text-white font-bold text-base hover:bg-indigo-700 active:scale-[0.99] transition cursor-pointer"
+            className="touch-btn w-full py-4 rounded-2xl bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
           >
-            秒停计时并翻面 <span className="hidden sm:inline text-xs opacity-75">[Space]</span>
+            <span>秒停计时并翻面</span>
+            <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
+              Space
+            </kbd>
           </button>
         ) : (
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
               onClick={() => void handleJudge(false)}
-              className="flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-rose-50 text-rose-700 border-2 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-900 font-bold active:scale-[0.98] transition cursor-pointer"
+              className="touch-btn flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5 text-base">
-                <X className="w-5 h-5" /> 错 · 卡壳
-                <span className="hidden sm:inline text-xs font-normal opacity-70">[1]</span>
+                <X className="w-5 h-5" /> 卡壳
+                <kbd className="desktop-kbd">1</kbd>
               </span>
               <span className="text-[11px] font-medium opacity-75 mt-0.5">加入队尾重练</span>
             </button>
             <button
               type="button"
               onClick={() => void handleJudge(true)}
-              className="flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-emerald-600 text-white border-2 border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition cursor-pointer shadow-xs"
+              className="touch-btn flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5 text-base">
-                <Check className="w-5 h-5" /> 对 · 过关
-                <span className="hidden sm:inline text-xs font-normal opacity-80">[Space]</span>
+                <Check className="w-5 h-5" /> 过关
+                <kbd className="desktop-kbd bg-emerald-500/40 border-emerald-300/40 text-white">
+                  Space
+                </kbd>
               </span>
               <span className="text-[11px] font-medium text-emerald-100 mt-0.5 tabular-nums">
                 {(responseMs / 1000).toFixed(2)}s{' '}

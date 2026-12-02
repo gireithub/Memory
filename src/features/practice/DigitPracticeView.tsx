@@ -1,11 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Eye, EyeOff, Flag, Play, RefreshCw, Sparkles, X } from 'lucide-react';
 import { MajorCodeBadge } from '../../components/MajorCodeBadge';
 import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
-import { useApp } from '../../context/AppContext';
+import { TrackSegmentedControl } from '../../components/TrackDirectionBar';
 import type { DailyQuestStage } from '../../core/dailyQuests';
 import { chunkDigitsToPegs, generateRandomDigits, PI_DIGITS_100 } from '../../core/digitChunker';
-import { makeCardKey } from '../../core/fsrsEngine';
+import { getPegResetTimestamp, makeCardKey } from '../../core/fsrsEngine';
+import { speakEnglishWord } from '../../core/tts';
+import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
+import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
 import type { DailyQuestCompletion, Track } from '../../types/peg';
 
 type SourceType = 'random' | 'pi' | 'custom';
@@ -18,19 +21,22 @@ const TRACK_LABELS: Record<Track, string> = {
 };
 
 export const DigitPracticeView: React.FC = () => {
-  const {
-    pegs,
-    pegMap,
-    cards,
-    settings,
-    trainIntent,
-    flagPegsWeak,
-    recordStudySession,
-    completeDailyQuest,
-    launchNextDailyQuest,
-    setActiveTab,
-    setMobileTrainingActive,
-  } = useApp();
+  const pegs = usePegStore((s) => s.pegs);
+  const pegMap = usePegStore((s) => s.pegMap);
+  const flagPegsWeak = usePegStore((s) => s.flagPegsWeak);
+
+  const cards = useProgressStore((s) => s.cards);
+  const pegResetAt = useProgressStore((s) => s.pegResetAt);
+  const progressResetAt = useProgressStore((s) => s.progressResetAt);
+  const recordStudySession = useProgressStore((s) => s.recordStudySession);
+  const completeDailyQuest = useProgressStore((s) => s.completeDailyQuest);
+
+  const settings = useSyncStore((s) => s.settings);
+
+  const trainIntent = useUiStore((s) => s.trainIntent);
+  const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
+  const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
 
   const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
   const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
@@ -54,15 +60,24 @@ export const DigitPracticeView: React.FC = () => {
   const handledNonceRef = useRef<number>(0);
 
   const learnedTwoDigitNums = useMemo(() => {
+    const globalReset = progressResetAt > 0 ? progressResetAt : 0;
     return pegs
       .filter((p) => p.num.length === 2)
       .filter((p) => {
+        const pegReset = getPegResetTimestamp(pegResetAt, p.num, track);
+        const effectiveReset = pegReset > globalReset ? pegReset : globalReset;
         const f = cards[makeCardKey(p.num, track, 'forward')];
         const r = cards[makeCardKey(p.num, track, 'reverse')];
-        return (f && f.reps > 0) || (r && r.reps > 0);
+        const fActive = Boolean(
+          f && f.reps > 0 && (effectiveReset === 0 || (f.lastReviewedAt ?? 0) >= effectiveReset)
+        );
+        const rActive = Boolean(
+          r && r.reps > 0 && (effectiveReset === 0 || (r.lastReviewedAt ?? 0) >= effectiveReset)
+        );
+        return fActive || rActive;
       })
       .map((p) => p.num);
-  }, [cards, pegs, track]);
+  }, [cards, pegResetAt, pegs, progressResetAt, track]);
 
   const chunks = useMemo(() => chunkDigitsToPegs(digits, pegMap), [digits, pegMap]);
 
@@ -71,7 +86,7 @@ export const DigitPracticeView: React.FC = () => {
     return () => setMobileTrainingActive(false);
   }, [phase, setMobileTrainingActive]);
 
-  const startQuestPractice = (stage: DailyQuestStage) => {
+  const startQuestPractice = useCallback((stage: DailyQuestStage) => {
     const raw = stage.practiceDigits || generateRandomDigits(20);
     setActiveQuest(stage);
     setQuestResult(null);
@@ -85,7 +100,7 @@ export const DigitPracticeView: React.FC = () => {
     setRecallMarks([]);
     setMemorizeStartedAt(Date.now());
     setPhase('memorize');
-  };
+  }, []);
 
   useEffect(() => {
     if (trainIntent.subTab !== 'practice') return;
@@ -97,7 +112,7 @@ export const DigitPracticeView: React.FC = () => {
       setActiveQuest(null);
       setQuestResult(null);
     }
-  }, [trainIntent]);
+  }, [startQuestPractice, trainIntent]);
 
   const startMemorize = () => {
     setActiveQuest(null);
@@ -137,62 +152,104 @@ export const DigitPracticeView: React.FC = () => {
     setPhase('recall');
   };
 
-  const markRecall = (ok: boolean) => {
-    const next = [...recallMarks, ok];
-    setRecallMarks(next);
-    setChunkRevealed(false);
-    if (recallIdx + 1 >= chunks.length) {
-      setPhase('result');
-      const correctCount = next.filter(Boolean).length;
-      const sourceLabel =
-        activeQuest?.practiceRangeLabel ??
-        (source === 'pi' ? '圆周率 π' : source === 'custom' ? '自定义' : '随机');
-      void recordStudySession({
-        mode: 'practice',
-        track,
-        durationMs: Date.now() - memorizeStartedAt,
-        totalItems: chunks.length,
-        correctItems: correctCount,
-        detail: activeQuest?.practiceRangeLabel ? sourceLabel : `${sourceLabel} ${digits.length} 位`,
-      });
-      if (activeQuest) {
-        void completeDailyQuest(activeQuest, {
+  const markRecall = useCallback(
+    (ok: boolean) => {
+      if (phase !== 'recall' || !chunkRevealed) return;
+      const next = [...recallMarks, ok];
+      setRecallMarks(next);
+      setChunkRevealed(false);
+      if (recallIdx + 1 >= chunks.length) {
+        setPhase('result');
+        const correctCount = next.filter(Boolean).length;
+        const sourceLabel =
+          activeQuest?.practiceRangeLabel ??
+          (source === 'pi' ? '圆周率 π' : source === 'custom' ? '自定义' : '随机');
+        void recordStudySession({
+          mode: 'practice',
+          track,
+          durationMs: Date.now() - memorizeStartedAt,
           totalItems: chunks.length,
           correctItems: correctCount,
-        }).then((res) => setQuestResult(res));
+          detail: activeQuest?.practiceRangeLabel ? sourceLabel : `${sourceLabel} ${digits.length} 位`,
+        });
+        if (activeQuest) {
+          void completeDailyQuest(activeQuest, {
+            totalItems: chunks.length,
+            correctItems: correctCount,
+          }).then((res) => setQuestResult(res));
+        }
+      } else {
+        setRecallIdx((i) => i + 1);
       }
-    } else {
-      setRecallIdx((i) => i + 1);
-    }
-  };
+    },
+    [
+      activeQuest,
+      chunkRevealed,
+      chunks.length,
+      completeDailyQuest,
+      digits.length,
+      memorizeStartedAt,
+      phase,
+      recallIdx,
+      recallMarks,
+      recordStudySession,
+      source,
+      track,
+    ]
+  );
+
+  const currentRecallChunk = phase === 'recall' ? chunks[recallIdx] : undefined;
+
+  useTrainingShortcuts({
+    enabled: phase === 'recall' && Boolean(currentRecallChunk),
+    revealed: chunkRevealed,
+    finished: phase !== 'recall',
+    onReveal: () => setChunkRevealed(true),
+    onPass: () => markRecall(true),
+    onFail: () => markRecall(false),
+    onSpeak:
+      chunkRevealed && currentRecallChunk?.peg && (track === 'en' || track === 'both')
+        ? () =>
+            speakEnglishWord(currentRecallChunk.peg!.enWord, {
+              rate: settings.ttsRate,
+              voiceName: settings.ttsVoiceName,
+            })
+        : undefined,
+  });
 
   if (phase === 'setup') {
     return (
-      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-5">
+      <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 space-y-5">
         <div>
-          <h3 className="text-lg font-bold">长数字串实战（拆桩编故事）</h3>
-          <p className="text-xs text-slate-500 mt-0.5">
+          <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
+            长数字串实战（拆桩编故事）
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             每 2 位数字自动拆成 1 个桩（奇数长度末位落到 0～9 单位数桩），在脑内把相邻画面串成夸张故事再盲测回忆。
           </p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">题目来源</label>
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+              题目来源
+            </label>
             <div className="grid grid-cols-3 gap-1.5">
-              {[
-                { id: 'random', label: '随机数字' },
-                { id: 'pi', label: '圆周率 π' },
-                { id: 'custom', label: '自定义' },
-              ].map((s) => (
+              {(
+                [
+                  { id: 'random', label: '随机数字' },
+                  { id: 'pi', label: '圆周率 π' },
+                  { id: 'custom', label: '自定义' },
+                ] as const
+              ).map((s) => (
                 <button
                   key={s.id}
                   type="button"
-                  onClick={() => setSource(s.id as SourceType)}
-                  className={`py-2 rounded-xl text-xs sm:text-sm font-semibold border transition cursor-pointer ${
+                  onClick={() => setSource(s.id)}
+                  className={`touch-btn py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors cursor-pointer ${
                     source === s.id
                       ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                      : 'bg-slate-50 dark:bg-[#0b1120] text-slate-700 dark:text-slate-200 border-slate-200/80 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                   }`}
                 >
                   {s.label}
@@ -202,33 +259,22 @@ export const DigitPracticeView: React.FC = () => {
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">辅助桩体系</label>
-            <div className="grid grid-cols-3 gap-1.5">
-              {[
-                { id: 'zh', label: '中文' },
-                { id: 'en', label: 'Major System' },
-                { id: 'both', label: '双语' },
-              ].map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTrack(t.id as Track)}
-                  className={`py-2 px-1 rounded-xl text-xs sm:text-sm font-semibold border transition cursor-pointer ${
-                    track === t.id
-                      ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+              辅助桩体系
+            </label>
+            <TrackSegmentedControl
+              value={track}
+              onChange={setTrack}
+              includeBoth
+              size="md"
+              className="w-full grid grid-cols-3"
+            />
           </div>
         </div>
 
         {source === 'custom' ? (
           <div>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
               输入任意数字串（手机号、日期、银行卡练习等）
             </label>
             <input
@@ -237,13 +283,13 @@ export const DigitPracticeView: React.FC = () => {
               value={customInput}
               onChange={(e) => setCustomInput(e.target.value)}
               placeholder="输入要记忆的数字..."
-              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2.5 font-mono text-base"
+              className="w-full rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0b1120] px-3.5 py-2.5 font-mono text-base text-slate-900 dark:text-slate-100 tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500/50"
             />
           </div>
         ) : (
           <div className="space-y-3">
             <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+              <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
                 数字长度（位）
               </label>
               <div className="grid grid-cols-4 gap-2">
@@ -252,10 +298,10 @@ export const DigitPracticeView: React.FC = () => {
                     key={len}
                     type="button"
                     onClick={() => setLength(len)}
-                    className={`py-2.5 rounded-xl font-mono text-sm font-bold border transition cursor-pointer ${
+                    className={`touch-btn py-2.5 rounded-xl font-mono text-sm font-bold border transition-colors cursor-pointer tabular-nums ${
                       length === len
                         ? 'bg-indigo-600 text-white border-indigo-600'
-                        : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                        : 'bg-slate-50 dark:bg-[#0b1120] text-slate-700 dark:text-slate-200 border-slate-200/80 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                     }`}
                   >
                     {len} 位
@@ -265,7 +311,7 @@ export const DigitPracticeView: React.FC = () => {
             </div>
 
             {source === 'random' && (
-              <label className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5 text-xs cursor-pointer">
+              <label className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 dark:bg-[#1e293b]/50 border border-slate-200/80 dark:border-slate-800 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer tabular-nums">
                 <span>
                   仅从已学两位数字桩中随机出题（当前【{TRACK_LABELS[track]}】已学{' '}
                   <strong>{learnedTwoDigitNums.length}</strong> / 100 个两位桩）
@@ -285,7 +331,7 @@ export const DigitPracticeView: React.FC = () => {
         <button
           type="button"
           onClick={startMemorize}
-          className="w-full flex items-center justify-center gap-2 py-4 rounded-2xl bg-indigo-600 text-white font-bold text-base hover:bg-indigo-700 cursor-pointer"
+          className="touch-btn w-full flex items-center justify-center gap-2 py-4 rounded-2xl bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 transition-colors cursor-pointer"
         >
           <Play className="w-5 h-5" /> 生成拆桩并开始编故事
         </button>
@@ -295,17 +341,17 @@ export const DigitPracticeView: React.FC = () => {
 
   if (phase === 'memorize') {
     return (
-      <div className="space-y-4">
+      <div className="space-y-3.5">
         {activeQuest && (
           <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
         )}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-base font-bold">
+            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums">
               步骤 1/2：逐桩串联故事（共 {digits.length} 位 = {chunks.length} 个桩）
             </h3>
             {source === 'pi' && (
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                 {activeQuest?.practiceRangeLabel ?? `圆周率 3. 后的前 ${digits.length} 位小数`}
               </p>
             )}
@@ -313,7 +359,7 @@ export const DigitPracticeView: React.FC = () => {
           <button
             type="button"
             onClick={() => setShowPegHints((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 cursor-pointer"
+            className="touch-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-700 transition-colors cursor-pointer"
           >
             {showPegHints ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
             {showPegHints ? '隐藏桩词（锻炼自译）' : '显示参考桩词'}
@@ -324,10 +370,12 @@ export const DigitPracticeView: React.FC = () => {
           {chunks.map((c) => (
             <div
               key={c.index}
-              className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3 space-y-1.5"
+              className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 space-y-1.5"
             >
               <div className="flex items-center justify-between">
-                <span className="text-[11px] text-slate-400">#{c.index + 1}</span>
+                <span className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                  #{c.index + 1}
+                </span>
                 <span className="font-mono text-2xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums">
                   {c.num}
                 </span>
@@ -344,10 +392,10 @@ export const DigitPracticeView: React.FC = () => {
                     </span>
                   ) : (
                     <div className="flex flex-wrap gap-1">
-                      <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 font-semibold">
+                      <span className="px-1.5 py-0.5 rounded-md bg-amber-50/80 text-amber-800 border border-amber-200/70 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70 font-semibold">
                         {c.peg.zhWord}
                       </span>
-                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 font-semibold">
+                      <span className="px-1.5 py-0.5 rounded-md bg-indigo-50/80 text-indigo-700 border border-indigo-200/70 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800/70 font-semibold">
                         {c.peg.enWord}
                       </span>
                     </div>
@@ -361,24 +409,24 @@ export const DigitPracticeView: React.FC = () => {
                   setStoryNotes((prev) => ({ ...prev, [c.index]: e.target.value }))
                 }
                 placeholder="可选：动作/连接词"
-                className="w-full rounded-lg bg-slate-50 dark:bg-slate-800/70 px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                className="w-full rounded-lg border border-slate-200/70 dark:border-slate-800 bg-slate-50 dark:bg-[#0b1120] px-2 py-1 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               />
             </div>
           ))}
         </div>
 
-        <div className="flex gap-2">
+        <div className="flex gap-2 pb-[calc(0.5rem+env(safe-area-inset-bottom,0px))] md:pb-0">
           <button
             type="button"
             onClick={() => setPhase('setup')}
-            className="px-4 py-3.5 rounded-2xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold cursor-pointer"
+            className="touch-btn px-4 py-3.5 rounded-2xl bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
           >
             重选
           </button>
           <button
             type="button"
             onClick={enterRecall}
-            className="flex-1 py-3.5 rounded-2xl bg-indigo-600 text-white font-bold text-base hover:bg-indigo-700 cursor-pointer"
+            className="touch-btn flex-1 py-3.5 rounded-2xl bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 transition-colors cursor-pointer"
           >
             我记住故事了，开始盲测回忆 →
           </button>
@@ -388,31 +436,42 @@ export const DigitPracticeView: React.FC = () => {
   }
 
   if (phase === 'recall') {
-    const current = chunks[recallIdx];
+    const current = currentRecallChunk;
     return (
-      <div className="space-y-4">
+      <div className="min-h-[calc(100dvh-8.5rem)] md:min-h-0 flex flex-col gap-3">
         {activeQuest && (
           <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
         )}
-        <div className="flex items-center justify-between text-xs text-slate-500 px-1">
-          <span>
-            盲测回忆第 {recallIdx + 1} / {chunks.length} 段
-          </span>
-          <span>记忆用时 {memorizeElapsedSec}s</span>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-0.5 tabular-nums">
+            <span className="font-semibold text-slate-700 dark:text-slate-200">
+              盲测回忆第 {recallIdx + 1} / {chunks.length} 段
+            </span>
+            <span>记忆用时 {memorizeElapsedSec}s</span>
+          </div>
+          <div className="h-1 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+            <div
+              className="h-full bg-indigo-600 transition-all duration-200"
+              style={{
+                width: `${((recallIdx + (chunkRevealed ? 1 : 0)) / Math.max(1, chunks.length)) * 100}%`,
+              }}
+            />
+          </div>
         </div>
 
         {/* Already recalled strip */}
-        <div className="flex flex-wrap gap-1.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3 min-h-[52px]">
+        <div className="flex flex-wrap gap-1.5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 min-h-[50px] tabular-nums">
           {chunks.map((c, i) => {
             if (i < recallIdx) {
               const ok = recallMarks[i];
               return (
                 <span
                   key={c.index}
-                  className={`px-2 py-1 rounded-lg font-mono text-sm font-bold ${
+                  className={`px-2 py-1 rounded-lg font-mono text-sm font-bold border ${
                     ok
-                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                      : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                      ? 'bg-emerald-500/10 text-emerald-700 border-emerald-500/20 dark:text-emerald-300'
+                      : 'bg-rose-500/10 text-rose-700 border-rose-500/20 dark:text-rose-300'
                   }`}
                 >
                   {c.num}
@@ -423,7 +482,7 @@ export const DigitPracticeView: React.FC = () => {
               return (
                 <span
                   key={c.index}
-                  className="px-2.5 py-1 rounded-lg font-mono text-sm font-bold bg-indigo-600 text-white animate-pulse"
+                  className="px-2.5 py-1 rounded-lg font-mono text-sm font-bold bg-indigo-600 text-white"
                 >
                   {chunkRevealed ? c.num : '??'}
                 </span>
@@ -432,7 +491,7 @@ export const DigitPracticeView: React.FC = () => {
             return (
               <span
                 key={c.index}
-                className="px-2 py-1 rounded-lg font-mono text-sm text-slate-400 bg-slate-100 dark:bg-slate-800"
+                className="px-2 py-1 rounded-lg font-mono text-sm text-slate-400 dark:text-slate-500 bg-slate-100 dark:bg-[#1e293b]/60"
               >
                 ··
               </span>
@@ -440,87 +499,109 @@ export const DigitPracticeView: React.FC = () => {
           })}
         </div>
 
-        {current && (
-          <div
-            onClick={() => !chunkRevealed && setChunkRevealed(true)}
-            className="min-h-[250px] rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none"
-          >
-            <p className="text-xs text-slate-400 mb-2">
-              沿着你的故事画面，第 #{current.index + 1} 个桩是什么数字？
-            </p>
-            {storyNotes[current.index] && (
-              <span className="mb-3 px-3 py-1 rounded-full text-xs bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
-                你的故事线索：{storyNotes[current.index]}
-              </span>
-            )}
-            {chunkRevealed ? (
-              <div className="w-full max-w-md space-y-3">
-                <div className="font-mono text-6xl font-extrabold text-indigo-600 dark:text-indigo-400">
-                  {current.num}
+        <div className="flex-1 flex flex-col justify-center">
+          {current && (
+            <div
+              onClick={() => !chunkRevealed && setChunkRevealed(true)}
+              className="min-h-[240px] sm:min-h-[300px] rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none"
+            >
+              <p className="text-xs text-slate-400 dark:text-slate-500 mb-2 tabular-nums">
+                沿着你的故事画面，第 #{current.index + 1} 个桩是什么数字？
+              </p>
+              {storyNotes[current.index] && (
+                <span className="mb-3 px-3 py-1 rounded-lg border border-indigo-200/80 dark:border-indigo-800/70 text-xs bg-indigo-50/70 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300">
+                  你的故事线索：{storyNotes[current.index]}
+                </span>
+              )}
+              {chunkRevealed ? (
+                <div className="w-full max-w-md space-y-3">
+                  <div className="font-mono text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums leading-none">
+                    {current.num}
+                  </div>
+                  {current.peg && track === 'zh' && (
+                    <div className="text-xl font-bold text-slate-900 dark:text-slate-100">
+                      {current.peg.zhWord}
+                    </div>
+                  )}
+                  {current.peg && track === 'en' && (
+                    <MajorCodeBadge
+                      peg={current.peg}
+                      ttsRate={settings.ttsRate}
+                      ttsVoiceName={settings.ttsVoiceName}
+                      size="sm"
+                    />
+                  )}
+                  {current.peg && track === 'both' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/70 bg-amber-50/50 dark:bg-amber-950/25 px-3 py-2">
+                        <div className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                          中文桩
+                        </div>
+                        <div className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                          {current.peg.zhWord}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-900/70 bg-indigo-50/50 dark:bg-indigo-950/25 px-3 py-2 flex flex-col items-center">
+                        <div className="text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                          Major System
+                        </div>
+                        <MajorCodeBadge
+                          peg={current.peg}
+                          ttsRate={settings.ttsRate}
+                          ttsVoiceName={settings.ttsVoiceName}
+                          size="sm"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
-                {current.peg && track === 'zh' && (
-                  <div className="text-xl font-bold text-slate-900 dark:text-white">
-                    {current.peg.zhWord}
+              ) : (
+                <div className="space-y-4">
+                  <div className="font-mono text-6xl font-extrabold text-slate-300 dark:text-slate-700 tabular-nums">
+                    ??
                   </div>
-                )}
-                {current.peg && track === 'en' && (
-                  <MajorCodeBadge
-                    peg={current.peg}
-                    ttsRate={settings.ttsRate}
-                    ttsVoiceName={settings.ttsVoiceName}
-                    size="sm"
-                  />
-                )}
-                {current.peg && track === 'both' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/40 px-3 py-2">
-                      <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300">中文桩</div>
-                      <div className="text-lg font-bold">{current.peg.zhWord}</div>
-                    </div>
-                    <div className="rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 px-3 py-2 flex flex-col items-center">
-                      <div className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300">Major System</div>
-                      <MajorCodeBadge
-                        peg={current.peg}
-                        ttsRate={settings.ttsRate}
-                        ttsVoiceName={settings.ttsVoiceName}
-                        size="sm"
-                      />
-                    </div>
+                  <div className="inline-flex items-center gap-1.5 text-xs text-slate-400 dark:text-slate-500">
+                    <Eye className="w-4 h-4" />
+                    <span>点击卡片揭晓数字</span>
+                    <kbd className="desktop-kbd ml-1">Space</kbd>
                   </div>
-                )}
-              </div>
-            ) : (
-              <div className="font-mono text-6xl font-extrabold text-slate-300 dark:text-slate-700">
-                ??
-              </div>
-            )}
-          </div>
-        )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
-        <div className="pb-[calc(1rem+env(safe-area-inset-bottom,0px))] md:pb-0">
+        <div className="pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:pb-0">
           {!chunkRevealed ? (
             <button
               type="button"
               onClick={() => setChunkRevealed(true)}
-              className="w-full py-4 rounded-2xl bg-indigo-600 text-white font-bold cursor-pointer"
+              className="touch-btn w-full py-4 rounded-2xl bg-indigo-600 text-white font-semibold hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
             >
-              揭晓本段数字核对
+              <span>揭晓本段数字核对</span>
+              <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
+                Space
+              </kbd>
             </button>
           ) : (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
                 onClick={() => markRecall(false)}
-                className="flex items-center justify-center gap-2 py-4 rounded-2xl bg-rose-50 text-rose-700 border-2 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-900 font-bold cursor-pointer"
+                className="touch-btn flex items-center justify-center gap-1.5 py-4 rounded-2xl bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
               >
-                <X className="w-5 h-5" /> 错 · 没想起
+                <X className="w-5 h-5" /> 没想起
+                <kbd className="desktop-kbd">1</kbd>
               </button>
               <button
                 type="button"
                 onClick={() => markRecall(true)}
-                className="flex items-center justify-center gap-2 py-4 rounded-2xl bg-emerald-600 text-white font-bold hover:bg-emerald-700 cursor-pointer"
+                className="touch-btn flex items-center justify-center gap-1.5 py-4 rounded-2xl bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
               >
-                <Check className="w-5 h-5" /> 对 · 回忆正确
+                <Check className="w-5 h-5" /> 回忆正确
+                <kbd className="desktop-kbd bg-emerald-500/40 border-emerald-300/40 text-white">
+                  Space
+                </kbd>
               </button>
             </div>
           )}
@@ -547,27 +628,27 @@ export const DigitPracticeView: React.FC = () => {
         />
       )}
 
-      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5 text-center">
-        <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-indigo-100 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400">
-          <Sparkles className="w-7 h-7" />
+      <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 space-y-5 text-center">
+        <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-600 dark:text-indigo-400">
+          <Sparkles className="w-6 h-6" />
         </div>
         <div>
-          <h3 className="text-xl font-bold">
+          <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
             盲测完成：{accuracy}% 正确（{correctChunks}/{chunks.length} 段）
           </h3>
-          <p className="text-xs text-slate-500 mt-1">
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
             共 {digits.length} 位数字 · 编故事记忆耗时 {memorizeElapsedSec} 秒 · {TRACK_LABELS[track]}
           </p>
         </div>
 
-        <div className="flex flex-wrap justify-center gap-1.5">
+        <div className="flex flex-wrap justify-center gap-1.5 tabular-nums">
           {chunks.map((c, i) => (
             <div
               key={c.index}
               className={`px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold border ${
                 recallMarks[i]
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900'
-                  : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900'
+                  ? 'bg-emerald-500/10 text-emerald-700 border-emerald-500/25 dark:text-emerald-300'
+                  : 'bg-rose-500/10 text-rose-700 border-rose-500/25 dark:text-rose-300'
               }`}
             >
               {c.num}
@@ -588,16 +669,17 @@ export const DigitPracticeView: React.FC = () => {
           {missedChunks.length > 0 && (
             <button
               type="button"
-              onClick={() => flagPegsWeak(missedChunks.map((c) => c.num), track)}
-              className="inline-flex items-center gap-1.5 px-4 py-3 rounded-2xl bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 cursor-pointer"
+              onClick={() => void flagPegsWeak(missedChunks.map((c) => c.num), track)}
+              className="touch-btn inline-flex items-center gap-1.5 px-4 py-3 rounded-2xl bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 transition-colors cursor-pointer tabular-nums"
             >
-              <Flag className="w-4 h-4" /> 把 {missedChunks.length} 个卡壳桩标为【{TRACK_LABELS[track]}】弱桩
+              <Flag className="w-4 h-4" /> 把 {missedChunks.length} 个卡壳桩标为【
+              {TRACK_LABELS[track]}】弱桩
             </button>
           )}
           <button
             type="button"
             onClick={startMemorize}
-            className="inline-flex items-center gap-1.5 px-5 py-3 rounded-2xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 cursor-pointer"
+            className="touch-btn inline-flex items-center gap-1.5 px-5 py-3 rounded-2xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition-colors cursor-pointer"
           >
             <RefreshCw className="w-4 h-4" /> 自由模式再挑战一串
           </button>
@@ -607,7 +689,7 @@ export const DigitPracticeView: React.FC = () => {
               setActiveQuest(null);
               setPhase('setup');
             }}
-            className="px-4 py-3 rounded-2xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold cursor-pointer"
+            className="touch-btn px-4 py-3 rounded-2xl bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 text-sm font-semibold hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
           >
             修改配置
           </button>

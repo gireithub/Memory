@@ -1,16 +1,27 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { formatLocalDate } from './curriculum';
 import { normalizeFsrsCard } from './fsrsEngine';
+import {
+  hashDataUrl,
+  normalizeIncomingSyncBundle,
+  stripImageFromOverride,
+} from './syncSchema';
 import type {
   CardKey,
+  CorePegOverride,
   DailyQuestCompletion,
   DailyStudyNote,
   GistSyncConfig,
   LocalSnapshotRecord,
+  MediaAssetRecord,
+  MediaIndexEntry,
   PegOverride,
   ReviewLogEvent,
+  SnapshotMetaRecord,
+  SnapshotPayloadRecord,
   StoredCardState,
   StudySessionEvent,
+  SyncBundleV2,
   UserSettings,
 } from '../types/peg';
 
@@ -26,7 +37,11 @@ interface MemoryPegDB extends DBSchema {
   };
   overrides: {
     key: string;
-    value: PegOverride;
+    value: CorePegOverride;
+  };
+  media: {
+    key: string;
+    value: MediaAssetRecord;
   };
   meta: {
     key: string;
@@ -45,6 +60,16 @@ interface MemoryPegDB extends DBSchema {
     key: string;
     value: DailyQuestCompletion;
   };
+  snapshotMeta: {
+    key: string;
+    value: SnapshotMetaRecord;
+    indexes: { 'by-savedAt': number };
+  };
+  snapshotPayloads: {
+    key: string;
+    value: SnapshotPayloadRecord;
+  };
+  /** Legacy v3 store kept only for lossless migration during v3 -> v4 upgrade */
   snapshots: {
     key: string;
     value: LocalSnapshotRecord;
@@ -53,16 +78,34 @@ interface MemoryPegDB extends DBSchema {
 }
 
 const DB_NAME = 'memory-peg-trainer-db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const MAX_LOCAL_DAILY_SNAPSHOTS = 14;
 const MAX_LOCAL_PRERESTORE_SNAPSHOTS = 3;
 
 let dbPromise: Promise<IDBPDatabase<MemoryPegDB>> | null = null;
 
+function buildSnapshotMeta(
+  id: string,
+  kind: 'daily' | 'pre-restore',
+  savedAt: number,
+  bundle: SyncBundleV2
+): SnapshotMetaRecord {
+  return {
+    id,
+    kind,
+    savedAt,
+    reviewLogsCount: bundle.reviewLogs.length,
+    overridesCount: Object.keys(bundle.overrides).length,
+    sessionsCount: Array.isArray(bundle.studySessions) ? bundle.studySessions.length : 0,
+    dailyNotesCount: bundle.dailyNotes ? Object.keys(bundle.dailyNotes).length : 0,
+    hasPegsMarkdown: Boolean(bundle.pegsMarkdown && bundle.pegsMarkdown.trim()),
+  };
+}
+
 function getDb(): Promise<IDBPDatabase<MemoryPegDB>> {
   if (!dbPromise) {
     dbPromise = openDB<MemoryPegDB>(DB_NAME, DB_VERSION, {
-      upgrade(db) {
+      async upgrade(db, oldVersion, _newVersion, tx) {
         if (!db.objectStoreNames.contains('cards')) {
           db.createObjectStore('cards', { keyPath: 'cardKey' });
         }
@@ -73,6 +116,9 @@ function getDb(): Promise<IDBPDatabase<MemoryPegDB>> {
         }
         if (!db.objectStoreNames.contains('overrides')) {
           db.createObjectStore('overrides', { keyPath: 'num' });
+        }
+        if (!db.objectStoreNames.contains('media')) {
+          db.createObjectStore('media', { keyPath: 'num' });
         }
         if (!db.objectStoreNames.contains('meta')) {
           db.createObjectStore('meta');
@@ -87,18 +133,106 @@ function getDb(): Promise<IDBPDatabase<MemoryPegDB>> {
         if (!db.objectStoreNames.contains('dailyQuests')) {
           db.createObjectStore('dailyQuests', { keyPath: 'key' });
         }
-        if (!db.objectStoreNames.contains('snapshots')) {
-          const snapStore = db.createObjectStore('snapshots', { keyPath: 'id' });
-          snapStore.createIndex('by-savedAt', 'savedAt');
+        if (!db.objectStoreNames.contains('snapshotMeta')) {
+          const metaSnapStore = db.createObjectStore('snapshotMeta', { keyPath: 'id' });
+          metaSnapStore.createIndex('by-savedAt', 'savedAt');
+        }
+        if (!db.objectStoreNames.contains('snapshotPayloads')) {
+          db.createObjectStore('snapshotPayloads', { keyPath: 'id' });
+        }
+
+        // Lossless v3 -> v4 data migration inside upgrade transaction
+        if (oldVersion > 0 && oldVersion < 4) {
+          const ovStore = tx.objectStore('overrides');
+          const mediaStore = tx.objectStore('media');
+          const metaStore = tx.objectStore('meta');
+
+          const existingOverrides = (await ovStore.getAll()) as PegOverride[];
+          const savedIndex = (await metaStore.get('mediaIndex')) as
+            | Record<string, MediaIndexEntry>
+            | undefined;
+          const nextMediaIndex: Record<string, MediaIndexEntry> = {
+            ...(savedIndex && typeof savedIndex === 'object' ? savedIndex : {}),
+          };
+
+          let migratedMediaCount = 0;
+          const ovOps: Promise<unknown>[] = [];
+
+          for (const ov of existingOverrides) {
+            if (typeof ov.imageDataUrl === 'string' && ov.imageDataUrl.trim().length > 0) {
+              const hash = hashDataUrl(ov.imageDataUrl);
+              const updatedAt =
+                typeof ov.updatedAt === 'number' && Number.isFinite(ov.updatedAt)
+                  ? ov.updatedAt
+                  : Date.now();
+              const asset: MediaAssetRecord = {
+                num: ov.num,
+                hash,
+                dataUrl: ov.imageDataUrl,
+                updatedAt,
+              };
+              ovOps.push(mediaStore.put(asset));
+              nextMediaIndex[ov.num] = { hash, updatedAt };
+              ovOps.push(ovStore.put(stripImageFromOverride(ov)));
+              migratedMediaCount += 1;
+            }
+          }
+
+          if (migratedMediaCount > 0 || savedIndex === undefined) {
+            ovOps.push(metaStore.put(nextMediaIndex, 'mediaIndex'));
+          }
+          if (ovOps.length > 0) {
+            await Promise.all(ovOps);
+          }
+
+          // Migrate legacy full-blob `snapshots` store into `snapshotMeta` + `snapshotPayloads`
+          if (db.objectStoreNames.contains('snapshots')) {
+            const legacyStore = tx.objectStore('snapshots');
+            const snapMetaStore = tx.objectStore('snapshotMeta');
+            const snapPayloadStore = tx.objectStore('snapshotPayloads');
+            const legacySnaps = await legacyStore.getAll();
+
+            const snapOps: Promise<unknown>[] = [];
+            for (const snap of legacySnaps) {
+              try {
+                const { core } = normalizeIncomingSyncBundle(snap.bundle);
+                const metaRec = buildSnapshotMeta(snap.id, snap.kind, snap.savedAt, core);
+                const payloadRec: SnapshotPayloadRecord = { id: snap.id, bundle: core };
+                snapOps.push(snapMetaStore.put(metaRec));
+                snapOps.push(snapPayloadStore.put(payloadRec));
+              } catch {
+                // Skip corrupted legacy snapshot so DB upgrade never aborts
+              }
+            }
+            if (snapOps.length > 0) {
+              await Promise.all(snapOps);
+            }
+            // Clear legacy blobs to immediately reclaim iOS/Safari storage quota
+            await legacyStore.clear();
+          }
         }
       },
+    }).catch((err) => {
+      dbPromise = null;
+      throw err;
     });
   }
   return dbPromise;
 }
 
-const LEGACY_DEFAULT_SYNC_PATH = '~/Library/Mobile Documents/com~apple~CloudDocs/MemoryPegSync/sync.json';
-export const DEFAULT_SYNC_PATH = '~/Documents/Code/Memory/sync.json';
+export const LEGACY_DEFAULT_SYNC_PATHS = [
+  '~/Library/Mobile Documents/com~apple~CloudDocs/MemoryPegSync/sync.json',
+  '~/Documents/Code/Memory/sync.json',
+] as const;
+export const DEFAULT_SYNC_PATH = '~/Downloads/Code/Memory/sync.json';
+
+export function normalizeSyncPath(syncPath?: string): string {
+  const trimmed = syncPath?.trim();
+  if (!trimmed || (LEGACY_DEFAULT_SYNC_PATHS as readonly string[]).includes(trimmed)) {
+    return DEFAULT_SYNC_PATH;
+  }
+  return trimmed;
+}
 
 export function createDefaultSettings(): UserSettings {
   return {
@@ -130,7 +264,9 @@ export async function loadAllLocalData(): Promise<{
   deviceId: string;
   cards: Record<CardKey, StoredCardState>;
   reviewLogs: ReviewLogEvent[];
-  overrides: Record<string, PegOverride>;
+  overrides: Record<string, CorePegOverride>;
+  mediaAssets: Record<string, MediaAssetRecord>;
+  mediaIndex: Record<string, MediaIndexEntry>;
   settings: UserSettings;
   lastSyncedAt: number | null;
   pegsMarkdown: string | null;
@@ -139,7 +275,9 @@ export async function loadAllLocalData(): Promise<{
   dailyNotes: Record<string, DailyStudyNote>;
   dailyQuests: Record<string, DailyQuestCompletion>;
   pegResetAt: Record<string, number>;
+  progressResetAt: number;
   gistConfig: GistSyncConfig;
+  gistEtag: string | null;
 }> {
   const db = await getDb();
   const [
@@ -147,6 +285,8 @@ export async function loadAllLocalData(): Promise<{
     allCards,
     allLogs,
     allOverrides,
+    allMedia,
+    savedMediaIndex,
     savedSettings,
     lastSyncedAt,
     pegsMarkdown,
@@ -155,12 +295,16 @@ export async function loadAllLocalData(): Promise<{
     allNotes,
     allQuests,
     savedPegResetAt,
+    savedProgressResetAt,
     savedGistConfig,
+    savedGistEtag,
   ] = await Promise.all([
     getOrCreateDeviceId(),
     db.getAll('cards'),
     db.getAllFromIndex('reviewLogs', 'by-ts'),
     db.getAll('overrides'),
+    db.getAll('media'),
+    db.get('meta', 'mediaIndex') as Promise<Record<string, MediaIndexEntry> | undefined>,
     db.get('meta', 'settings') as Promise<UserSettings | undefined>,
     db.get('meta', 'lastSyncedAt') as Promise<number | undefined>,
     db.get('meta', 'pegsMarkdown') as Promise<string | undefined>,
@@ -169,7 +313,9 @@ export async function loadAllLocalData(): Promise<{
     db.getAll('dailyNotes'),
     db.getAll('dailyQuests'),
     db.get('meta', 'pegResetAt') as Promise<Record<string, number> | undefined>,
+    db.get('meta', 'progressResetAt') as Promise<number | undefined>,
     db.get('meta', 'gistSyncConfig') as Promise<GistSyncConfig | undefined>,
+    db.get('meta', 'gistEtag') as Promise<string | null | undefined>,
   ]);
 
   const cards: Record<CardKey, StoredCardState> = {};
@@ -180,9 +326,27 @@ export async function loadAllLocalData(): Promise<{
     };
   }
 
-  const overrides: Record<string, PegOverride> = {};
+  const overrides: Record<string, CorePegOverride> = {};
   for (const ov of allOverrides) {
-    overrides[ov.num] = ov;
+    overrides[ov.num] = stripImageFromOverride(ov);
+  }
+
+  const mediaAssets: Record<string, MediaAssetRecord> = {};
+  for (const asset of allMedia) {
+    mediaAssets[asset.num] = asset;
+  }
+
+  const mediaIndex: Record<string, MediaIndexEntry> =
+    savedMediaIndex && typeof savedMediaIndex === 'object' ? { ...savedMediaIndex } : {};
+
+  // Reconcile mediaIndex with media store if any asset exists without an index entry
+  for (const [num, asset] of Object.entries(mediaAssets)) {
+    if (!mediaIndex[num]) {
+      mediaIndex[num] = {
+        hash: asset.hash || hashDataUrl(asset.dataUrl),
+        updatedAt: asset.updatedAt,
+      };
+    }
   }
 
   const dailyNotes: Record<string, DailyStudyNote> = {};
@@ -200,13 +364,19 @@ export async function loadAllLocalData(): Promise<{
     ...(savedSettings ?? {}),
   };
 
-  if (settings.icloudSyncPath === LEGACY_DEFAULT_SYNC_PATH) {
-    settings.icloudSyncPath = DEFAULT_SYNC_PATH;
+  const normalizedSyncPath = normalizeSyncPath(settings.icloudSyncPath);
+  if (settings.icloudSyncPath !== normalizedSyncPath) {
+    settings.icloudSyncPath = normalizedSyncPath;
     await db.put('meta', settings, 'settings');
   }
 
   const pegResetAt: Record<string, number> =
     savedPegResetAt && typeof savedPegResetAt === 'object' ? savedPegResetAt : {};
+
+  const progressResetAt =
+    typeof savedProgressResetAt === 'number' && Number.isFinite(savedProgressResetAt) && savedProgressResetAt > 0
+      ? savedProgressResetAt
+      : 0;
 
   const gistConfig: GistSyncConfig = {
     token: savedGistConfig?.token ?? '',
@@ -214,11 +384,15 @@ export async function loadAllLocalData(): Promise<{
     autoSync: savedGistConfig?.autoSync ?? true,
   };
 
+  const gistEtag = typeof savedGistEtag === 'string' && savedGistEtag ? savedGistEtag : null;
+
   return {
     deviceId,
     cards,
     reviewLogs: allLogs,
     overrides,
+    mediaAssets,
+    mediaIndex,
     settings,
     lastSyncedAt: lastSyncedAt ?? null,
     pegsMarkdown: typeof pegsMarkdown === 'string' && pegsMarkdown.trim() ? pegsMarkdown : null,
@@ -227,7 +401,9 @@ export async function loadAllLocalData(): Promise<{
     dailyNotes,
     dailyQuests,
     pegResetAt,
+    progressResetAt,
     gistConfig,
+    gistEtag,
   };
 }
 
@@ -252,14 +428,49 @@ export async function saveDailyQuest(quest: DailyQuestCompletion): Promise<void>
   await db.put('dailyQuests', quest);
 }
 
-export async function saveOverride(override: PegOverride): Promise<void> {
+export async function saveOverride(override: PegOverride | CorePegOverride): Promise<void> {
   const db = await getDb();
-  await db.put('overrides', override);
+  await db.put('overrides', stripImageFromOverride(override));
 }
 
 export async function deleteOverride(num: string): Promise<void> {
   const db = await getDb();
   await db.delete('overrides', num);
+}
+
+export async function saveMediaAsset(asset: MediaAssetRecord): Promise<void> {
+  const db = await getDb();
+  const normalized: MediaAssetRecord = {
+    ...asset,
+    hash: asset.hash || hashDataUrl(asset.dataUrl),
+  };
+  await db.put('media', normalized);
+}
+
+export async function deleteMediaAsset(num: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('media', num);
+}
+
+export async function saveMediaIndex(mediaIndex: Record<string, MediaIndexEntry>): Promise<void> {
+  const db = await getDb();
+  await db.put('meta', mediaIndex, 'mediaIndex');
+}
+
+export async function replaceMediaStore(
+  mediaAssets: Record<string, MediaAssetRecord>,
+  mediaIndex: Record<string, MediaIndexEntry>
+): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction(['media', 'meta'], 'readwrite');
+  const mediaStore = tx.objectStore('media');
+  const metaStore = tx.objectStore('meta');
+  await mediaStore.clear();
+  await Promise.all([
+    ...Object.values(mediaAssets).map((asset) => mediaStore.put(asset)),
+    metaStore.put(mediaIndex, 'mediaIndex'),
+    tx.done,
+  ]);
 }
 
 export async function saveSettings(settings: UserSettings): Promise<void> {
@@ -287,56 +498,134 @@ export async function savePegResetAt(pegResetAt: Record<string, number>): Promis
   await db.put('meta', pegResetAt, 'pegResetAt');
 }
 
+export async function saveProgressResetAt(ts: number): Promise<void> {
+  const db = await getDb();
+  await db.put('meta', ts, 'progressResetAt');
+}
+
 export async function saveGistSyncConfig(config: GistSyncConfig): Promise<void> {
   const db = await getDb();
   await db.put('meta', config, 'gistSyncConfig');
+}
+
+export async function saveGistEtag(etag: string | null): Promise<void> {
+  const db = await getDb();
+  if (etag) {
+    await db.put('meta', etag, 'gistEtag');
+  } else {
+    await db.delete('meta', 'gistEtag');
+  }
 }
 
 export async function replaceCardsStore(cards: Record<CardKey, StoredCardState>): Promise<void> {
   const db = await getDb();
   const tx = db.transaction('cards', 'readwrite');
   await tx.store.clear();
-  for (const card of Object.values(cards)) {
-    await tx.store.put(card);
-  }
-  await tx.done;
+  await Promise.all([
+    ...Object.values(cards).map((card) => tx.store.put(card)),
+    tx.done,
+  ]);
 }
 
 export async function saveLocalSnapshot(record: LocalSnapshotRecord): Promise<void> {
   const db = await getDb();
-  const tx = db.transaction('snapshots', 'readwrite');
-  const store = tx.objectStore('snapshots');
-  await store.put(record);
-  const all = await store.getAll();
+  const { core } = normalizeIncomingSyncBundle(record.bundle);
+  const metaRecord = buildSnapshotMeta(record.id, record.kind, record.savedAt, core);
+  const payloadRecord: SnapshotPayloadRecord = {
+    id: record.id,
+    bundle: core,
+  };
 
-  const daily = all.filter((s) => s.kind === 'daily').sort((a, b) => b.savedAt - a.savedAt);
+  const tx = db.transaction(['snapshotMeta', 'snapshotPayloads'], 'readwrite');
+  const metaStore = tx.objectStore('snapshotMeta');
+  const payloadStore = tx.objectStore('snapshotPayloads');
+
+  await Promise.all([metaStore.put(metaRecord), payloadStore.put(payloadRecord)]);
+
+  // Prune using ONLY lightweight `snapshotMeta` — never loads snapshot payloads!
+  const allMetas = await metaStore.getAll();
+  const toDelete: string[] = [];
+
+  const daily = allMetas.filter((s) => s.kind === 'daily').sort((a, b) => b.savedAt - a.savedAt);
   for (const old of daily.slice(MAX_LOCAL_DAILY_SNAPSHOTS)) {
-    await store.delete(old.id);
+    toDelete.push(old.id);
   }
 
-  const preRestore = all.filter((s) => s.kind === 'pre-restore').sort((a, b) => b.savedAt - a.savedAt);
+  const preRestore = allMetas
+    .filter((s) => s.kind === 'pre-restore')
+    .sort((a, b) => b.savedAt - a.savedAt);
   for (const old of preRestore.slice(MAX_LOCAL_PRERESTORE_SNAPSHOTS)) {
-    await store.delete(old.id);
+    toDelete.push(old.id);
+  }
+
+  if (toDelete.length > 0) {
+    await Promise.all(
+      toDelete.flatMap((id) => [metaStore.delete(id), payloadStore.delete(id)])
+    );
   }
 
   await tx.done;
 }
 
+/**
+ * Loads ONLY lightweight snapshot metadata (<5 KB) without touching any snapshot payloads.
+ */
+export async function loadLocalSnapshotMetas(): Promise<SnapshotMetaRecord[]> {
+  const db = await getDb();
+  const all = await db.getAll('snapshotMeta');
+  return all.sort((a, b) => b.savedAt - a.savedAt);
+}
+
+export async function getLocalSnapshotPayload(id: string): Promise<SyncBundleV2 | undefined> {
+  const db = await getDb();
+  const rec = await db.get('snapshotPayloads', id);
+  return rec?.bundle;
+}
+
+/** @deprecated Prefer `loadLocalSnapshotMetas` + `getLocalSnapshotPayload` to avoid loading blobs */
 export async function loadLocalSnapshots(): Promise<LocalSnapshotRecord[]> {
   const db = await getDb();
-  const all = await db.getAll('snapshots');
-  return all.sort((a, b) => b.savedAt - a.savedAt);
+  const [metas, payloads] = await Promise.all([
+    db.getAll('snapshotMeta'),
+    db.getAll('snapshotPayloads'),
+  ]);
+  const payloadMap = new Map(payloads.map((p) => [p.id, p.bundle]));
+  const combined: LocalSnapshotRecord[] = [];
+  for (const meta of metas) {
+    const bundle = payloadMap.get(meta.id);
+    if (bundle) {
+      combined.push({
+        id: meta.id,
+        kind: meta.kind,
+        savedAt: meta.savedAt,
+        bundle,
+      });
+    }
+  }
+  return combined.sort((a, b) => b.savedAt - a.savedAt);
 }
 
 export async function getLocalSnapshot(id: string): Promise<LocalSnapshotRecord | undefined> {
   const db = await getDb();
-  return db.get('snapshots', id);
+  const [meta, payload] = await Promise.all([
+    db.get('snapshotMeta', id),
+    db.get('snapshotPayloads', id),
+  ]);
+  if (!meta || !payload) return undefined;
+  return {
+    id: meta.id,
+    kind: meta.kind,
+    savedAt: meta.savedAt,
+    bundle: payload.bundle,
+  };
 }
 
 export async function replaceAllAfterMerge(params: {
   cards: Record<CardKey, StoredCardState>;
   reviewLogs: ReviewLogEvent[];
-  overrides: Record<string, PegOverride>;
+  overrides: Record<string, PegOverride | CorePegOverride>;
+  mediaAssets?: Record<string, MediaAssetRecord>;
+  mediaIndex?: Record<string, MediaIndexEntry>;
   settings: UserSettings;
   syncedAt: number;
   pegsMarkdown?: string;
@@ -345,12 +634,25 @@ export async function replaceAllAfterMerge(params: {
   dailyNotes?: Record<string, DailyStudyNote>;
   dailyQuests?: Record<string, DailyQuestCompletion>;
   pegResetAt?: Record<string, number>;
+  progressResetAt?: number;
+  gistEtag?: string | null;
 }): Promise<void> {
   const db = await getDb();
-  const tx = db.transaction(
-    ['cards', 'reviewLogs', 'overrides', 'meta', 'studySessions', 'dailyNotes', 'dailyQuests'],
-    'readwrite'
-  );
+  const storeNames: Array<
+    | 'cards'
+    | 'reviewLogs'
+    | 'overrides'
+    | 'media'
+    | 'meta'
+    | 'studySessions'
+    | 'dailyNotes'
+    | 'dailyQuests'
+  > = ['cards', 'reviewLogs', 'overrides', 'meta', 'studySessions', 'dailyNotes', 'dailyQuests'];
+  if (params.mediaAssets !== undefined) {
+    storeNames.push('media');
+  }
+
+  const tx = db.transaction(storeNames, 'readwrite');
   const cardStore = tx.objectStore('cards');
   const logStore = tx.objectStore('reviewLogs');
   const ovStore = tx.objectStore('overrides');
@@ -359,52 +661,74 @@ export async function replaceAllAfterMerge(params: {
   const noteStore = tx.objectStore('dailyNotes');
   const questStore = tx.objectStore('dailyQuests');
 
-  await Promise.all([
+  const clearOps: Promise<unknown>[] = [
     cardStore.clear(),
     logStore.clear(),
     ovStore.clear(),
     sessionStore.clear(),
     noteStore.clear(),
     questStore.clear(),
-  ]);
-  for (const card of Object.values(params.cards)) {
-    await cardStore.put(card);
+  ];
+  if (params.mediaAssets !== undefined) {
+    clearOps.push(tx.objectStore('media').clear());
   }
-  for (const log of params.reviewLogs) {
-    await logStore.put(log);
+  await Promise.all(clearOps);
+
+  const putOps: Promise<unknown>[] = [
+    ...Object.values(params.cards).map((card) => cardStore.put(card)),
+    ...params.reviewLogs.map((log) => logStore.put(log)),
+    ...Object.values(params.overrides).map((ov) => ovStore.put(stripImageFromOverride(ov))),
+    ...(params.studySessions ?? []).map((session) => sessionStore.put(session)),
+    ...Object.values(params.dailyNotes ?? {}).map((note) => noteStore.put(note)),
+    ...Object.values(params.dailyQuests ?? {}).map((quest) => questStore.put(quest)),
+    metaStore.put(params.settings, 'settings'),
+    metaStore.put(params.syncedAt, 'lastSyncedAt'),
+  ];
+
+  if (params.mediaAssets !== undefined) {
+    const mediaStore = tx.objectStore('media');
+    for (const asset of Object.values(params.mediaAssets)) {
+      putOps.push(mediaStore.put(asset));
+    }
   }
-  for (const ov of Object.values(params.overrides)) {
-    await ovStore.put(ov);
+  if (params.mediaIndex !== undefined) {
+    putOps.push(metaStore.put(params.mediaIndex, 'mediaIndex'));
   }
-  for (const session of params.studySessions ?? []) {
-    await sessionStore.put(session);
+  if (params.pegResetAt !== undefined) {
+    putOps.push(metaStore.put(params.pegResetAt, 'pegResetAt'));
   }
-  for (const note of Object.values(params.dailyNotes ?? {})) {
-    await noteStore.put(note);
+  if (params.progressResetAt !== undefined) {
+    putOps.push(metaStore.put(params.progressResetAt, 'progressResetAt'));
   }
-  for (const quest of Object.values(params.dailyQuests ?? {})) {
-    await questStore.put(quest);
-  }
-  await metaStore.put(params.settings, 'settings');
-  await metaStore.put(params.syncedAt, 'lastSyncedAt');
-  if (params.pegResetAt) {
-    await metaStore.put(params.pegResetAt, 'pegResetAt');
+  if (params.gistEtag !== undefined) {
+    putOps.push(
+      params.gistEtag ? metaStore.put(params.gistEtag, 'gistEtag') : metaStore.delete('gistEtag')
+    );
   }
   if (typeof params.pegsMarkdown === 'string' && params.pegsMarkdown.trim()) {
-    await metaStore.put(params.pegsMarkdown, 'pegsMarkdown');
-    await metaStore.put(params.pegsMarkdownUpdatedAt ?? params.syncedAt, 'pegsMarkdownUpdatedAt');
+    putOps.push(metaStore.put(params.pegsMarkdown, 'pegsMarkdown'));
+    putOps.push(
+      metaStore.put(params.pegsMarkdownUpdatedAt ?? params.syncedAt, 'pegsMarkdownUpdatedAt')
+    );
   }
-  await tx.done;
+
+  await Promise.all([...putOps, tx.done]);
 }
 
-export async function clearAllProgress(): Promise<void> {
+export async function clearAllProgress(progressResetAt?: number): Promise<void> {
   const db = await getDb();
-  const tx = db.transaction(['cards', 'reviewLogs', 'studySessions', 'dailyQuests'], 'readwrite');
-  await Promise.all([
+  const tx = db.transaction(
+    ['cards', 'reviewLogs', 'studySessions', 'dailyQuests', 'meta'],
+    'readwrite'
+  );
+  const ops: Promise<unknown>[] = [
     tx.objectStore('cards').clear(),
     tx.objectStore('reviewLogs').clear(),
     tx.objectStore('studySessions').clear(),
     tx.objectStore('dailyQuests').clear(),
-    tx.done,
-  ]);
+  ];
+  if (typeof progressResetAt === 'number' && Number.isFinite(progressResetAt) && progressResetAt > 0) {
+    ops.push(tx.objectStore('meta').put(progressResetAt, 'progressResetAt'));
+  }
+  await Promise.all([...ops, tx.done]);
 }

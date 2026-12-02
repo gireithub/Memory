@@ -1,0 +1,473 @@
+import { describe, expect, it, vi } from 'vitest';
+import { makeCardKey } from '../core/fsrsEngine';
+import { createDefaultSettings } from '../core/storage';
+import { buildSyncBundle } from '../core/syncEngine';
+import { createSyncMediaBundle, hashDataUrl } from '../core/syncSchema';
+import {
+  createSyncCoordinator,
+  type AppliedSyncState,
+  type CoordinatorSnapshot,
+  type SyncCoordinatorDeps,
+} from './syncCoordinator';
+import type { MediaAssetRecord } from '../types/peg';
+
+const IMG_A = 'data:image/webp;base64,AAA_IMAGE_DATA';
+const IMG_B = 'data:image/webp;base64,BBB_IMAGE_DATA';
+
+function createTestHarness(initial?: Partial<CoordinatorSnapshot>) {
+  let state: CoordinatorSnapshot = {
+    deviceId: 'mac-test',
+    cards: {},
+    reviewLogs: [],
+    overrides: {},
+    mediaAssets: {},
+    mediaIndex: {},
+    settings: { ...createDefaultSettings(), updatedAt: 1000 },
+    rawMarkdown: '',
+    pegsMarkdownUpdatedAt: 0,
+    studySessions: [],
+    dailyNotes: {},
+    dailyQuests: {},
+    pegResetAt: {},
+    progressResetAt: 0,
+    gistConfig: { token: 'ghp_test', gistId: 'gist-1', autoSync: true },
+    gistEtag: '"etag-1"',
+    localBridge: { available: true, syncFileExists: true },
+    ...initial,
+  };
+
+  const mocks = {
+    persistMergedState: vi.fn().mockResolvedValue(undefined),
+    saveLastSyncedAt: vi.fn().mockResolvedValue(undefined),
+    saveGistSyncConfig: vi.fn().mockResolvedValue(undefined),
+    saveGistEtag: vi.fn().mockResolvedValue(undefined),
+    saveLocalSnapshot: vi.fn().mockResolvedValue(undefined),
+    getLocalSnapshotPayload: vi.fn().mockResolvedValue(undefined),
+    loadAllLocalData: vi.fn(),
+    pullFromMacICloud: vi.fn().mockResolvedValue({ exists: false, bundle: null }),
+    pushToMacICloud: vi.fn().mockResolvedValue({ ok: true, savedPath: '/tmp/sync.json', mtimeMs: 100 }),
+    pullMacMedia: vi.fn().mockResolvedValue({ exists: false, bundle: null }),
+    pushMacMedia: vi.fn().mockResolvedValue({ ok: true, savedPath: '/tmp/sync-media.json', mtimeMs: 100 }),
+    sendMacKeepaliveFlush: vi.fn().mockResolvedValue(true),
+    restoreMacBackupFile: vi.fn(),
+    pullFromGitHubGist: vi.fn().mockResolvedValue({
+      exists: true,
+      notModified: true,
+      gistId: 'gist-1',
+      bundle: null,
+      etag: '"etag-1"',
+    }),
+    pushToGitHubGist: vi.fn().mockResolvedValue({
+      gistId: 'gist-1',
+      updatedAt: Date.now(),
+      etag: '"etag-2"',
+    }),
+    fetchGistMediaFile: vi.fn().mockResolvedValue(null),
+    setAutoSaveState: vi.fn(),
+    setGistSyncState: vi.fn(),
+    setCorruptedSyncInfo: vi.fn(),
+    setLastSyncedAt: vi.fn(),
+    setGistEtag: vi.fn((etag: string | null) => {
+      state = { ...state, gistEtag: etag };
+    }),
+    setGistConfig: vi.fn((cfg) => {
+      state = { ...state, gistConfig: cfg };
+    }),
+    refreshBackups: vi.fn().mockResolvedValue(undefined),
+    toast: vi.fn(),
+  };
+
+  const applyMergedState = vi.fn((next: AppliedSyncState) => {
+    state = {
+      ...state,
+      ...next,
+    };
+  });
+
+  const deps: Partial<SyncCoordinatorDeps> = {
+    getSnapshot: () => state,
+    applyMergedState,
+    ...mocks,
+    createBroadcastChannel: () => null,
+    macDebounceMs: 10,
+    gistDebounceMs: 20,
+    localSnapshotDebounceMs: 20,
+  };
+
+  const coordinator = createSyncCoordinator(deps);
+
+  return {
+    coordinator,
+    mocks,
+    applyMergedState,
+    getState: () => state,
+    setState: (patch: Partial<CoordinatorSnapshot>) => {
+      state = { ...state, ...patch };
+    },
+  };
+}
+
+describe('syncCoordinator', () => {
+  it('strictly serializes concurrent Mac and Gist syncs with zero overlap and writes Gist changes back to Mac', async () => {
+    const timeline: string[] = [];
+    const k00 = makeCardKey('00', 'zh', 'forward');
+
+    const remoteGistBundle = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [
+        {
+          id: 'ios-log-1',
+          cardKey: k00,
+          num: '00',
+          track: 'zh',
+          direction: 'forward',
+          rating: 4,
+          responseMs: 900,
+          mode: 'flashcard',
+          ts: 2000,
+        },
+      ],
+      overrides: {},
+      settings: { ...createDefaultSettings(), updatedAt: 1000 },
+    });
+
+    const harness = createTestHarness();
+    let inFlightCount = 0;
+    let maxConcurrency = 0;
+
+    const trackStart = (label: string) => {
+      inFlightCount += 1;
+      maxConcurrency = Math.max(maxConcurrency, inFlightCount);
+      timeline.push(`${label}:start`);
+    };
+    const trackEnd = (label: string) => {
+      timeline.push(`${label}:end`);
+      inFlightCount -= 1;
+    };
+
+    harness.mocks.pullFromMacICloud.mockImplementation(async () => {
+      trackStart('mac');
+      await new Promise((r) => setTimeout(r, 25));
+      trackEnd('mac');
+      return { exists: false, bundle: null };
+    });
+
+    harness.mocks.pullFromGitHubGist.mockImplementation(async () => {
+      trackStart('gist');
+      await new Promise((r) => setTimeout(r, 20));
+      trackEnd('gist');
+      return {
+        exists: true,
+        gistId: 'gist-1',
+        bundle: remoteGistBundle,
+        etag: '"etag-remote"',
+        hasRemoteMedia: false,
+      };
+    });
+
+    // Fire both Mac and Gist concurrently
+    await Promise.all([
+      harness.coordinator.syncMacNow({ silent: true }),
+      harness.coordinator.syncGistNow({ silent: true }),
+    ]);
+
+    expect(maxConcurrency).toBe(1);
+    // Mac finishes completely before Gist starts, and Gist remote changes trigger follow-up Mac write-back
+    expect(timeline).toEqual([
+      'mac:start',
+      'mac:end',
+      'gist:start',
+      'gist:end',
+      'mac:start',
+      'mac:end',
+    ]);
+    expect(harness.getState().reviewLogs.map((l) => l.id)).toEqual(['ios-log-1']);
+    expect(harness.mocks.pushToMacICloud).toHaveBeenCalledTimes(2);
+    harness.coordinator.dispose();
+  });
+
+  it('skips merge, media fetch, and push on Gist HTTP 304 Not Modified when no local mutations are pending', async () => {
+    const harness = createTestHarness({ gistEtag: '"etag-clean"' });
+    harness.mocks.pullFromGitHubGist.mockResolvedValue({
+      exists: true,
+      notModified: true,
+      gistId: 'gist-1',
+      bundle: null,
+      etag: '"etag-clean"',
+    });
+
+    const summary = await harness.coordinator.syncGistNow({ reason: 'focus', silent: true });
+    expect(summary.addedLogs).toBe(0);
+    expect(harness.mocks.pullFromGitHubGist).toHaveBeenCalledWith(
+      harness.getState().gistConfig,
+      { etag: '"etag-clean"' }
+    );
+    expect(harness.mocks.fetchGistMediaFile).not.toHaveBeenCalled();
+    expect(harness.mocks.pushToGitHubGist).not.toHaveBeenCalled();
+    expect(harness.mocks.persistMergedState).not.toHaveBeenCalled();
+    harness.coordinator.dispose();
+  });
+
+  it('makes ZERO media requests when local and remote mediaIndex hashes match on both Mac and Gist', async () => {
+    const hA = hashDataUrl(IMG_A);
+    const localMedia: Record<string, MediaAssetRecord> = {
+      '01': { num: '01', hash: hA, dataUrl: IMG_A, updatedAt: 1000 },
+    };
+    const sharedSettings = { ...createDefaultSettings(), updatedAt: 1000 };
+    const remoteCoreWithSameMedia = buildSyncBundle({
+      deviceId: 'iphone',
+      reviewLogs: [
+        {
+          id: 'r1',
+          cardKey: makeCardKey('01', 'zh', 'forward'),
+          num: '01',
+          track: 'zh',
+          direction: 'forward',
+          rating: 3,
+          responseMs: 1200,
+          mode: 'flashcard',
+          ts: 3000,
+        },
+      ],
+      overrides: {},
+      mediaIndex: { '01': { hash: hA, updatedAt: 1000 } },
+      settings: sharedSettings,
+    });
+
+    const harness = createTestHarness({
+      mediaAssets: localMedia,
+      mediaIndex: { '01': { hash: hA, updatedAt: 1000 } },
+      settings: sharedSettings,
+    });
+
+    harness.mocks.pullFromMacICloud.mockResolvedValue({
+      exists: true,
+      bundle: remoteCoreWithSameMedia,
+      mtimeMs: 3000,
+    });
+    harness.mocks.pullFromGitHubGist.mockResolvedValue({
+      exists: true,
+      gistId: 'gist-1',
+      bundle: remoteCoreWithSameMedia,
+      etag: '"etag-same-media"',
+      hasRemoteMedia: true,
+      remoteMediaRawUrl: 'https://example.com/media.json',
+    });
+
+    await harness.coordinator.syncMacNow({ silent: true });
+    expect(harness.mocks.pullMacMedia).not.toHaveBeenCalled();
+    expect(harness.mocks.pushMacMedia).not.toHaveBeenCalled();
+
+    await harness.coordinator.syncGistNow({ silent: true });
+    expect(harness.mocks.fetchGistMediaFile).not.toHaveBeenCalled();
+    // If Gist push is skipped or called, mediaBundle must never be pushed when hashes match
+    for (const call of harness.mocks.pushToGitHubGist.mock.calls) {
+      expect(call[2]).toBeUndefined();
+    }
+    harness.coordinator.dispose();
+  });
+
+  it('pulls remote media ONLY when mediaIndex hash differs and pushes media ONLY when local media changed', async () => {
+    const hA = hashDataUrl(IMG_A);
+    const hB = hashDataUrl(IMG_B);
+    const sharedSettings = { ...createDefaultSettings(), updatedAt: 1000 };
+
+    const harness = createTestHarness({
+      mediaAssets: {
+        '01': { num: '01', hash: hA, dataUrl: IMG_A, updatedAt: 1000 },
+        '02': { num: '02', hash: hA, dataUrl: IMG_A, updatedAt: 5000 }, // local newer than remote
+      },
+      mediaIndex: {
+        '01': { hash: hA, updatedAt: 1000 },
+        '02': { hash: hA, updatedAt: 5000 },
+      },
+      settings: sharedSettings,
+      localBridge: { available: false },
+    });
+
+    const remoteCore = buildSyncBundle({
+      deviceId: 'iphone',
+      reviewLogs: [],
+      overrides: {},
+      mediaIndex: {
+        '01': { hash: hB, updatedAt: 4000 }, // remote newer -> must pull
+      },
+      settings: sharedSettings,
+    });
+
+    harness.mocks.pullFromGitHubGist.mockResolvedValue({
+      exists: true,
+      gistId: 'gist-1',
+      bundle: remoteCore,
+      etag: '"etag-media-diff"',
+      hasRemoteMedia: true,
+      remoteMediaRawUrl: 'https://example.com/media.json',
+    });
+
+    harness.mocks.fetchGistMediaFile.mockResolvedValue(
+      createSyncMediaBundle(
+        {
+          '01': { num: '01', hash: hB, dataUrl: IMG_B, updatedAt: 4000 },
+        },
+        4000
+      )
+    );
+
+    await harness.coordinator.syncGistNow({ silent: true });
+
+    expect(harness.mocks.fetchGistMediaFile).toHaveBeenCalledTimes(1);
+    expect(harness.getState().mediaAssets['01']?.dataUrl).toBe(IMG_B);
+    expect(harness.getState().mediaAssets['02']?.dataUrl).toBe(IMG_A);
+
+    expect(harness.mocks.pushToGitHubGist).toHaveBeenCalledTimes(1);
+    const pushOpts = harness.mocks.pushToGitHubGist.mock.calls[0][2] as {
+      mediaBundle?: { assets: Record<string, MediaAssetRecord> };
+    };
+    expect(pushOpts?.mediaBundle?.assets['01']?.dataUrl).toBe(IMG_B);
+    expect(pushOpts?.mediaBundle?.assets['02']?.dataUrl).toBe(IMG_A);
+    harness.coordinator.dispose();
+  });
+
+  it('prevents cleared progress from resurrecting when remote Gist still contains pre-reset logs', async () => {
+    const k00 = makeCardKey('00', 'zh', 'forward');
+    const sharedSettings = { ...createDefaultSettings(), updatedAt: 1000 };
+
+    const harness = createTestHarness({
+      reviewLogs: [],
+      progressResetAt: 5000,
+      settings: sharedSettings,
+      localBridge: { available: false },
+    });
+
+    const staleRemoteBundle = buildSyncBundle({
+      deviceId: 'iphone-stale',
+      reviewLogs: [
+        {
+          id: 'stale-1',
+          cardKey: k00,
+          num: '00',
+          track: 'zh',
+          direction: 'forward',
+          rating: 3,
+          responseMs: 1200,
+          mode: 'flashcard',
+          ts: 2000,
+        },
+      ],
+      overrides: {},
+      settings: sharedSettings,
+    });
+
+    harness.mocks.pullFromGitHubGist.mockResolvedValue({
+      exists: true,
+      gistId: 'gist-1',
+      bundle: staleRemoteBundle,
+      etag: '"etag-stale"',
+      hasRemoteMedia: false,
+    });
+
+    await harness.coordinator.syncGistNow({ silent: true });
+
+    expect(harness.getState().reviewLogs).toEqual([]);
+    expect(harness.getState().progressResetAt).toBe(5000);
+    expect(harness.mocks.pushToGitHubGist).toHaveBeenCalledTimes(1);
+    const pushedBundle = harness.mocks.pushToGitHubGist.mock.calls[0][1];
+    expect(pushedBundle.progressResetAt).toBe(5000);
+    expect(pushedBundle.reviewLogs).toEqual([]);
+    harness.coordinator.dispose();
+  });
+
+  it('flushes directly via keepalive beacon on pagehide without issuing a blocking GET first', () => {
+    const harness = createTestHarness();
+
+    // Nothing dirty yet -> no beacon sent
+    expect(harness.coordinator.flushOnPageHide()).toBe(false);
+    expect(harness.mocks.sendMacKeepaliveFlush).not.toHaveBeenCalled();
+
+    // Mark local mutation -> flushOnPageHide sends beacon directly, 0 GET calls!
+    harness.coordinator.scheduleAfterMutation();
+    expect(harness.coordinator.flushOnPageHide()).toBe(true);
+    expect(harness.mocks.pullFromMacICloud).not.toHaveBeenCalled();
+    expect(harness.mocks.sendMacKeepaliveFlush).toHaveBeenCalledTimes(1);
+    const [bundle, syncPath] = harness.mocks.sendMacKeepaliveFlush.mock.calls[0];
+    expect(bundle.version).toBe(2);
+    expect(bundle.embeddedMedia).toBeUndefined();
+    expect(syncPath).toBe(harness.getState().settings.icloudSyncPath);
+
+    // Calling again immediately is a no-op because dirty flag was cleared
+    expect(harness.coordinator.flushOnPageHide()).toBe(false);
+    harness.coordinator.dispose();
+  });
+
+  it('reloads from IDB on cross-tab BroadcastChannel message without triggering a sync push loop', async () => {
+    let channelInstance: {
+      onmessage: ((ev: MessageEvent) => void) | null;
+      postMessage: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+    } | null = null;
+
+    const harness = createTestHarness({ localBridge: { available: true } });
+    const k01 = makeCardKey('01', 'zh', 'forward');
+    const reloadedLog = {
+      id: 'other-tab-log',
+      cardKey: k01,
+      num: '01',
+      track: 'zh' as const,
+      direction: 'forward' as const,
+      rating: 4 as const,
+      responseMs: 1000,
+      mode: 'flashcard' as const,
+      ts: 8000,
+    };
+
+    const customCoord = createSyncCoordinator({
+      getSnapshot: harness.getState,
+      applyMergedState: harness.applyMergedState,
+      ...harness.mocks,
+      loadAllLocalData: vi.fn().mockResolvedValue({
+        deviceId: 'mac-test',
+        cards: {},
+        reviewLogs: [reloadedLog],
+        overrides: {},
+        mediaAssets: {},
+        mediaIndex: {},
+        settings: harness.getState().settings,
+        lastSyncedAt: 8000,
+        pegsMarkdown: null,
+        pegsMarkdownUpdatedAt: 0,
+        studySessions: [],
+        dailyNotes: {},
+        dailyQuests: {},
+        pegResetAt: {},
+        progressResetAt: 0,
+        gistConfig: harness.getState().gistConfig,
+        gistEtag: '"etag-1"',
+      }),
+      createBroadcastChannel: () => {
+        channelInstance = {
+          onmessage: null,
+          postMessage: vi.fn(),
+          close: vi.fn(),
+        };
+        return channelInstance as unknown as BroadcastChannel;
+      },
+    });
+
+    customCoord.startBroadcastListener();
+    expect(channelInstance).not.toBeNull();
+
+    // Simulate another tab posting state-updated
+    channelInstance!.onmessage?.({
+      data: { type: 'state-updated', senderTabId: 'tab-other', ts: 8000 },
+    } as MessageEvent);
+
+    // Wait for queued reload task to settle
+    await customCoord.enqueue(async () => {});
+
+    expect(harness.getState().reviewLogs.map((l) => l.id)).toEqual(['other-tab-log']);
+    expect(harness.mocks.pushToMacICloud).not.toHaveBeenCalled();
+    expect(harness.mocks.pushToGitHubGist).not.toHaveBeenCalled();
+    customCoord.dispose();
+    harness.coordinator.dispose();
+  });
+});

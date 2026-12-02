@@ -5,10 +5,20 @@ import {
   generateDailyQuests,
   makeDailyQuestKey,
 } from './dailyQuests';
-import { makeCardKey } from './fsrsEngine';
+import {
+  buildCardLogIndex,
+  makeCardKey,
+  replayLogsToCardStates,
+} from './fsrsEngine';
 import { getPegGroup } from './pegParser';
 import { createDefaultSettings } from './storage';
-import type { CardKey, DailyQuestCompletion, MergedPeg, StoredCardState } from '../types/peg';
+import type {
+  CardKey,
+  DailyQuestCompletion,
+  MergedPeg,
+  ReviewLogEvent,
+  StoredCardState,
+} from '../types/peg';
 
 function makeSynthetic110Pegs(): MergedPeg[] {
   const pegs: MergedPeg[] = [];
@@ -212,5 +222,138 @@ describe('dailyQuests generator', () => {
     const enSpeedFwd = enStages.find((s) => s.id === 'speed-forward');
     expect(zhSpeedFwd?.targetNums).toContain('99');
     expect(enSpeedFwd?.targetNums).not.toContain('99');
+  });
+
+  it('produces identical stages with pre-built cardLogIndex and respects progressResetAt', () => {
+    const now = new Date(2026, 11, 6, 10, 0, 0).getTime();
+    const tOld = now - 3 * 86_400_000;
+    const tReset = now - 86_400_000;
+    const tFresh = now - 3_600_000;
+    const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01' };
+
+    const logs: ReviewLogEvent[] = [
+      // Pre-reset logs (including weak/slow and due cards)
+      {
+        id: 'old-1',
+        cardKey: makeCardKey('00', 'zh', 'forward'),
+        num: '00',
+        track: 'zh',
+        direction: 'forward',
+        rating: 1,
+        responseMs: 4800,
+        mode: 'flashcard',
+        ts: tOld,
+      },
+      {
+        id: 'old-2',
+        cardKey: makeCardKey('01', 'zh', 'forward'),
+        num: '01',
+        track: 'zh',
+        direction: 'forward',
+        rating: 2,
+        responseMs: 4500,
+        mode: 'flashcard',
+        ts: tOld + 1000,
+      },
+      // Post-reset log: mark 77 as weak
+      {
+        id: 'fresh-1',
+        cardKey: makeCardKey('77', 'zh', 'forward'),
+        num: '77',
+        track: 'zh',
+        direction: 'forward',
+        rating: 1,
+        responseMs: 5200,
+        mode: 'flashcard',
+        ts: tFresh,
+      },
+    ];
+
+    const pegResetAt = { '01:zh': tOld + 5000 };
+    const cardsWithoutReset = replayLogsToCardStates(logs, pegResetAt, 0);
+    const indexWithoutReset = buildCardLogIndex(logs, pegResetAt, 0);
+
+    // 1) Parity between internal index build and externally passed cardLogIndex
+    const stagesInternal = generateDailyQuests({
+      date: '2026-12-06',
+      track: 'zh',
+      pegs,
+      cards: cardsWithoutReset,
+      reviewLogs: logs,
+      settings,
+      dailyQuests: {},
+      pegResetAt,
+      now,
+    });
+    const stagesExternal = generateDailyQuests({
+      date: '2026-12-06',
+      track: 'zh',
+      pegs,
+      cards: cardsWithoutReset,
+      reviewLogs: [], // empty logs proves external cardLogIndex is used directly
+      settings,
+      dailyQuests: {},
+      pegResetAt,
+      cardLogIndex: indexWithoutReset,
+      now,
+    });
+    expect(stagesExternal).toEqual(stagesInternal);
+
+    // 2) progressResetAt ignores stale pre-reset cards and stale completed due stages
+    const staleDoneKey = makeDailyQuestKey('2026-12-06', 'zh', 'flashcard-due-1');
+    const staleDailyQuests: Record<string, DailyQuestCompletion> = {
+      [staleDoneKey]: {
+        key: staleDoneKey,
+        date: '2026-12-06',
+        track: 'zh',
+        questId: 'flashcard-due-1',
+        mode: 'flashcard',
+        title: '旧的已完成关卡',
+        completedAt: tOld,
+        totalItems: 10,
+        correctItems: 10,
+        accuracy: 100,
+        stars: 3,
+      },
+    };
+
+    const indexWithReset = buildCardLogIndex(logs, pegResetAt, tReset);
+    const stagesResetInternal = generateDailyQuests({
+      date: '2026-12-06',
+      track: 'zh',
+      pegs,
+      cards: cardsWithoutReset, // intentionally includes stale pre-reset cards
+      reviewLogs: logs,
+      settings,
+      dailyQuests: staleDailyQuests,
+      pegResetAt,
+      progressResetAt: tReset,
+      now,
+    });
+    const stagesResetExternal = generateDailyQuests({
+      date: '2026-12-06',
+      track: 'zh',
+      pegs,
+      cards: cardsWithoutReset,
+      reviewLogs: [],
+      settings,
+      dailyQuests: staleDailyQuests,
+      pegResetAt,
+      cardLogIndex: indexWithReset,
+      progressResetAt: tReset,
+      now,
+    });
+
+    expect(stagesResetExternal).toEqual(stagesResetInternal);
+    // Stale pre-reset completion should be ignored (not shown as "旧的已完成关卡")
+    expect(stagesResetExternal.some((s) => s.title === '旧的已完成关卡')).toBe(false);
+    // Fresh post-reset weak peg '77' is still prioritized in speed-forward
+    const speedFwd = stagesResetExternal.find((s) => s.id === 'speed-forward');
+    expect(speedFwd?.targetNums).toContain('77');
+    // Stale pre-reset due card '00' should NOT appear in due stages
+    const dueStageNums = stagesResetExternal
+      .filter((s) => s.id.startsWith('flashcard-due-') && s.direction === 'forward')
+      .flatMap((s) => s.targetNums ?? []);
+    expect(dueStageNums).not.toContain('00');
   });
 });

@@ -2,6 +2,23 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Scheme 1 skeleton + Scheme 2 material: crisp 1px hairline borders & slate charcoal elevation */
+:root {
+  --surface-base: #f8fafc;
+  --surface-raised: #ffffff;
+  --surface-subtle: #f1f5f9;
+  --border-hairline: #e2e8f0;
+  --border-hairline-strong: #cbd5e1;
+}
+
+.dark {
+  --surface-base: #0b1120;
+  --surface-raised: #111827;
+  --surface-subtle: #1e293b;
+  --border-hairline: rgba(148, 163, 184, 0.16);
+  --border-hairline-strong: rgba(148, 163, 184, 0.28);
+}
+
 @layer base {
   html,
   body,
@@ -13,6 +30,46 @@
 
   body {
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background-color: var(--surface-base);
+    color: #0f172a;
+  }
+
+  .dark body {
+    background-color: var(--surface-base);
+    color: #f1f5f9;
+  }
+}
+
+@layer components {
+  .surface-base {
+    background-color: var(--surface-base);
+  }
+
+  .surface-raised,
+  .surface-card {
+    background-color: var(--surface-raised);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .surface-subtle {
+    background-color: var(--surface-subtle);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .border-hairline {
+    border-color: var(--border-hairline);
+  }
+
+  .border-hairline-strong {
+    border-color: var(--border-hairline-strong);
+  }
+
+  /* Viewport locking for mobile training screens (iPhone 17 safe-area cockpit) */
+  .dvh-stage {
+    min-height: 100dvh;
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
   }
 }
 
@@ -26,4 +83,36 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Eliminates 300ms double-tap zoom delay on iOS touch controls */
+.touch-btn {
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Desktop keyboard shortcut badges: strictly hidden on touch devices, shown on fine hover pointers */
+.desktop-kbd {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  height: 1.25rem;
+  padding: 0 0.35rem;
+  border-radius: 0.25rem;
+  border: 1px solid var(--border-hairline-strong);
+  background-color: var(--surface-subtle);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.6875rem;
+  line-height: 1;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .desktop-kbd {
+    display: inline-flex;
+  }
 }

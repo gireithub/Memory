@@ -1,0 +1,324 @@
+import { create } from 'zustand';
+import { formatLocalDate } from '../core/curriculum';
+import {
+  computeQuestStars,
+  makeDailyQuestKey,
+  type DailyQuestStage,
+} from '../core/dailyQuests';
+import {
+  applyReviewToCard,
+  buildCardLogIndex,
+  makeCardKey,
+  makeResetKey,
+  replayLogsToCardStates,
+  updateCardLogIndex,
+  type CardLogIndex,
+} from '../core/fsrsEngine';
+import { resolveWeakTracks } from '../core/pegParser';
+import {
+  clearAllProgress,
+  replaceCardsStore,
+  saveCardAndLog,
+  saveDailyNote,
+  saveDailyQuest,
+  saveOverride,
+  savePegResetAt,
+  saveStudySession,
+} from '../core/storage';
+import { syncCoordinator } from '../services/syncCoordinator';
+import type {
+  CardKey,
+  CorePegOverride,
+  DailyQuestCompletion,
+  DailyStudyNote,
+  Direction,
+  DrillMode,
+  RatingLevel,
+  ReviewLogEvent,
+  StoredCardState,
+  StudySessionEvent,
+  Track,
+} from '../types/peg';
+import { cleanCoreOverride, usePegStore } from './usePegStore';
+import { useSyncStore } from './useSyncStore';
+import { useUiStore } from './useUiStore';
+
+export interface ProgressStoreState {
+  cards: Record<CardKey, StoredCardState>;
+  reviewLogs: ReviewLogEvent[];
+  cardLogIndex: CardLogIndex;
+  studySessions: StudySessionEvent[];
+  dailyNotes: Record<string, DailyStudyNote>;
+  dailyQuests: Record<string, DailyQuestCompletion>;
+  pegResetAt: Record<string, number>;
+  progressResetAt: number;
+  hydrate: (data: {
+    cards: Record<CardKey, StoredCardState>;
+    reviewLogs: ReviewLogEvent[];
+    studySessions: StudySessionEvent[];
+    dailyNotes: Record<string, DailyStudyNote>;
+    dailyQuests: Record<string, DailyQuestCompletion>;
+    pegResetAt: Record<string, number>;
+    progressResetAt: number;
+  }) => void;
+  recordReview: (params: {
+    num: string;
+    track: Track;
+    direction: Direction;
+    rating: RatingLevel;
+    responseMs: number;
+    mode: DrillMode;
+  }) => Promise<void>;
+  recordStudySession: (params: {
+    mode: 'warmup' | 'practice';
+    track?: Track;
+    durationMs: number;
+    totalItems: number;
+    correctItems: number;
+    detail: string;
+  }) => Promise<void>;
+  saveDailyStudyNote: (date: string, content: string) => Promise<void>;
+  completeDailyQuest: (
+    stage: DailyQuestStage,
+    stats: {
+      totalItems: number;
+      correctItems: number;
+      medianMs?: number | null;
+      isMistakeRetry?: boolean;
+    }
+  ) => Promise<DailyQuestCompletion>;
+  applyPegTrackResets: (
+    changes: Array<{ num: string; tracks: Track[] }>,
+    now?: number
+  ) => Promise<void>;
+  resetAllProgress: () => Promise<void>;
+}
+
+export const useProgressStore = create<ProgressStoreState>((set, get) => ({
+  cards: {},
+  reviewLogs: [],
+  cardLogIndex: new Map(),
+  studySessions: [],
+  dailyNotes: {},
+  dailyQuests: {},
+  pegResetAt: {},
+  progressResetAt: 0,
+
+  hydrate: (data) => {
+    const cardLogIndex = buildCardLogIndex(
+      data.reviewLogs,
+      data.pegResetAt,
+      data.progressResetAt
+    );
+    set({
+      cards: data.cards,
+      reviewLogs: data.reviewLogs,
+      cardLogIndex,
+      studySessions: data.studySessions,
+      dailyNotes: data.dailyNotes,
+      dailyQuests: data.dailyQuests,
+      pegResetAt: data.pegResetAt,
+      progressResetAt: data.progressResetAt,
+    });
+  },
+
+  recordReview: async (params) => {
+    const prev = get();
+    const { deviceId } = useSyncStore.getState();
+    const ts = Date.now();
+    const cardKey = makeCardKey(params.num, params.track, params.direction);
+    const log: ReviewLogEvent = {
+      id: `${deviceId}-${ts}-${Math.random().toString(36).slice(2, 7)}`,
+      cardKey,
+      num: params.num,
+      track: params.track,
+      direction: params.direction,
+      rating: params.rating,
+      responseMs: Math.max(50, Math.round(params.responseMs)),
+      mode: params.mode,
+      ts,
+    };
+
+    const updatedCard = applyReviewToCard(prev.cards[cardKey], log);
+    const nextCards = { ...prev.cards, [cardKey]: updatedCard };
+    const nextLogs = [...prev.reviewLogs, log];
+    const nextCardLogIndex = updateCardLogIndex(prev.cardLogIndex, log);
+
+    set({
+      cards: nextCards,
+      reviewLogs: nextLogs,
+      cardLogIndex: nextCardLogIndex,
+    });
+
+    await saveCardAndLog(updatedCard, log);
+    syncCoordinator.broadcastStateUpdated();
+    syncCoordinator.scheduleAfterMutation();
+  },
+
+  recordStudySession: async (params) => {
+    const prev = get();
+    const { deviceId } = useSyncStore.getState();
+    const ts = Date.now();
+    const session: StudySessionEvent = {
+      id: `${deviceId}-sess-${ts}-${Math.random().toString(36).slice(2, 6)}`,
+      mode: params.mode,
+      track: params.track,
+      ts,
+      durationMs: Math.max(1000, Math.round(params.durationMs)),
+      totalItems: params.totalItems,
+      correctItems: params.correctItems,
+      detail: params.detail,
+    };
+
+    set({ studySessions: [...prev.studySessions, session] });
+    await saveStudySession(session);
+    syncCoordinator.broadcastStateUpdated();
+    syncCoordinator.scheduleAfterMutation();
+  },
+
+  saveDailyStudyNote: async (date, content) => {
+    const prev = get();
+    const note: DailyStudyNote = {
+      date,
+      content: content.trim(),
+      updatedAt: Date.now(),
+    };
+    set({
+      dailyNotes: { ...prev.dailyNotes, [date]: note },
+    });
+    await saveDailyNote(note);
+    syncCoordinator.broadcastStateUpdated();
+    syncCoordinator.scheduleAfterMutation();
+  },
+
+  completeDailyQuest: async (stage, stats) => {
+    const prev = get();
+    const { settings } = useSyncStore.getState();
+    const now = Date.now();
+    const date = formatLocalDate(new Date(now));
+    const key = makeDailyQuestKey(date, stage.track, stage.id);
+    const existing = prev.dailyQuests[key];
+
+    let totalItems = stats.totalItems;
+    let correctItems = stats.correctItems;
+    let medianMs = stats.medianMs ?? null;
+
+    if (stats.isMistakeRetry && existing) {
+      totalItems = Math.max(existing.totalItems, stage.questionCount);
+      correctItems = Math.min(totalItems, existing.correctItems + stats.correctItems);
+      medianMs = existing.medianMs ?? medianMs;
+    }
+
+    const accuracy = totalItems > 0 ? Math.round((correctItems / totalItems) * 100) : 100;
+    const stars = computeQuestStars(accuracy, medianMs, settings.targetResponseMs);
+
+    const record: DailyQuestCompletion = {
+      key,
+      date,
+      track: stage.track,
+      questId: stage.id,
+      mode: stage.category,
+      title: stage.title,
+      completedAt: now,
+      totalItems,
+      correctItems,
+      accuracy,
+      medianMs,
+      stars,
+    };
+
+    set({
+      dailyQuests: { ...prev.dailyQuests, [key]: record },
+    });
+
+    await saveDailyQuest(record);
+    syncCoordinator.broadcastStateUpdated();
+    syncCoordinator.scheduleAfterMutation();
+    return record;
+  },
+
+  applyPegTrackResets: async (changes, now = Date.now()) => {
+    if (changes.length === 0) return;
+    const prev = get();
+    const pegState = usePegStore.getState();
+
+    const nextResetAt: Record<string, number> = { ...prev.pegResetAt };
+    const nextOverrides: Record<string, CorePegOverride> = { ...pegState.overrides };
+    const changedOverrides: CorePegOverride[] = [];
+
+    for (const ch of changes) {
+      for (const t of ch.tracks) {
+        nextResetAt[makeResetKey(ch.num, t)] = now;
+      }
+      const existingOv = nextOverrides[ch.num];
+      if (existingOv) {
+        const wt = resolveWeakTracks(existingOv);
+        let cleared = false;
+        for (const t of ch.tracks) {
+          if (wt[t]) {
+            wt[t] = false;
+            cleared = true;
+          }
+        }
+        if (cleared) {
+          const cleaned = cleanCoreOverride({
+            ...existingOv,
+            flaggedWeakTracks: wt,
+            updatedAt: now,
+          });
+          nextOverrides[ch.num] = cleaned;
+          changedOverrides.push(cleaned);
+        }
+      }
+    }
+
+    const rebuiltCards = replayLogsToCardStates(
+      prev.reviewLogs,
+      nextResetAt,
+      prev.progressResetAt
+    );
+    const nextCardLogIndex = buildCardLogIndex(
+      prev.reviewLogs,
+      nextResetAt,
+      prev.progressResetAt
+    );
+
+    set({
+      pegResetAt: nextResetAt,
+      cards: rebuiltCards,
+      cardLogIndex: nextCardLogIndex,
+    });
+
+    if (changedOverrides.length > 0) {
+      pegState.setOverrides(nextOverrides);
+    }
+
+    await Promise.all([
+      savePegResetAt(nextResetAt),
+      replaceCardsStore(rebuiltCards),
+      ...changedOverrides.map((ov) => saveOverride(ov)),
+    ]);
+  },
+
+  resetAllProgress: async () => {
+    await syncCoordinator.savePreRestoreSnapshot();
+    const now = Date.now();
+    await clearAllProgress(now);
+
+    set({
+      cards: {},
+      reviewLogs: [],
+      cardLogIndex: new Map(),
+      studySessions: [],
+      dailyQuests: {},
+      progressResetAt: now,
+    });
+
+    void useSyncStore.getState().refreshBackups();
+    useUiStore
+      .getState()
+      .toast('已清空全部学习进度与复习记录（保留个人笔记与自定义桩；已自动留存恢复快照）', 'info');
+    syncCoordinator.broadcastStateUpdated();
+    syncCoordinator.scheduleAfterMutation();
+  },
+}));

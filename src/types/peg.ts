@@ -117,6 +117,28 @@ export interface DailyQuestCompletion {
   stars: 1 | 2 | 3;
 }
 
+export type CorePegOverride = Omit<PegOverride, 'imageDataUrl'>;
+
+export interface MediaIndexEntry {
+  /** Deterministic content hash; empty string when deleted is true */
+  hash: string;
+  updatedAt: number;
+  deleted?: boolean;
+}
+
+export interface MediaAssetRecord {
+  num: string;
+  hash: string;
+  dataUrl: string;
+  updatedAt: number;
+}
+
+export interface SyncMediaBundleV2 {
+  version: 2;
+  updatedAt: number;
+  assets: Record<string, MediaAssetRecord>;
+}
+
 export interface SyncBundleV1 {
   version: 1;
   exportedAt: number;
@@ -133,6 +155,29 @@ export interface SyncBundleV1 {
   pegResetAt?: Record<string, number>;
 }
 
+export interface SyncBundleV2 {
+  version: 2;
+  exportedAt: number;
+  deviceId: string;
+  reviewLogs: ReviewLogEvent[];
+  overrides: Record<string, Omit<PegOverride, 'imageDataUrl'>>;
+  mediaIndex: Record<string, MediaIndexEntry>;
+  settings: UserSettings;
+  pegsMarkdown?: string;
+  pegsMarkdownUpdatedAt?: number;
+  studySessions?: StudySessionEvent[];
+  dailyNotes?: Record<string, DailyStudyNote>;
+  dailyQuests?: Record<string, DailyQuestCompletion>;
+  /** Per `${num}:${track}` reset epoch ms; reviews older than this are ignored for FSRS/mastery */
+  pegResetAt?: Record<string, number>;
+  /** Global progress reset watermark (CRDT max-register); logs/sessions/quests older than this are ignored */
+  progressResetAt?: number;
+  /** Optional inline media for single-file manual export (e.g. for iPhone import) */
+  embeddedMedia?: Record<string, MediaAssetRecord>;
+}
+
+export type AnySyncBundle = SyncBundleV1 | SyncBundleV2;
+
 export interface GistSyncConfig {
   token: string;
   gistId: string;
@@ -148,6 +193,8 @@ export interface MergeSummary {
   addedSessions?: number;
   updatedDailyNotes?: number;
   updatedDailyQuests?: number;
+  updatedMedia?: number;
+  progressResetUpdated?: boolean;
   rebuiltCards: number;
   sourceExportedAt?: number;
 }
@@ -166,11 +213,27 @@ export interface BackupSnapshotMeta {
   hasPegsMarkdown: boolean;
 }
 
+export interface SnapshotMetaRecord {
+  id: string;
+  kind: 'daily' | 'pre-restore';
+  savedAt: number;
+  reviewLogsCount: number;
+  overridesCount: number;
+  sessionsCount: number;
+  dailyNotesCount: number;
+  hasPegsMarkdown: boolean;
+}
+
+export interface SnapshotPayloadRecord {
+  id: string;
+  bundle: SyncBundleV2;
+}
+
 export interface LocalSnapshotRecord {
   id: string;
   kind: 'daily' | 'pre-restore';
   savedAt: number;
-  bundle: SyncBundleV1;
+  bundle: AnySyncBundle;
 }
 
 export type MasteryStatus = 'unseen' | 'weak' | 'slow' | 'familiar' | 'reflex';
