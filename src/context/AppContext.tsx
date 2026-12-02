@@ -14,10 +14,19 @@ import {
   makeDailyQuestKey,
   type DailyQuestStage,
 } from '../core/dailyQuests';
-import { applyReviewToCard, makeCardKey, replayLogsToCardStates } from '../core/fsrsEngine';
 import {
+  applyReviewToCard,
+  makeCardKey,
+  makeResetKey,
+  replayLogsToCardStates,
+} from '../core/fsrsEngine';
+import { pullFromGitHubGist, pushToGitHubGist } from '../core/gistSync';
+import {
+  detectChangedPegTracks,
   mergePegsWithOverrides,
+  migrateLegacyWeakOverrides,
   parsePegsMarkdown,
+  resolveWeakTracks,
   serializePegsMarkdown,
 } from '../core/pegParser';
 import {
@@ -28,12 +37,15 @@ import {
   loadAllLocalData,
   loadLocalSnapshots,
   replaceAllAfterMerge,
+  replaceCardsStore,
   saveCardAndLog,
   saveDailyNote,
   saveDailyQuest,
+  saveGistSyncConfig,
   saveLastSyncedAt,
   saveLocalSnapshot,
   saveOverride,
+  savePegResetAt,
   savePegsMarkdown,
   saveSettings,
   saveStudySession,
@@ -60,6 +72,7 @@ import type {
   DailyStudyNote,
   Direction,
   DrillMode,
+  GistSyncConfig,
   MergedPeg,
   MergeSummary,
   PegItem,
@@ -104,6 +117,12 @@ export interface CorruptedSyncInfo {
   latestBackup: BackupSnapshotMeta | null;
 }
 
+export interface GistSyncState {
+  status: 'idle' | 'syncing' | 'synced' | 'error';
+  lastSyncedAt: number | null;
+  errorMessage: string | null;
+}
+
 interface SyncStateSnapshot {
   deviceId: string;
   cards: Record<CardKey, StoredCardState>;
@@ -116,6 +135,8 @@ interface SyncStateSnapshot {
   studySessions: StudySessionEvent[];
   dailyNotes: Record<string, DailyStudyNote>;
   dailyQuests: Record<string, DailyQuestCompletion>;
+  pegResetAt: Record<string, number>;
+  gistConfig: GistSyncConfig;
 }
 
 function cleanOverride(ov: PegOverride): PegOverride {
@@ -128,7 +149,15 @@ function cleanOverride(ov: PegOverride): PegOverride {
   if (ov.enCode !== undefined) cleaned.enCode = ov.enCode;
   if (ov.personalNote !== undefined && ov.personalNote !== '') cleaned.personalNote = ov.personalNote;
   if (ov.imageDataUrl !== undefined) cleaned.imageDataUrl = ov.imageDataUrl;
-  if (ov.flaggedWeak !== undefined) cleaned.flaggedWeak = ov.flaggedWeak;
+  if (ov.flaggedWeakTracks !== undefined) {
+    const wt: Partial<Record<Track, boolean>> = {};
+    if (ov.flaggedWeakTracks.zh) wt.zh = true;
+    if (ov.flaggedWeakTracks.en) wt.en = true;
+    if (ov.flaggedWeakTracks.both) wt.both = true;
+    cleaned.flaggedWeakTracks = wt;
+  } else if (ov.flaggedWeak !== undefined) {
+    cleaned.flaggedWeak = ov.flaggedWeak;
+  }
   return cleaned;
 }
 
@@ -160,11 +189,13 @@ function bundlesEqualContent(a: SyncBundleV1, b: SyncBundleV1): boolean {
     JSON.stringify(a.overrides) === JSON.stringify(b.overrides) &&
     JSON.stringify(a.dailyNotes ?? {}) === JSON.stringify(b.dailyNotes ?? {}) &&
     JSON.stringify(a.dailyQuests ?? {}) === JSON.stringify(b.dailyQuests ?? {}) &&
+    JSON.stringify(a.pegResetAt ?? {}) === JSON.stringify(b.pegResetAt ?? {}) &&
     JSON.stringify(a.settings) === JSON.stringify(b.settings)
   );
 }
 
 const AUTO_SAVE_DEBOUNCE_MS = 1500;
+const GIST_AUTO_SYNC_DEBOUNCE_MS = 3000;
 const FOCUS_PULL_COOLDOWN_MS = 5000;
 const LOCAL_SNAPSHOT_DEBOUNCE_MS = 2500;
 
@@ -181,8 +212,11 @@ interface AppContextValue {
   studySessions: StudySessionEvent[];
   dailyNotes: Record<string, DailyStudyNote>;
   dailyQuests: Record<string, DailyQuestCompletion>;
+  pegResetAt: Record<string, number>;
   overrides: Record<string, PegOverride>;
   settings: UserSettings;
+  gistConfig: GistSyncConfig;
+  gistSyncState: GistSyncState;
   lastSyncedAt: number | null;
   localBridge: LocalBridgeStatus;
   autoSaveState: AutoSaveState;
@@ -191,6 +225,8 @@ interface AppContextValue {
   localSnapshots: BackupSnapshotMeta[];
   activeTab: AppTab;
   setActiveTab: (tab: AppTab) => void;
+  mobileTrainingActive: boolean;
+  setMobileTrainingActive: (active: boolean) => void;
   trainIntent: TrainLaunchIntent;
   launchTrain: (intent: Omit<TrainLaunchIntent, 'nonce'>) => void;
   launchQuestStage: (stage: DailyQuestStage) => void;
@@ -225,8 +261,14 @@ interface AppContextValue {
   saveDailyStudyNote: (date: string, content: string) => Promise<void>;
   savePegOverride: (num: string, patch: Partial<Omit<PegOverride, 'num' | 'updatedAt'>>) => Promise<void>;
   resetPegOverride: (num: string) => Promise<void>;
-  flagPegsWeak: (nums: string[]) => Promise<void>;
+  flagPegsWeak: (nums: string[], track: Track) => Promise<void>;
+  togglePegWeakTrack: (num: string, track: Track) => Promise<boolean>;
   updateSettings: (patch: Partial<Omit<UserSettings, 'updatedAt'>>) => Promise<void>;
+  updateGistConfig: (patch: Partial<GistSyncConfig>) => Promise<void>;
+  syncWithGitHubGist: (options?: {
+    silent?: boolean;
+    reason?: 'manual' | 'startup' | 'focus' | 'mutation';
+  }) => Promise<MergeSummary>;
   syncWithMacICloud: () => Promise<MergeSummary>;
   retryAutoSave: () => Promise<void>;
   refreshBackups: () => Promise<void>;
@@ -255,8 +297,15 @@ function buildBundleFromSnapshot(snap: SyncStateSnapshot): SyncBundleV1 {
     studySessions: snap.studySessions,
     dailyNotes: snap.dailyNotes,
     dailyQuests: snap.dailyQuests,
+    pegResetAt: snap.pegResetAt,
   });
 }
+
+const TRACK_LABELS_MAP: Record<Track, string> = {
+  zh: '中文',
+  en: 'Major System',
+  both: '双语',
+};
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [ready, setReady] = useState(false);
@@ -267,8 +316,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [studySessions, setStudySessions] = useState<StudySessionEvent[]>([]);
   const [dailyNotes, setDailyNotes] = useState<Record<string, DailyStudyNote>>({});
   const [dailyQuests, setDailyQuests] = useState<Record<string, DailyQuestCompletion>>({});
+  const [pegResetAt, setPegResetAt] = useState<Record<string, number>>({});
   const [overrides, setOverrides] = useState<Record<string, PegOverride>>({});
   const [settings, setSettings] = useState<UserSettings>(() => createDefaultSettings());
+  const [gistConfig, setGistConfig] = useState<GistSyncConfig>({
+    token: '',
+    gistId: '',
+    autoSync: true,
+  });
+  const [gistSyncState, setGistSyncState] = useState<GistSyncState>({
+    status: 'idle',
+    lastSyncedAt: null,
+    errorMessage: null,
+  });
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [localBridge, setLocalBridge] = useState<LocalBridgeStatus>({ available: false });
   const [autoSaveState, setAutoSaveState] = useState<AutoSaveState>({
@@ -281,7 +341,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [macBackups, setMacBackups] = useState<BackupSnapshotMeta[]>([]);
   const [localSnapshots, setLocalSnapshots] = useState<BackupSnapshotMeta[]>([]);
 
-  const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
+  const [activeTab, setActiveTabState] = useState<AppTab>('dashboard');
+  const [mobileTrainingActive, setMobileTrainingActive] = useState(false);
+  const setActiveTab = useCallback((tab: AppTab) => {
+    setActiveTabState(tab);
+    if (tab !== 'train') {
+      setMobileTrainingActive(false);
+    }
+  }, []);
   const [trainIntent, setTrainIntent] = useState<TrainLaunchIntent>({
     subTab: 'flashcard',
     nonce: 0,
@@ -301,11 +368,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     studySessions: [],
     dailyNotes: {},
     dailyQuests: {},
+    pegResetAt: {},
+    gistConfig: { token: '', gistId: '', autoSync: true },
   });
 
   const syncInFlightRef = useRef<Promise<MergeSummary | null> | null>(null);
+  const gistSyncInFlightRef = useRef<Promise<MergeSummary | null> | null>(null);
   const pendingAutoSaveRef = useRef(false);
+  const pendingGistSyncRef = useRef(false);
   const debounceTimerRef = useRef<number | null>(null);
+  const gistDebounceTimerRef = useRef<number | null>(null);
   const localSnapshotTimerRef = useRef<number | null>(null);
   const lastKnownSyncMtimeRef = useRef<number | null>(null);
   const lastKnownPegsMdMtimeRef = useRef<number | null>(null);
@@ -446,6 +518,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
 
         let remoteBundleValid: SyncBundleV1 | null = null;
+        const absorbedDuplicates: string[] = [];
         if (remote.exists && remote.bundle) {
           if (!isValidSyncBundle(remote.bundle)) {
             throw new Error('iCloud 同步文件格式无效');
@@ -456,18 +529,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           summary = merged.summary;
         }
 
+        if (Array.isArray(remote.extraBundles) && remote.extraBundles.length > 0) {
+          for (const extra of remote.extraBundles) {
+            if (!isValidSyncBundle(extra.bundle)) continue;
+            const mergedExtra = mergeSyncBundles(finalBundle, extra.bundle);
+            finalBundle = mergedExtra.mergedBundle;
+            summary = {
+              addedLogs: summary.addedLogs + mergedExtra.summary.addedLogs,
+              totalLogs: mergedExtra.summary.totalLogs,
+              updatedOverrides: summary.updatedOverrides + mergedExtra.summary.updatedOverrides,
+              settingsUpdated: summary.settingsUpdated || mergedExtra.summary.settingsUpdated,
+              pegsMarkdownUpdated:
+                Boolean(summary.pegsMarkdownUpdated) || Boolean(mergedExtra.summary.pegsMarkdownUpdated),
+              addedSessions: (summary.addedSessions ?? 0) + (mergedExtra.summary.addedSessions ?? 0),
+              updatedDailyNotes:
+                (summary.updatedDailyNotes ?? 0) + (mergedExtra.summary.updatedDailyNotes ?? 0),
+              updatedDailyQuests:
+                (summary.updatedDailyQuests ?? 0) + (mergedExtra.summary.updatedDailyQuests ?? 0),
+              rebuiltCards: mergedExtra.summary.rebuiltCards,
+              sourceExportedAt: Math.max(
+                summary.sourceExportedAt ?? 0,
+                mergedExtra.summary.sourceExportedAt ?? 0
+              ),
+            };
+            absorbedDuplicates.push(extra.filename);
+          }
+        }
+
         const remoteAlreadyMatches = Boolean(
-          remoteBundleValid && bundlesEqualContent(remoteBundleValid, finalBundle)
+          absorbedDuplicates.length === 0 &&
+            remoteBundleValid &&
+            bundlesEqualContent(remoteBundleValid, finalBundle)
         );
         const shouldPush =
           options.reason === 'manual' ||
           !remote.exists ||
+          absorbedDuplicates.length > 0 ||
           options.reason === 'mutation' ||
           !remoteAlreadyMatches;
 
         if (shouldPush) {
           const pushed = await pushToMacICloud(finalBundle, syncPath, {
             keepalive: options.keepalive,
+            absorbedDuplicates,
           });
           lastKnownSyncMtimeRef.current = pushed.mtimeMs;
         } else if (remote.mtimeMs) {
@@ -482,7 +586,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           Boolean(summary.pegsMarkdownUpdated) ||
           (summary.addedSessions ?? 0) > 0 ||
           (summary.updatedDailyNotes ?? 0) > 0 ||
-          (summary.updatedDailyQuests ?? 0) > 0;
+          (summary.updatedDailyQuests ?? 0) > 0 ||
+          JSON.stringify(finalBundle.pegResetAt ?? {}) !==
+            JSON.stringify(snapAfterPull.pegResetAt ?? {});
 
         if (remoteBroughtChanges) {
           const snapLatest = stateRef.current;
@@ -494,6 +600,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const mergedSessions = safeMerged.mergedBundle.studySessions ?? [];
           const mergedNotes = safeMerged.mergedBundle.dailyNotes ?? {};
           const mergedQuests = safeMerged.mergedBundle.dailyQuests ?? {};
+          const mergedResets = safeMerged.mergedBundle.pegResetAt ?? {};
 
           await replaceAllAfterMerge({
             cards: safeMerged.rebuiltCards,
@@ -506,6 +613,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             studySessions: mergedSessions,
             dailyNotes: mergedNotes,
             dailyQuests: mergedQuests,
+            pegResetAt: mergedResets,
           });
 
           stateRef.current = {
@@ -519,6 +627,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             studySessions: mergedSessions,
             dailyNotes: mergedNotes,
             dailyQuests: mergedQuests,
+            pegResetAt: mergedResets,
           };
 
           setCards(safeMerged.rebuiltCards);
@@ -528,11 +637,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setStudySessions(mergedSessions);
           setDailyNotes(mergedNotes);
           setDailyQuests(mergedQuests);
+          setPegResetAt(mergedResets);
           if (mergedMd !== snapLatest.rawMarkdown) {
             setRawMarkdown(mergedMd);
           }
         } else {
           await saveLastSyncedAt(now);
+        }
+
+        if (absorbedDuplicates.length > 0 && options.reason !== 'manual') {
+          toast(`已自动合并并清理 ${absorbedDuplicates.length} 个 iCloud 副本文件`, 'success');
         }
 
         setLastSyncedAt(now);
@@ -597,30 +711,234 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [refreshBackups, refreshLocalBridge, toast]
   );
 
+  const syncWithGitHubGist = useCallback(
+    async (options?: {
+      silent?: boolean;
+      reason?: 'manual' | 'startup' | 'focus' | 'mutation';
+    }): Promise<MergeSummary> => {
+      const reason = options?.reason ?? 'manual';
+      const silent = Boolean(options?.silent ?? reason !== 'manual');
+
+      const execute = async (): Promise<MergeSummary> => {
+        const cfg = stateRef.current.gistConfig;
+        if (!cfg.token.trim()) {
+          throw new Error('请先在同步页配置 GitHub Token（仅需 gist 权限）');
+        }
+
+        setGistSyncState((prev) => ({ ...prev, status: 'syncing', errorMessage: null }));
+        const remote = await pullFromGitHubGist(cfg);
+
+        // Save discovered gistId if found
+        let activeConfig = cfg;
+        if (remote.gistId && remote.gistId !== cfg.gistId) {
+          activeConfig = { ...cfg, gistId: remote.gistId };
+          stateRef.current = { ...stateRef.current, gistConfig: activeConfig };
+          setGistConfig(activeConfig);
+          await saveGistSyncConfig(activeConfig);
+        }
+
+        const snapAfterPull = stateRef.current;
+        const localBundle = buildBundleFromSnapshot(snapAfterPull);
+
+        let finalBundle = localBundle;
+        let summary: MergeSummary = {
+          addedLogs: 0,
+          totalLogs: snapAfterPull.reviewLogs.length,
+          updatedOverrides: 0,
+          settingsUpdated: false,
+          pegsMarkdownUpdated: false,
+          addedSessions: 0,
+          updatedDailyNotes: 0,
+          updatedDailyQuests: 0,
+          rebuiltCards: Object.keys(snapAfterPull.cards).length,
+        };
+
+        let remoteBundleValid: SyncBundleV1 | null = null;
+        if (remote.exists && remote.bundle) {
+          remoteBundleValid = remote.bundle;
+          const merged = mergeSyncBundles(localBundle, remote.bundle);
+          finalBundle = merged.mergedBundle;
+          summary = merged.summary;
+        }
+
+        const remoteAlreadyMatches = Boolean(
+          remoteBundleValid && bundlesEqualContent(remoteBundleValid, finalBundle)
+        );
+        const shouldPush =
+          reason === 'manual' || !remote.exists || reason === 'mutation' || !remoteAlreadyMatches;
+
+        if (shouldPush) {
+          const pushed = await pushToGitHubGist(activeConfig, finalBundle);
+          if (pushed.gistId && pushed.gistId !== activeConfig.gistId) {
+            const updatedCfg = { ...activeConfig, gistId: pushed.gistId };
+            stateRef.current = { ...stateRef.current, gistConfig: updatedCfg };
+            setGistConfig(updatedCfg);
+            await saveGistSyncConfig(updatedCfg);
+          }
+        }
+
+        const now = Date.now();
+        const remoteBroughtChanges =
+          summary.addedLogs > 0 ||
+          summary.updatedOverrides > 0 ||
+          summary.settingsUpdated ||
+          Boolean(summary.pegsMarkdownUpdated) ||
+          (summary.addedSessions ?? 0) > 0 ||
+          (summary.updatedDailyNotes ?? 0) > 0 ||
+          (summary.updatedDailyQuests ?? 0) > 0 ||
+          JSON.stringify(finalBundle.pegResetAt ?? {}) !==
+            JSON.stringify(snapAfterPull.pegResetAt ?? {});
+
+        if (remoteBroughtChanges) {
+          const snapLatest = stateRef.current;
+          const latestLocal = buildBundleFromSnapshot(snapLatest);
+          const safeMerged = mergeSyncBundles(latestLocal, finalBundle);
+          const mergedMd = safeMerged.mergedBundle.pegsMarkdown ?? snapLatest.rawMarkdown;
+          const mergedMdTs =
+            safeMerged.mergedBundle.pegsMarkdownUpdatedAt ?? snapLatest.pegsMarkdownUpdatedAt;
+          const mergedSessions = safeMerged.mergedBundle.studySessions ?? [];
+          const mergedNotes = safeMerged.mergedBundle.dailyNotes ?? {};
+          const mergedQuests = safeMerged.mergedBundle.dailyQuests ?? {};
+          const mergedResets = safeMerged.mergedBundle.pegResetAt ?? {};
+
+          await replaceAllAfterMerge({
+            cards: safeMerged.rebuiltCards,
+            reviewLogs: safeMerged.mergedBundle.reviewLogs,
+            overrides: safeMerged.mergedBundle.overrides,
+            settings: safeMerged.mergedBundle.settings,
+            syncedAt: now,
+            pegsMarkdown: mergedMd || undefined,
+            pegsMarkdownUpdatedAt: mergedMdTs || undefined,
+            studySessions: mergedSessions,
+            dailyNotes: mergedNotes,
+            dailyQuests: mergedQuests,
+            pegResetAt: mergedResets,
+          });
+
+          stateRef.current = {
+            ...stateRef.current,
+            cards: safeMerged.rebuiltCards,
+            reviewLogs: safeMerged.mergedBundle.reviewLogs,
+            overrides: safeMerged.mergedBundle.overrides,
+            settings: safeMerged.mergedBundle.settings,
+            rawMarkdown: mergedMd,
+            pegsMarkdownUpdatedAt: mergedMdTs,
+            studySessions: mergedSessions,
+            dailyNotes: mergedNotes,
+            dailyQuests: mergedQuests,
+            pegResetAt: mergedResets,
+          };
+
+          setCards(safeMerged.rebuiltCards);
+          setReviewLogs(safeMerged.mergedBundle.reviewLogs);
+          setOverrides(safeMerged.mergedBundle.overrides);
+          setSettings(safeMerged.mergedBundle.settings);
+          setStudySessions(mergedSessions);
+          setDailyNotes(mergedNotes);
+          setDailyQuests(mergedQuests);
+          setPegResetAt(mergedResets);
+          if (mergedMd !== snapLatest.rawMarkdown) {
+            setRawMarkdown(mergedMd);
+          }
+        } else {
+          await saveLastSyncedAt(now);
+        }
+
+        setLastSyncedAt(now);
+        setGistSyncState({
+          status: 'synced',
+          lastSyncedAt: now,
+          errorMessage: null,
+        });
+
+        if (!silent) {
+          const parts: string[] = [`合入 ${summary.addedLogs} 条复习`];
+          if ((summary.updatedDailyQuests ?? 0) > 0) parts.push(`${summary.updatedDailyQuests} 个闯关`);
+          if ((summary.addedSessions ?? 0) > 0) parts.push(`${summary.addedSessions} 轮热身/实战`);
+          if (summary.updatedOverrides > 0) parts.push(`${summary.updatedOverrides} 条自定义桩`);
+          toast(`私有 Gist 云同步成功：${parts.join('、')}`, 'success');
+        }
+
+        return summary;
+      };
+
+      const task = (async () => {
+        try {
+          if (reason === 'mutation') {
+            pendingGistSyncRef.current = false;
+          }
+          return await execute();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'GitHub Gist 同步失败';
+          setGistSyncState((prev) => ({ ...prev, status: 'error', errorMessage: msg }));
+          if (!silent) {
+            toast(`Gist 云同步失败：${msg}`, 'error');
+          }
+          throw err;
+        } finally {
+          gistSyncInFlightRef.current = null;
+          if (
+            pendingGistSyncRef.current &&
+            stateRef.current.gistConfig.token.trim() &&
+            stateRef.current.gistConfig.autoSync
+          ) {
+            if (gistDebounceTimerRef.current !== null) {
+              window.clearTimeout(gistDebounceTimerRef.current);
+            }
+            gistDebounceTimerRef.current = window.setTimeout(() => {
+              gistDebounceTimerRef.current = null;
+              if (!gistSyncInFlightRef.current) {
+                void syncWithGitHubGist({ silent: true, reason: 'mutation' }).catch(() => {});
+              }
+            }, 1200);
+          }
+        }
+      })();
+
+      gistSyncInFlightRef.current = task.catch(() => null);
+      return task;
+    },
+    [toast]
+  );
+
   const scheduleAutoSave = useCallback(() => {
     scheduleLocalDailySnapshot();
 
     const snap = stateRef.current;
-    if (!snap.localBridge.available || snap.localBridge.pathError || !snap.settings.autoSaveEnabled) {
-      return;
-    }
 
-    pendingAutoSaveRef.current = true;
-    setAutoSaveState((prev) =>
-      prev.status === 'saving' ? prev : { ...prev, status: 'pending', errorMessage: null }
-    );
+    // 1. Schedule Mac local iCloud file auto-save
+    if (snap.localBridge.available && !snap.localBridge.pathError && snap.settings.autoSaveEnabled) {
+      pendingAutoSaveRef.current = true;
+      setAutoSaveState((prev) =>
+        prev.status === 'saving' ? prev : { ...prev, status: 'pending', errorMessage: null }
+      );
 
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-    }
-
-    debounceTimerRef.current = window.setTimeout(() => {
-      debounceTimerRef.current = null;
-      if (!syncInFlightRef.current) {
-        void runMacSyncCycle({ reason: 'mutation' }).catch(() => {});
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
       }
-    }, AUTO_SAVE_DEBOUNCE_MS);
-  }, [runMacSyncCycle, scheduleLocalDailySnapshot]);
+
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        if (!syncInFlightRef.current) {
+          void runMacSyncCycle({ reason: 'mutation' }).catch(() => {});
+        }
+      }, AUTO_SAVE_DEBOUNCE_MS);
+    }
+
+    // 2. Schedule private GitHub Gist cloud auto-sync (works on both iPhone & Mac!)
+    if (snap.gistConfig.token.trim() && snap.gistConfig.autoSync) {
+      pendingGistSyncRef.current = true;
+      if (gistDebounceTimerRef.current !== null) {
+        window.clearTimeout(gistDebounceTimerRef.current);
+      }
+      gistDebounceTimerRef.current = window.setTimeout(() => {
+        gistDebounceTimerRef.current = null;
+        if (!gistSyncInFlightRef.current) {
+          void syncWithGitHubGist({ silent: true, reason: 'mutation' }).catch(() => {});
+        }
+      }, GIST_AUTO_SYNC_DEBOUNCE_MS);
+    }
+  }, [runMacSyncCycle, scheduleLocalDailySnapshot, syncWithGitHubGist]);
 
   const flushPendingAutoSave = useCallback(
     (keepalive = false) => {
@@ -652,6 +970,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         let initialMd = data.pegsMarkdown ?? '';
         let initialMdTs = data.pegsMarkdownUpdatedAt;
+        let initialPegResetAt = { ...data.pegResetAt };
+        let initialOverrides = { ...data.overrides };
+        let initialCards = data.cards;
+
+        // One-time migration of legacy global `flaggedWeak` into per-track `flaggedWeakTracks`
+        const migrated = migrateLegacyWeakOverrides(
+          initialOverrides,
+          data.reviewLogs,
+          data.settings.primaryTrack
+        );
+        if (migrated.changed) {
+          initialOverrides = migrated.overrides;
+          for (const ov of Object.values(initialOverrides)) {
+            await saveOverride(ov);
+          }
+        }
 
         const status = await checkLocalBridgeStatus(data.settings.icloudSyncPath);
         if (!active) return;
@@ -663,6 +997,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           lastKnownPegsMdMtimeRef.current = status.pegsMdMtimeMs;
         }
 
+        let startupAutoResetNums: string[] = [];
+
         if (status.available && status.pegsMdExists) {
           try {
             const diskMd = await fetchPegsMdFromProject();
@@ -671,6 +1007,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               if (parsed.length === 110) {
                 lastKnownPegsMdMtimeRef.current = diskMd.mtimeMs ?? lastKnownPegsMdMtimeRef.current;
                 if (!initialMd || diskMd.content !== initialMd) {
+                  // Detect changed peg words between previous stored markdown and updated disk markdown
+                  if (initialMd) {
+                    const prevParsed = parsePegsMarkdown(initialMd);
+                    const changes = detectChangedPegTracks(prevParsed, parsed);
+                    if (changes.length > 0) {
+                      const resetNow = Date.now();
+                      for (const ch of changes) {
+                        for (const t of ch.tracks) {
+                          initialPegResetAt[makeResetKey(ch.num, t)] = resetNow;
+                        }
+                        const existingOv = initialOverrides[ch.num];
+                        if (existingOv) {
+                          const wt = resolveWeakTracks(existingOv);
+                          for (const t of ch.tracks) wt[t] = false;
+                          const cleaned = cleanOverride({
+                            ...existingOv,
+                            flaggedWeakTracks: wt,
+                            updatedAt: resetNow,
+                          });
+                          initialOverrides[ch.num] = cleaned;
+                          await saveOverride(cleaned);
+                        }
+                      }
+                      await savePegResetAt(initialPegResetAt);
+                      initialCards = replayLogsToCardStates(data.reviewLogs, initialPegResetAt);
+                      await replaceCardsStore(initialCards);
+                      startupAutoResetNums = changes.map((c) => c.num);
+                    }
+                  }
                   initialMd = diskMd.content;
                   const diskTs = Math.round(diskMd.mtimeMs ?? Date.now());
                   initialMdTs = Math.max(diskTs, initialMdTs + 1);
@@ -685,11 +1050,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         if (!active) return;
 
+        // Ensure card states always reflect pegResetAt
+        if (Object.keys(initialPegResetAt).length > 0 && startupAutoResetNums.length === 0) {
+          initialCards = replayLogsToCardStates(data.reviewLogs, initialPegResetAt);
+        }
+
         stateRef.current = {
           deviceId: data.deviceId,
-          cards: data.cards,
+          cards: initialCards,
           reviewLogs: data.reviewLogs,
-          overrides: data.overrides,
+          overrides: initialOverrides,
           settings: data.settings,
           localBridge: status,
           rawMarkdown: initialMd,
@@ -697,20 +1067,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           studySessions: data.studySessions,
           dailyNotes: data.dailyNotes,
           dailyQuests: data.dailyQuests,
+          pegResetAt: initialPegResetAt,
+          gistConfig: data.gistConfig,
         };
 
         setDeviceId(data.deviceId);
-        setCards(data.cards);
+        setCards(initialCards);
         setReviewLogs(data.reviewLogs);
         setStudySessions(data.studySessions);
         setDailyNotes(data.dailyNotes);
         setDailyQuests(data.dailyQuests);
-        setOverrides(data.overrides);
+        setPegResetAt(initialPegResetAt);
+        setOverrides(initialOverrides);
         setSettings(data.settings);
+        setGistConfig(data.gistConfig);
         setLastSyncedAt(data.lastSyncedAt);
         setLocalBridge(status);
         setRawMarkdown(initialMd);
         setReady(true);
+
+        if (startupAutoResetNums.length > 0) {
+          toast(
+            `检测到词库更新，已自动归零重新记忆：${startupAutoResetNums.join('、')}`,
+            'info'
+          );
+        }
 
         void saveTodayLocalSnapshot().catch(() => {});
         void refreshBackups();
@@ -720,7 +1101,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             Boolean(initialMd) ||
             data.reviewLogs.length > 0 ||
             data.studySessions.length > 0 ||
-            Object.keys(data.overrides).length > 0;
+            Object.keys(initialOverrides).length > 0;
           if (status.syncFileExists || hasLocalData) {
             void runMacSyncCycle({ reason: 'startup' }).catch(() => {});
           } else {
@@ -731,6 +1112,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }));
           }
         }
+
+        if (data.gistConfig.token.trim() && data.gistConfig.autoSync) {
+          void syncWithGitHubGist({ silent: true, reason: 'startup' }).catch(() => {});
+        }
       } catch (err) {
         console.error('Failed to load IndexedDB:', err);
         if (active) setReady(true);
@@ -740,18 +1125,83 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       active = false;
     };
-  }, [refreshBackups, runMacSyncCycle, saveTodayLocalSnapshot]);
+  }, [refreshBackups, runMacSyncCycle, saveTodayLocalSnapshot, syncWithGitHubGist, toast]);
+
+  const applyPegTrackResets = useCallback(
+    async (changes: Array<{ num: string; tracks: Track[] }>, now = Date.now()) => {
+      if (changes.length === 0) return;
+      const snap = stateRef.current;
+      const nextResetAt = { ...snap.pegResetAt };
+      const nextOverrides = { ...snap.overrides };
+      const changedOverrides: PegOverride[] = [];
+
+      for (const ch of changes) {
+        for (const t of ch.tracks) {
+          nextResetAt[makeResetKey(ch.num, t)] = now;
+        }
+        const existingOv = nextOverrides[ch.num];
+        if (existingOv) {
+          const wt = resolveWeakTracks(existingOv);
+          let cleared = false;
+          for (const t of ch.tracks) {
+            if (wt[t]) {
+              wt[t] = false;
+              cleared = true;
+            }
+          }
+          if (cleared) {
+            const cleaned = cleanOverride({
+              ...existingOv,
+              flaggedWeakTracks: wt,
+              updatedAt: now,
+            });
+            nextOverrides[ch.num] = cleaned;
+            changedOverrides.push(cleaned);
+          }
+        }
+      }
+
+      const rebuiltCards = replayLogsToCardStates(snap.reviewLogs, nextResetAt);
+
+      stateRef.current = {
+        ...stateRef.current,
+        pegResetAt: nextResetAt,
+        overrides: nextOverrides,
+        cards: rebuiltCards,
+      };
+      setPegResetAt(nextResetAt);
+      setOverrides(nextOverrides);
+      setCards(rebuiltCards);
+
+      await savePegResetAt(nextResetAt);
+      await replaceCardsStore(rebuiltCards);
+      for (const ov of changedOverrides) {
+        await saveOverride(ov);
+      }
+    },
+    []
+  );
 
   // Refocus auto-pull + hide/unload flush
   useEffect(() => {
     const checkExternalFilesOnReturn = async () => {
       const snap = stateRef.current;
-      if (!snap.localBridge.available || snap.localBridge.pathError || !snap.settings.autoSaveEnabled) {
-        return;
-      }
       const now = Date.now();
       if (now - lastFocusCheckRef.current < FOCUS_PULL_COOLDOWN_MS) return;
       lastFocusCheckRef.current = now;
+
+      // Cloud Gist refocus pull (iPhone & Mac)
+      if (
+        snap.gistConfig.token.trim() &&
+        snap.gistConfig.autoSync &&
+        !gistSyncInFlightRef.current
+      ) {
+        void syncWithGitHubGist({ silent: true, reason: 'focus' }).catch(() => {});
+      }
+
+      if (!snap.localBridge.available || snap.localBridge.pathError || !snap.settings.autoSaveEnabled) {
+        return;
+      }
 
       try {
         const status = await checkLocalBridgeStatus(snap.settings.icloudSyncPath);
@@ -769,6 +1219,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (diskMd.exists && diskMd.content && diskMd.content !== stateRef.current.rawMarkdown) {
             const parsed = parsePegsMarkdown(diskMd.content);
             if (parsed.length === 110) {
+              const prevParsed = stateRef.current.rawMarkdown
+                ? parsePegsMarkdown(stateRef.current.rawMarkdown)
+                : [];
+              const changes = prevParsed.length > 0 ? detectChangedPegTracks(prevParsed, parsed) : [];
               const updatedAt = Date.now();
               await savePegsMarkdown(diskMd.content, updatedAt);
               stateRef.current = {
@@ -777,6 +1231,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 pegsMarkdownUpdatedAt: updatedAt,
               };
               setRawMarkdown(diskMd.content);
+              if (changes.length > 0) {
+                await applyPegTrackResets(changes, updatedAt);
+                toast(
+                  `检测到 数字桩.md 修改，已自动归零重新记忆：${changes.map((c) => c.num).join('、')}`,
+                  'info'
+                );
+              }
               scheduleAutoSave();
             }
           }
@@ -824,11 +1285,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
       }
+      if (gistDebounceTimerRef.current !== null) {
+        window.clearTimeout(gistDebounceTimerRef.current);
+      }
       if (localSnapshotTimerRef.current !== null) {
         window.clearTimeout(localSnapshotTimerRef.current);
       }
     };
-  }, [flushPendingAutoSave, runMacSyncCycle, scheduleAutoSave]);
+  }, [applyPegTrackResets, flushPendingAutoSave, runMacSyncCycle, scheduleAutoSave, syncWithGitHubGist, toast]);
 
   // Apply theme
   useEffect(() => {
@@ -879,6 +1343,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         reviewLogs: snap.reviewLogs,
         settings: snap.settings,
         dailyQuests: snap.dailyQuests,
+        pegResetAt: snap.pegResetAt,
       });
 
       const isDone = (s: DailyQuestStage) =>
@@ -1098,51 +1563,72 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (num: string, patch: Partial<Omit<PegOverride, 'num' | 'updatedAt'>>) => {
       const snap = stateRef.current;
       const prevOverrides = snap.overrides;
+      const currentBase = snap.rawMarkdown.trim() ? parsePegsMarkdown(snap.rawMarkdown) : [];
+      const prevMerged = mergePegsWithOverrides(currentBase, prevOverrides);
+
+      const now = Date.now();
       const updated = cleanOverride({
         ...(prevOverrides[num] ?? { num, updatedAt: 0 }),
         ...patch,
         num,
-        updatedAt: Date.now(),
+        updatedAt: now,
       });
       const nextOverrides = { ...prevOverrides, [num]: updated };
+      const nextMerged = mergePegsWithOverrides(currentBase, nextOverrides);
+      const changes = detectChangedPegTracks(prevMerged, nextMerged);
 
       stateRef.current = { ...snap, overrides: nextOverrides };
       setOverrides(nextOverrides);
 
       await saveOverride(updated);
+      if (changes.length > 0) {
+        await applyPegTrackResets(changes, now);
+      }
       await autoWriteMarkdownIfNeeded(nextOverrides, prevOverrides, num);
       scheduleAutoSave();
     },
-    [autoWriteMarkdownIfNeeded, scheduleAutoSave]
+    [applyPegTrackResets, autoWriteMarkdownIfNeeded, scheduleAutoSave]
   );
 
   const resetPegOverride = useCallback(
     async (num: string) => {
       const snap = stateRef.current;
       const prevOverrides = snap.overrides;
+      const currentBase = snap.rawMarkdown.trim() ? parsePegsMarkdown(snap.rawMarkdown) : [];
+      const prevMerged = mergePegsWithOverrides(currentBase, prevOverrides);
+
       const nextOverrides = { ...prevOverrides };
       delete nextOverrides[num];
+      const nextMerged = mergePegsWithOverrides(currentBase, nextOverrides);
+      const changes = detectChangedPegTracks(prevMerged, nextMerged);
 
       stateRef.current = { ...snap, overrides: nextOverrides };
       setOverrides(nextOverrides);
 
       await deleteOverride(num);
+      if (changes.length > 0) {
+        await applyPegTrackResets(changes, Date.now());
+      }
       await autoWriteMarkdownIfNeeded(nextOverrides, prevOverrides, num);
       scheduleAutoSave();
     },
-    [autoWriteMarkdownIfNeeded, scheduleAutoSave]
+    [applyPegTrackResets, autoWriteMarkdownIfNeeded, scheduleAutoSave]
   );
 
   const flagPegsWeak = useCallback(
-    async (nums: string[]) => {
+    async (nums: string[], track: Track) => {
       const snap = stateRef.current;
       const unique = Array.from(new Set(nums));
       const now = Date.now();
       const nextOverrides = { ...snap.overrides };
       for (const num of unique) {
+        const existing = nextOverrides[num];
+        const wt = resolveWeakTracks(existing);
+        wt[track] = true;
         const updated = cleanOverride({
-          ...(nextOverrides[num] ?? { num, updatedAt: 0 }),
-          flaggedWeak: true,
+          ...(existing ?? { num, updatedAt: 0 }),
+          flaggedWeak: undefined,
+          flaggedWeakTracks: wt,
           updatedAt: now,
         });
         nextOverrides[num] = updated;
@@ -1150,11 +1636,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       stateRef.current = { ...snap, overrides: nextOverrides };
       setOverrides(nextOverrides);
-      toast(`已将 ${unique.length} 个数字标为弱桩，可在热力图或竞速中专项刷`, 'success');
+      toast(
+        `已将 ${unique.length} 个数字标为【${TRACK_LABELS_MAP[track]}】弱桩（不影响其他体系）`,
+        'success'
+      );
       scheduleAutoSave();
     },
     [scheduleAutoSave, toast]
   );
+
+  const togglePegWeakTrack = useCallback(
+    async (num: string, track: Track): Promise<boolean> => {
+      const snap = stateRef.current;
+      const existing = snap.overrides[num];
+      const wt = resolveWeakTracks(existing);
+      const nextVal = !wt[track];
+      wt[track] = nextVal;
+      const now = Date.now();
+      const updated = cleanOverride({
+        ...(existing ?? { num, updatedAt: 0 }),
+        flaggedWeak: undefined,
+        flaggedWeakTracks: wt,
+        updatedAt: now,
+      });
+      const nextOverrides = { ...snap.overrides, [num]: updated };
+      stateRef.current = { ...snap, overrides: nextOverrides };
+      setOverrides(nextOverrides);
+      await saveOverride(updated);
+      scheduleAutoSave();
+      return nextVal;
+    },
+    [scheduleAutoSave]
+  );
+
+  const updateGistConfig = useCallback(async (patch: Partial<GistSyncConfig>) => {
+    const snap = stateRef.current;
+    const next: GistSyncConfig = {
+      ...snap.gistConfig,
+      ...patch,
+    };
+    stateRef.current = { ...snap, gistConfig: next };
+    setGistConfig(next);
+    await saveGistSyncConfig(next);
+  }, []);
 
   const updateSettings = useCallback(
     async (patch: Partial<Omit<UserSettings, 'updatedAt'>>) => {
@@ -1220,13 +1744,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const applyRestoredBundle = useCallback(
     async (bundle: SyncBundleV1, label: string, mtimeMs?: number) => {
-      const rebuiltCards = replayLogsToCardStates(bundle.reviewLogs);
-      const now = Date.now();
+      const restoredResets = bundle.pegResetAt ?? {};
       const restoredSettings: UserSettings = {
         ...createDefaultSettings(),
         ...bundle.settings,
         autoSaveEnabled: bundle.settings.autoSaveEnabled ?? stateRef.current.settings.autoSaveEnabled ?? true,
       };
+      const migratedOv = migrateLegacyWeakOverrides(
+        bundle.overrides,
+        bundle.reviewLogs,
+        restoredSettings.primaryTrack
+      ).overrides;
+      const rebuiltCards = replayLogsToCardStates(bundle.reviewLogs, restoredResets);
+      const now = Date.now();
       const restoredMd = bundle.pegsMarkdown ?? stateRef.current.rawMarkdown;
       const restoredMdTs = bundle.pegsMarkdownUpdatedAt ?? (restoredMd ? now : 0);
       const restoredSessions = bundle.studySessions ?? [];
@@ -1236,7 +1766,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await replaceAllAfterMerge({
         cards: rebuiltCards,
         reviewLogs: bundle.reviewLogs,
-        overrides: bundle.overrides,
+        overrides: migratedOv,
         settings: restoredSettings,
         syncedAt: now,
         pegsMarkdown: restoredMd || undefined,
@@ -1244,19 +1774,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         studySessions: restoredSessions,
         dailyNotes: restoredNotes,
         dailyQuests: restoredQuests,
+        pegResetAt: restoredResets,
       });
 
       stateRef.current = {
         ...stateRef.current,
         cards: rebuiltCards,
         reviewLogs: bundle.reviewLogs,
-        overrides: bundle.overrides,
+        overrides: migratedOv,
         settings: restoredSettings,
         rawMarkdown: restoredMd,
         pegsMarkdownUpdatedAt: restoredMdTs,
         studySessions: restoredSessions,
         dailyNotes: restoredNotes,
         dailyQuests: restoredQuests,
+        pegResetAt: restoredResets,
       };
 
       if (mtimeMs) {
@@ -1265,11 +1797,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       setCards(rebuiltCards);
       setReviewLogs(bundle.reviewLogs);
-      setOverrides(bundle.overrides);
+      setOverrides(migratedOv);
       setSettings(restoredSettings);
       setStudySessions(restoredSessions);
       setDailyNotes(restoredNotes);
       setDailyQuests(restoredQuests);
+      setPegResetAt(restoredResets);
       setRawMarkdown(restoredMd);
       setLastSyncedAt(now);
       setCorruptedSyncInfo(null);
@@ -1338,6 +1871,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const mergedSessions = merged.mergedBundle.studySessions ?? [];
       const mergedNotes = merged.mergedBundle.dailyNotes ?? {};
       const mergedQuests = merged.mergedBundle.dailyQuests ?? {};
+      const mergedResets = merged.mergedBundle.pegResetAt ?? {};
 
       await replaceAllAfterMerge({
         cards: merged.rebuiltCards,
@@ -1350,6 +1884,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         studySessions: mergedSessions,
         dailyNotes: mergedNotes,
         dailyQuests: mergedQuests,
+        pegResetAt: mergedResets,
       });
 
       stateRef.current = {
@@ -1363,6 +1898,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         studySessions: mergedSessions,
         dailyNotes: mergedNotes,
         dailyQuests: mergedQuests,
+        pegResetAt: mergedResets,
       };
 
       setCards(merged.rebuiltCards);
@@ -1372,6 +1908,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setStudySessions(mergedSessions);
       setDailyNotes(mergedNotes);
       setDailyQuests(mergedQuests);
+      setPegResetAt(mergedResets);
       setLastSyncedAt(now);
       if (mergedMd !== snap.rawMarkdown) {
         setRawMarkdown(mergedMd);
@@ -1416,6 +1953,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(`数字桩文件校验失败：期望 110 条记录，当前仅解析到 ${parsed.length} 条`);
       }
 
+      const prevParsed = stateRef.current.rawMarkdown
+        ? parsePegsMarkdown(stateRef.current.rawMarkdown)
+        : [];
+      const changes = prevParsed.length > 0 ? detectChangedPegTracks(prevParsed, parsed) : [];
+
       const now = Date.now();
       await savePegsMarkdown(text, now);
 
@@ -1426,11 +1968,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
       setRawMarkdown(text);
 
-      toast(`已成功导入 ${parsed.length} 条私有数字桩词库（已保存至本机离线存储）`, 'success');
+      if (changes.length > 0) {
+        await applyPegTrackResets(changes, now);
+        toast(
+          `已导入 ${parsed.length} 条词库，并自动归零变动数字桩：${changes.map((c) => c.num).join('、')}`,
+          'success'
+        );
+      } else {
+        toast(`已成功导入 ${parsed.length} 条私有数字桩词库（已保存至本机离线存储）`, 'success');
+      }
       scheduleAutoSave();
       return parsed.length;
     },
-    [scheduleAutoSave, toast]
+    [applyPegTrackResets, scheduleAutoSave, toast]
   );
 
   const exportSyncFile = useCallback(async () => {
@@ -1512,8 +2062,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     studySessions,
     dailyNotes,
     dailyQuests,
+    pegResetAt,
     overrides,
     settings,
+    gistConfig,
+    gistSyncState,
     lastSyncedAt,
     localBridge,
     autoSaveState,
@@ -1522,6 +2075,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localSnapshots,
     activeTab,
     setActiveTab,
+    mobileTrainingActive,
+    setMobileTrainingActive,
     trainIntent,
     launchTrain,
     launchQuestStage,
@@ -1535,7 +2090,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     savePegOverride,
     resetPegOverride,
     flagPegsWeak,
+    togglePegWeakTrack,
     updateSettings,
+    updateGistConfig,
+    syncWithGitHubGist,
     syncWithMacICloud,
     retryAutoSave,
     refreshBackups,

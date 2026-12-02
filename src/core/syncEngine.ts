@@ -1,4 +1,9 @@
-import { replayLogsToCardStates } from './fsrsEngine';
+import { makeResetKey, replayLogsToCardStates } from './fsrsEngine';
+import {
+  detectChangedPegTracks,
+  migrateLegacyWeakOverrides,
+  parsePegsMarkdown,
+} from './pegParser';
 import type {
   BackupSnapshotMeta,
   CardKey,
@@ -24,6 +29,7 @@ export function buildSyncBundle(params: {
   studySessions?: StudySessionEvent[];
   dailyNotes?: Record<string, DailyStudyNote>;
   dailyQuests?: Record<string, DailyQuestCompletion>;
+  pegResetAt?: Record<string, number>;
   exportedAt?: number;
 }): SyncBundleV1 {
   const bundle: SyncBundleV1 = {
@@ -46,6 +52,9 @@ export function buildSyncBundle(params: {
   }
   if (params.dailyQuests && Object.keys(params.dailyQuests).length > 0) {
     bundle.dailyQuests = params.dailyQuests;
+  }
+  if (params.pegResetAt && Object.keys(params.pegResetAt).length > 0) {
+    bundle.pegResetAt = { ...params.pegResetAt };
   }
   return bundle;
 }
@@ -167,7 +176,21 @@ export function mergeSyncBundles(
     autoSaveEnabled: chosenSettings.autoSaveEnabled ?? local.settings.autoSaveEnabled ?? true,
   };
 
-  const rebuiltCards = replayLogsToCardStates(mergedLogs);
+  // Migrate any legacy global flaggedWeak overrides into per-track flaggedWeakTracks
+  const migratedOvResult = migrateLegacyWeakOverrides(
+    mergedOverrides,
+    mergedLogs,
+    mergedSettings.primaryTrack
+  );
+  const finalOverrides = migratedOvResult.overrides;
+
+  // Merge per-peg reset timestamps (CRDT max-register)
+  const mergedPegResetAt: Record<string, number> = { ...(local.pegResetAt ?? {}) };
+  for (const [key, inTs] of Object.entries(incoming.pegResetAt ?? {})) {
+    if (typeof inTs === 'number' && inTs > (mergedPegResetAt[key] ?? 0)) {
+      mergedPegResetAt[key] = inTs;
+    }
+  }
 
   const hasLocalMd = Boolean(local.pegsMarkdown && local.pegsMarkdown.trim());
   const hasIncomingMd = Boolean(incoming.pegsMarkdown && incoming.pegsMarkdown.trim());
@@ -179,6 +202,26 @@ export function mergeSyncBundles(
     hasIncomingMd &&
     (!hasLocalMd ||
       (incomingMdTs > localMdTs && incoming.pegsMarkdown !== local.pegsMarkdown));
+
+  // If newer markdown arrived with changed peg words, automatically record reset timestamps
+  if (pegsMarkdownUpdated && hasLocalMd && local.pegsMarkdown && incoming.pegsMarkdown) {
+    const prevPegs = parsePegsMarkdown(local.pegsMarkdown);
+    const nextPegs = parsePegsMarkdown(incoming.pegsMarkdown);
+    if (prevPegs.length > 0 && nextPegs.length > 0) {
+      const changed = detectChangedPegTracks(prevPegs, nextPegs);
+      const resetTs = Math.max(incomingMdTs, Date.now());
+      for (const ch of changed) {
+        for (const t of ch.tracks) {
+          const rKey = makeResetKey(ch.num, t);
+          if (resetTs > (mergedPegResetAt[rKey] ?? 0)) {
+            mergedPegResetAt[rKey] = resetTs;
+          }
+        }
+      }
+    }
+  }
+
+  const rebuiltCards = replayLogsToCardStates(mergedLogs, mergedPegResetAt);
 
   const mergedPegsMarkdown = pegsMarkdownUpdated
     ? incoming.pegsMarkdown
@@ -196,7 +239,7 @@ export function mergeSyncBundles(
     exportedAt: Date.now(),
     deviceId: local.deviceId,
     reviewLogs: mergedLogs,
-    overrides: mergedOverrides,
+    overrides: finalOverrides,
     settings: mergedSettings,
     ...(mergedPegsMarkdown
       ? {
@@ -207,6 +250,7 @@ export function mergeSyncBundles(
     ...(mergedSessions.length > 0 ? { studySessions: mergedSessions } : {}),
     ...(Object.keys(mergedDailyNotes).length > 0 ? { dailyNotes: mergedDailyNotes } : {}),
     ...(Object.keys(mergedDailyQuests).length > 0 ? { dailyQuests: mergedDailyQuests } : {}),
+    ...(Object.keys(mergedPegResetAt).length > 0 ? { pegResetAt: mergedPegResetAt } : {}),
   };
 
   return {
@@ -234,6 +278,7 @@ export interface LocalBridgeStatus {
   resolvedSyncPath?: string;
   syncFileExists?: boolean;
   syncFileMtimeMs?: number | null;
+  duplicateSyncCount?: number;
   pegsMdExists?: boolean;
   pegsMdMtimeMs?: number | null;
   backupsDir?: string;
@@ -261,6 +306,7 @@ export async function pullFromMacICloud(syncPath?: string): Promise<{
   corrupted?: boolean;
   error?: string;
   bundle: SyncBundleV1 | null;
+  extraBundles?: Array<{ filename: string; bundle: SyncBundleV1; mtimeMs: number }>;
   mtimeMs?: number;
   resolvedPath?: string;
   latestBackup?: Omit<BackupSnapshotMeta, 'source'> | null;
@@ -277,9 +323,13 @@ export async function pullFromMacICloud(syncPath?: string): Promise<{
 export async function pushToMacICloud(
   bundle: SyncBundleV1,
   syncPath?: string,
-  options?: { keepalive?: boolean }
+  options?: { keepalive?: boolean; absorbedDuplicates?: string[] }
 ): Promise<{ ok: boolean; savedPath: string; mtimeMs: number }> {
-  const payload = JSON.stringify({ syncPath, bundle });
+  const payload = JSON.stringify({
+    syncPath,
+    bundle,
+    absorbedDuplicates: options?.absorbedDuplicates,
+  });
   const useKeepalive = Boolean(options?.keepalive && payload.length < 60_000);
   const res = await fetch('/api/local/icloud-sync', {
     method: 'POST',
@@ -368,7 +418,8 @@ export async function exportFileForDevice(
     nav.canShare({ files: [file] })
   ) {
     try {
-      await nav.share({ files: [file], title: filename });
+      // Omit `title` so iOS Share Sheet "Save to Files" does not create an extra "文本.txt" file
+      await nav.share({ files: [file] });
       return 'shared';
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') {

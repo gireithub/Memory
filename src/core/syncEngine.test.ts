@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { makeCardKey } from './fsrsEngine';
 import { createDefaultSettings } from './storage';
-import { buildSyncBundle, mergeSyncBundles } from './syncEngine';
+import { buildSyncBundle, exportFileForDevice, mergeSyncBundles } from './syncEngine';
 
 describe('syncEngine conflict-free merge', () => {
   it('merges disjoint offline review logs from Mac and iPhone without data loss and resolves overrides by updatedAt', () => {
@@ -214,5 +214,65 @@ describe('syncEngine conflict-free merge', () => {
     expect(summary.updatedDailyQuests).toBe(2);
     expect(mergedBundle.dailyQuests?.['2026-12-01:zh:warmup-d2s'].stars).toBe(3);
     expect(mergedBundle.dailyQuests?.['2026-12-01:zh:speed-forward'].accuracy).toBe(90);
+  });
+
+  it('merges pegResetAt as max-register and auto-resets changed peg words when newer markdown arrives', () => {
+    const baseSettings = createDefaultSettings();
+    const zhKey = makeCardKey('09', 'zh', 'forward');
+    const enKey = makeCardKey('09', 'en', 'forward');
+
+    const phone = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [
+        { id: 'p1', cardKey: zhKey, num: '09', track: 'zh', direction: 'forward', rating: 4, responseMs: 1000, mode: 'flashcard', ts: 1000 },
+        { id: 'p2', cardKey: enKey, num: '09', track: 'en', direction: 'forward', rating: 4, responseMs: 1100, mode: 'flashcard', ts: 1000 },
+      ],
+      overrides: {
+        '09': { num: '09', flaggedWeak: true, updatedAt: 1000 },
+      },
+      settings: baseSettings,
+      pegsMarkdown: '- 09--灵鹫--soap (肥皂,/sop/,s-p)\n',
+      pegsMarkdownUpdatedAt: 1000,
+    });
+
+    const mac = buildSyncBundle({
+      deviceId: 'mac-1',
+      reviewLogs: [],
+      overrides: {},
+      settings: baseSettings,
+      pegsMarkdown: '- 09--菱角--soap (肥皂,/sop/,s-p)\n',
+      pegsMarkdownUpdatedAt: 5000,
+      pegResetAt: { '09:zh': 5000, '09:both': 5000 },
+    });
+
+    const { mergedBundle, rebuiltCards } = mergeSyncBundles(phone, mac);
+    expect(mergedBundle.pegResetAt?.['09:zh']).toBeGreaterThanOrEqual(5000);
+    expect(mergedBundle.pegResetAt?.['09:both']).toBeGreaterThanOrEqual(5000);
+    expect(rebuiltCards[zhKey]).toBeUndefined();
+    expect(rebuiltCards[enKey]?.reps).toBe(1);
+    // Legacy flaggedWeak migrated cleanly to flaggedWeakTracks
+    expect(mergedBundle.overrides['09'].flaggedWeak).toBeUndefined();
+    expect(mergedBundle.overrides['09'].flaggedWeakTracks).toEqual({ zh: true });
+  });
+
+  it('calls navigator.share with files only (no title) so iOS never generates stray 文本.txt', async () => {
+    const shareMock = vi.fn().mockResolvedValue(undefined);
+    const canShareMock = vi.fn().mockReturnValue(true);
+    vi.stubGlobal('navigator', {
+      share: shareMock,
+      canShare: canShareMock,
+    });
+
+    try {
+      const mode = await exportFileForDevice('sync.json', '{"version":1}', 'application/json');
+      expect(mode).toBe('shared');
+      expect(shareMock).toHaveBeenCalledTimes(1);
+      const arg = shareMock.mock.calls[0][0] as Record<string, unknown>;
+      expect(Array.isArray(arg.files)).toBe(true);
+      expect(arg.title).toBeUndefined();
+      expect(arg.text).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

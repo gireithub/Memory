@@ -2,8 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  detectChangedPegTracks,
   highlightMajorWord,
   mergePegsWithOverrides,
+  migrateLegacyWeakOverrides,
   parsePegsMarkdown,
   serializePegsMarkdown,
   validateMajorCode,
@@ -121,15 +123,75 @@ describe('pegParser (synthetic fixtures for CI without private pegs file)', () =
     expect(peg03?.flaggedWeak).toBe(true);
     expect(peg03?.isModifiedFromSource).toBe(false);
   });
+
+  it('detects changed peg tracks precisely when zhWord or enWord/enCode changes', () => {
+    const prev = parsePegsMarkdown(SYNTHETIC_MARKDOWN);
+    const next = prev.map((p) => {
+      if (p.num === '03') return { ...p, zhWord: '新中文词' };
+      if (p.num === '19') return { ...p, enWord: 'tub', enCode: 't-b' };
+      if (p.num === '62') return { ...p, zhHint: '仅改标注不归零', enMeaning: '仅改释义' };
+      return p;
+    });
+
+    const changes = detectChangedPegTracks(prev, next);
+    expect(changes).toEqual([
+      { num: '03', tracks: ['zh', 'both'] },
+      { num: '19', tracks: ['en', 'both'] },
+    ]);
+  });
+
+  it('migrates legacy global flaggedWeak into per-track flaggedWeakTracks using mistake logs', () => {
+    const { overrides, changed } = migrateLegacyWeakOverrides(
+      {
+        '09': { num: '09', flaggedWeak: true, updatedAt: 1000 },
+        '18': { num: '18', flaggedWeak: true, updatedAt: 1000 },
+      },
+      [
+        {
+          id: 'l1',
+          cardKey: '09:zh:forward',
+          num: '09',
+          track: 'zh',
+          direction: 'forward',
+          rating: 1,
+          responseMs: 2500,
+          mode: 'flashcard',
+          ts: 500,
+        },
+        {
+          id: 'l2',
+          cardKey: '09:en:forward',
+          num: '09',
+          track: 'en',
+          direction: 'forward',
+          rating: 4,
+          responseMs: 900,
+          mode: 'flashcard',
+          ts: 600,
+        },
+      ],
+      'zh'
+    );
+
+    expect(changed).toBe(true);
+    expect(overrides['09'].flaggedWeak).toBeUndefined();
+    expect(overrides['09'].flaggedWeakTracks).toEqual({ zh: true });
+    expect(overrides['18'].flaggedWeakTracks).toEqual({ zh: true });
+  });
 });
 
 describe.runIf(hasLocalRealMd)('local private 数字桩.md integrity check', () => {
-  it('parses all 110 pegs and validates every Major System code locally', () => {
+  it('parses all 110 pegs, validates every Major System code, and includes updated 08/09/18 pegs', () => {
     const realMarkdown = fs.readFileSync(REAL_MD_PATH, 'utf8');
     const pegs = parsePegsMarkdown(realMarkdown);
     expect(pegs).toHaveLength(110);
     expect(pegs.filter((p) => p.num.length === 1)).toHaveLength(10);
     expect(pegs.filter((p) => p.num.length === 2)).toHaveLength(100);
+
+    const byNum = new Map(pegs.map((p) => [p.num, p]));
+    expect(byNum.get('08')?.zhWord).toBe('篱笆');
+    expect(byNum.get('09')?.zhWord).toBe('菱角');
+    expect(byNum.get('18')?.zhWord).toBe('罗汉');
 
     for (const peg of pegs) {
       const res = validateMajorCode(peg.num, peg.enCode);

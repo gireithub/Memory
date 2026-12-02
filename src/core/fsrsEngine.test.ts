@@ -56,4 +56,34 @@ describe('fsrsEngine', () => {
     expect(computePegMastery('03', 'zh', 'forward', cards, logs, 1500, t0 + 90000_000).status).toBe('weak');
     expect(computePegMastery('99', 'zh', 'forward', cards, logs, 1500, t0 + 90000_000).status).toBe('unseen');
   });
+
+  it('auto-resets only the affected track when pegResetAt is newer than prior logs', () => {
+    const t0 = new Date('2026-12-01T08:00:00Z').getTime();
+    const tReset = t0 + 10_000;
+    const tAfter = tReset + 5_000;
+
+    const zhKey = makeCardKey('09', 'zh', 'forward');
+    const enKey = makeCardKey('09', 'en', 'forward');
+    const logs: ReviewLogEvent[] = [
+      { id: 'z1', cardKey: zhKey, num: '09', track: 'zh', direction: 'forward', rating: 4, responseMs: 900, mode: 'flashcard', ts: t0 },
+      { id: 'e1', cardKey: enKey, num: '09', track: 'en', direction: 'forward', rating: 4, responseMs: 950, mode: 'flashcard', ts: t0 },
+    ];
+
+    const pegResetAt = { '09:zh': tReset, '09:both': tReset };
+    const cards = replayLogsToCardStates(logs, pegResetAt);
+
+    expect(cards[zhKey]).toBeUndefined();
+    expect(cards[enKey]?.reps).toBe(1);
+    expect(computePegMastery('09', 'zh', 'forward', cards, logs, 1500, tReset + 1000, false, pegResetAt).status).toBe('unseen');
+    expect(computePegMastery('09', 'en', 'forward', cards, logs, 1500, tReset + 1000, false, pegResetAt).reps).toBe(1);
+
+    // New review after reset counts normally
+    const logsAfter = [
+      ...logs,
+      { id: 'z2', cardKey: zhKey, num: '09', track: 'zh', direction: 'forward', rating: 3, responseMs: 1800, mode: 'flashcard', ts: tAfter } as ReviewLogEvent,
+    ];
+    const cardsAfter = replayLogsToCardStates(logsAfter, pegResetAt);
+    expect(cardsAfter[zhKey]?.reps).toBe(1);
+    expect(computePegMastery('09', 'zh', 'forward', cardsAfter, logsAfter, 1500, tAfter + 1000, false, pegResetAt).status).toBe('familiar');
+  });
 });

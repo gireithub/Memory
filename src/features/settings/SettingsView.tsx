@@ -4,7 +4,11 @@ import {
   Cloud,
   CloudDownload,
   CloudUpload,
+  Eye,
+  EyeOff,
+  Globe,
   History,
+  KeyRound,
   Moon,
   RefreshCw,
   RotateCcw,
@@ -43,6 +47,8 @@ function formatBytes(bytes?: number): string {
 export const SettingsView: React.FC = () => {
   const {
     settings,
+    gistConfig,
+    gistSyncState,
     reviewLogs,
     overrides,
     lastSyncedAt,
@@ -51,6 +57,8 @@ export const SettingsView: React.FC = () => {
     macBackups,
     localSnapshots,
     updateSettings,
+    updateGistConfig,
+    syncWithGitHubGist,
     syncWithMacICloud,
     retryAutoSave,
     refreshBackups,
@@ -67,6 +75,10 @@ export const SettingsView: React.FC = () => {
 
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [syncPathInput, setSyncPathInput] = useState(settings.icloudSyncPath);
+  const [gistTokenInput, setGistTokenInput] = useState(gistConfig.token);
+  const [gistIdInput, setGistIdInput] = useState(gistConfig.gistId);
+  const [showToken, setShowToken] = useState(false);
+  const [gistSyncing, setGistSyncing] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [lastMerge, setLastMerge] = useState<MergeSummary | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -83,12 +95,33 @@ export const SettingsView: React.FC = () => {
   }, [settings.icloudSyncPath]);
 
   useEffect(() => {
+    setGistTokenInput(gistConfig.token);
+    setGistIdInput(gistConfig.gistId);
+  }, [gistConfig.gistId, gistConfig.token]);
+
+  useEffect(() => {
     const load = () => setVoices(listEnglishVoices());
     load();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.onvoiceschanged = load;
     }
   }, []);
+
+  const handleGistSync = async () => {
+    setGistSyncing(true);
+    try {
+      await updateGistConfig({
+        token: gistTokenInput.trim(),
+        gistId: gistIdInput.trim(),
+      });
+      const summary = await syncWithGitHubGist({ silent: false, reason: 'manual' });
+      setLastMerge(summary);
+    } catch {
+      // Toast already displayed inside syncWithGitHubGist
+    } finally {
+      setGistSyncing(false);
+    }
+  };
 
   const handleMacSync = async () => {
     setSyncing(true);
@@ -175,6 +208,122 @@ export const SettingsView: React.FC = () => {
         <p className="text-xs text-slate-500">
           当前本机存储 {reviewLogs.length} 条复习事件 · {Object.keys(overrides).length} 条自定义桩/笔记
         </p>
+      </div>
+
+      {/* Private GitHub Gist Automatic Cloud Sync (Recommended) */}
+      <div className="rounded-3xl bg-white dark:bg-slate-900 border-2 border-indigo-200/80 dark:border-indigo-900/70 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="w-10 h-10 rounded-xl bg-indigo-100 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+              <Globe className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="font-bold text-base">私有 GitHub Gist 无感自动云同步</h3>
+                <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-[10px] font-bold">
+                  推荐方案
+                </span>
+              </div>
+              <p className="text-xs text-slate-500">
+                告别 iOS 选文件与 sync 2.json 副本！Mac 与 iPhone 填入同一 Token 后打开自动拉取、刷完 3 秒自动推送
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${
+              gistConfig.token.trim()
+                ? gistSyncState.status === 'error'
+                  ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
+                  : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+            }`}
+          >
+            {gistConfig.token.trim()
+              ? gistSyncState.status === 'syncing'
+                ? '云同步中…'
+                : gistSyncState.status === 'error'
+                  ? '同步异常'
+                  : '已连接私有 Gist'
+              : '未配置'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 mb-1 flex items-center gap-1">
+              <KeyRound className="w-3.5 h-3.5" /> GitHub Token（仅需勾选 gist 权限，仅存本机不上传）
+            </label>
+            <div className="relative">
+              <input
+                type={showToken ? 'text' : 'password'}
+                value={gistTokenInput}
+                onChange={(e) => setGistTokenInput(e.target.value)}
+                placeholder="ghp_xxxxxxxxxxxx"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-3 pr-9 py-2 text-xs font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => setShowToken((v) => !v)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                title={showToken ? '隐藏 Token' : '显示 Token'}
+              >
+                {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 mb-1">
+              私有 Gist ID（留空自动查找或新建 Secret Gist）
+            </label>
+            <input
+              type="text"
+              value={gistIdInput}
+              onChange={(e) => setGistIdInput(e.target.value)}
+              placeholder="留空即可自动绑定"
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-mono"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+            <input
+              type="checkbox"
+              checked={gistConfig.autoSync}
+              onChange={(e) => void updateGistConfig({ autoSync: e.target.checked })}
+              className="w-4 h-4 accent-indigo-600"
+            />
+            <span>自动云同步（打开/切回自动拉取，刷卡/改词防抖 3 秒自动推送）</span>
+          </label>
+
+          <button
+            type="button"
+            disabled={gistSyncing || !gistTokenInput.trim()}
+            onClick={() => void handleGistSync()}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs sm:text-sm font-bold hover:bg-indigo-700 disabled:opacity-40 cursor-pointer"
+          >
+            <RefreshCw className={`w-4 h-4 ${gistSyncing ? 'animate-spin' : ''}`} />
+            {gistSyncing ? '正在云同步…' : '保存配置并立即云同步'}
+          </button>
+        </div>
+
+        {gistSyncState.errorMessage && (
+          <p className="text-xs text-rose-600 dark:text-rose-400">
+            上次错误：{gistSyncState.errorMessage}
+          </p>
+        )}
+
+        <div className="rounded-2xl bg-indigo-50/60 dark:bg-indigo-950/30 p-3 text-xs text-slate-600 dark:text-slate-300 space-y-1">
+          <div className="font-bold text-indigo-800 dark:text-indigo-200">30 秒一次性配置：</div>
+          <p>
+            1. 打开 GitHub → Settings → Developer settings → Personal access tokens (Tokens classic) → Generate new token，<strong>只勾选 <code>gist</code></strong> 权限并复制。
+          </p>
+          <p>
+            2. 在 Mac 与 iPhone 此处各粘贴一次点「立即云同步」，系统会自动创建一个仅本人可见的 <strong>Secret Gist</strong>（<code>memory-peg-sync.json</code>），之后永久无感双向同步。
+          </p>
+        </div>
       </div>
 
       {/* iCloud Sync Center */}
@@ -331,16 +480,13 @@ export const SettingsView: React.FC = () => {
         {/* iPhone 17 Tips */}
         <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/50 p-3.5 text-xs text-slate-600 dark:text-slate-300 space-y-1.5">
           <div className="font-bold flex items-center gap-1.5 text-slate-800 dark:text-slate-100">
-            <Smartphone className="w-4 h-4 text-indigo-500" /> iPhone 17 最佳实践（3 秒同步）
+            <Smartphone className="w-4 h-4 text-indigo-500" /> iCloud 文件同步说明（已修复多余文本文件与副本问题）
           </div>
           <p>
-            1. 在 iPhone Safari 打开部署后的 HTTPS 网址 → 点底部「分享」→「添加到主屏幕」，即可全屏离线使用。
+            1. 如不想手动导文件，强烈推荐直接使用上方「私有 GitHub Gist 无感自动云同步」，彻底免手动。
           </p>
           <p>
-            2. 在 iOS「文件」App 中把 <code className="font-mono">iCloud 云盘 → 文稿 → Code → Memory</code> 文件夹设为「个人收藏」。
-          </p>
-          <p>
-            3. 换设备刷卡前点「从 iCloud 导入并合并」，刷完点「导出保存到 iCloud」覆盖该目录下的 <code className="font-mono">sync.json</code>，私有词库、进度、笔记、配图完整同步（均不上传 GitHub）。
+            2. 如继续使用 iCloud 文件：导出已移除多余标题参数，不会再生成 <code className="font-mono">文本.txt</code>；即使 iOS 因不覆盖重命名为 <code className="font-mono">sync 2.json</code>，Mac 端打开时也会自动无冲突合并进 <code className="font-mono">sync.json</code> 并自动归档清理副本。
           </p>
         </div>
       </div>
@@ -472,7 +618,7 @@ export const SettingsView: React.FC = () => {
             <div className="grid grid-cols-2 gap-2">
               {[
                 { id: 'zh', label: '先攻中文桩' },
-                { id: 'en', label: '先攻英文 Major' },
+                { id: 'en', label: '先攻 Major System' },
               ].map((opt) => (
                 <button
                   key={opt.id}

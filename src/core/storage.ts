@@ -5,6 +5,7 @@ import type {
   CardKey,
   DailyQuestCompletion,
   DailyStudyNote,
+  GistSyncConfig,
   LocalSnapshotRecord,
   PegOverride,
   ReviewLogEvent,
@@ -137,6 +138,8 @@ export async function loadAllLocalData(): Promise<{
   studySessions: StudySessionEvent[];
   dailyNotes: Record<string, DailyStudyNote>;
   dailyQuests: Record<string, DailyQuestCompletion>;
+  pegResetAt: Record<string, number>;
+  gistConfig: GistSyncConfig;
 }> {
   const db = await getDb();
   const [
@@ -151,6 +154,8 @@ export async function loadAllLocalData(): Promise<{
     allSessions,
     allNotes,
     allQuests,
+    savedPegResetAt,
+    savedGistConfig,
   ] = await Promise.all([
     getOrCreateDeviceId(),
     db.getAll('cards'),
@@ -163,6 +168,8 @@ export async function loadAllLocalData(): Promise<{
     db.getAllFromIndex('studySessions', 'by-ts'),
     db.getAll('dailyNotes'),
     db.getAll('dailyQuests'),
+    db.get('meta', 'pegResetAt') as Promise<Record<string, number> | undefined>,
+    db.get('meta', 'gistSyncConfig') as Promise<GistSyncConfig | undefined>,
   ]);
 
   const cards: Record<CardKey, StoredCardState> = {};
@@ -198,6 +205,15 @@ export async function loadAllLocalData(): Promise<{
     await db.put('meta', settings, 'settings');
   }
 
+  const pegResetAt: Record<string, number> =
+    savedPegResetAt && typeof savedPegResetAt === 'object' ? savedPegResetAt : {};
+
+  const gistConfig: GistSyncConfig = {
+    token: savedGistConfig?.token ?? '',
+    gistId: savedGistConfig?.gistId ?? '',
+    autoSync: savedGistConfig?.autoSync ?? true,
+  };
+
   return {
     deviceId,
     cards,
@@ -210,6 +226,8 @@ export async function loadAllLocalData(): Promise<{
     studySessions: allSessions,
     dailyNotes,
     dailyQuests,
+    pegResetAt,
+    gistConfig,
   };
 }
 
@@ -264,6 +282,26 @@ export async function savePegsMarkdown(content: string, updatedAt: number): Prom
   ]);
 }
 
+export async function savePegResetAt(pegResetAt: Record<string, number>): Promise<void> {
+  const db = await getDb();
+  await db.put('meta', pegResetAt, 'pegResetAt');
+}
+
+export async function saveGistSyncConfig(config: GistSyncConfig): Promise<void> {
+  const db = await getDb();
+  await db.put('meta', config, 'gistSyncConfig');
+}
+
+export async function replaceCardsStore(cards: Record<CardKey, StoredCardState>): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction('cards', 'readwrite');
+  await tx.store.clear();
+  for (const card of Object.values(cards)) {
+    await tx.store.put(card);
+  }
+  await tx.done;
+}
+
 export async function saveLocalSnapshot(record: LocalSnapshotRecord): Promise<void> {
   const db = await getDb();
   const tx = db.transaction('snapshots', 'readwrite');
@@ -306,6 +344,7 @@ export async function replaceAllAfterMerge(params: {
   studySessions?: StudySessionEvent[];
   dailyNotes?: Record<string, DailyStudyNote>;
   dailyQuests?: Record<string, DailyQuestCompletion>;
+  pegResetAt?: Record<string, number>;
 }): Promise<void> {
   const db = await getDb();
   const tx = db.transaction(
@@ -348,6 +387,9 @@ export async function replaceAllAfterMerge(params: {
   }
   await metaStore.put(params.settings, 'settings');
   await metaStore.put(params.syncedAt, 'lastSyncedAt');
+  if (params.pegResetAt) {
+    await metaStore.put(params.pegResetAt, 'pegResetAt');
+  }
   if (typeof params.pegsMarkdown === 'string' && params.pegsMarkdown.trim()) {
     await metaStore.put(params.pegsMarkdown, 'pegsMarkdown');
     await metaStore.put(params.pegsMarkdownUpdatedAt ?? params.syncedAt, 'pegsMarkdownUpdatedAt');

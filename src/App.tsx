@@ -54,10 +54,13 @@ const AppShell: React.FC = () => {
     hasPegLibrary,
     activeTab,
     setActiveTab,
+    mobileTrainingActive,
     toasts,
     localBridge,
     settings,
     autoSaveState,
+    gistConfig,
+    gistSyncState,
     corruptedSyncInfo,
     lastSyncedAt,
     retryAutoSave,
@@ -199,23 +202,52 @@ const AppShell: React.FC = () => {
             </div>
           )}
 
+          {gistConfig.token.trim() && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className="w-full rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 px-3 py-2 text-[11px] text-left cursor-pointer"
+            >
+              {gistSyncState.status === 'syncing' ? (
+                <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-medium">
+                  <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                  <span>正在云同步 Gist…</span>
+                </div>
+              ) : gistSyncState.status === 'error' ? (
+                <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400 font-semibold">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Gist 云同步异常</span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-sky-700 dark:text-sky-400 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {gistSyncState.lastSyncedAt
+                      ? `Gist 云同步 ${formatClockTime(gistSyncState.lastSyncedAt)}`
+                      : '私有 Gist 已连接'}
+                  </span>
+                </div>
+              )}
+            </button>
+          )}
+
           <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3 text-[11px] text-slate-500 space-y-1">
             <div className="font-semibold text-slate-700 dark:text-slate-300">桌面快捷流</div>
             <div>
               <kbd className="font-mono px-1 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
                 Space
               </kbd>{' '}
-              翻面 ·{' '}
+              翻面 / 对 ·{' '}
               <kbd className="font-mono px-1 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                1-4
+                1
               </kbd>{' '}
-              评分
+              错
             </div>
             <div>
               <kbd className="font-mono px-1 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
                 R
               </kbd>{' '}
-              朗读英文 ·{' '}
+              朗读发音 ·{' '}
               <kbd className="font-mono px-1 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
                 N
               </kbd>{' '}
@@ -227,7 +259,13 @@ const AppShell: React.FC = () => {
 
       {/* Main Content */}
       <main className="flex-1 md:pl-60 safe-top">
-        <div className="max-w-4xl mx-auto px-4 pt-4 pb-24 md:py-8">
+        <div
+          className={`max-w-4xl mx-auto px-4 pt-4 md:py-8 ${
+            mobileTrainingActive && activeTab === 'train'
+              ? 'pb-6'
+              : 'pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))]'
+          }`}
+        >
           {pwaState.needRefresh && (
             <div className="mb-4 rounded-2xl bg-indigo-600 text-white px-4 py-3 shadow-md flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold">
@@ -294,35 +332,37 @@ const AppShell: React.FC = () => {
         </div>
       </main>
 
-      {/* Mobile Bottom Tab Bar (iPhone 17 thumb-zone + safe-area) */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 safe-bottom">
-        <div className="grid grid-cols-6 h-16 max-w-lg mx-auto">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition cursor-pointer ${
-                  active ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                <Icon className={`w-5 h-5 ${active ? 'scale-105' : ''}`} />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      {/* Mobile Bottom Tab Bar — auto-hidden during active training drills to prevent accidental taps */}
+      {!(mobileTrainingActive && activeTab === 'train') && (
+        <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 safe-bottom">
+          <div className="grid grid-cols-6 h-16 max-w-lg mx-auto">
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition cursor-pointer ${
+                    active ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <Icon className={`w-5 h-5 ${active ? 'scale-105' : ''}`} />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
 
       {/* Global Peg Editor Modal */}
       <PegDetailModal />
 
-      {/* Toast Stack */}
+      {/* Toast Stack — top on mobile so it never obscures thumb-zone buttons */}
       {toasts.length > 0 && (
-        <div className="fixed bottom-20 md:bottom-6 right-4 left-4 md:left-auto md:max-w-sm z-50 space-y-2 pointer-events-none">
+        <div className="fixed top-4 safe-top md:top-auto md:bottom-6 right-4 left-4 md:left-auto md:max-w-sm z-50 space-y-2 pointer-events-none">
           {toasts.map((t) => (
             <div
               key={t.id}

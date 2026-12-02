@@ -28,14 +28,20 @@ export interface PegOverride {
   enCode?: string;
   personalNote?: string;
   imageDataUrl?: string; // Compressed WebP/JPEG data URL
+  /** @deprecated Legacy global weak flag; migrated to flaggedWeakTracks */
   flaggedWeak?: boolean;
+  /** Per-track weak flags so zh / en / both mistakes stay strictly isolated */
+  flaggedWeakTracks?: Partial<Record<Track, boolean>>;
   updatedAt: number;
 }
 
 export interface MergedPeg extends PegItem {
   personalNote: string;
   imageDataUrl?: string;
+  /** True if flagged weak in any track */
   flaggedWeak: boolean;
+  /** Independent weak flags per track */
+  flaggedWeakTracks: Record<Track, boolean>;
   isModifiedFromSource: boolean;
   updatedAt?: number;
 }
@@ -123,6 +129,14 @@ export interface SyncBundleV1 {
   studySessions?: StudySessionEvent[];
   dailyNotes?: Record<string, DailyStudyNote>;
   dailyQuests?: Record<string, DailyQuestCompletion>;
+  /** Per `${num}:${track}` reset epoch ms; reviews older than this are ignored for FSRS/mastery */
+  pegResetAt?: Record<string, number>;
+}
+
+export interface GistSyncConfig {
+  token: string;
+  gistId: string;
+  autoSync: boolean;
 }
 
 export interface MergeSummary {

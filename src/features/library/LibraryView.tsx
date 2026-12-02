@@ -13,7 +13,7 @@ import { useApp } from '../../context/AppContext';
 import { PEG_GROUPS } from '../../core/pegParser';
 import { speakEnglishWord } from '../../core/tts';
 
-type FilterKind = 'all' | 'weak' | 'modified' | 'withImage';
+type FilterKind = 'all' | 'weak-zh' | 'weak-en' | 'weak-both' | 'modified' | 'withImage';
 
 export const LibraryView: React.FC = () => {
   const {
@@ -46,7 +46,9 @@ export const LibraryView: React.FC = () => {
     const q = query.trim().toLowerCase();
     return pegs.filter((p) => {
       if (group !== 'all' && p.group !== group) return false;
-      if (filterKind === 'weak' && !p.flaggedWeak) return false;
+      if (filterKind === 'weak-zh' && !p.flaggedWeakTracks.zh) return false;
+      if (filterKind === 'weak-en' && !p.flaggedWeakTracks.en) return false;
+      if (filterKind === 'weak-both' && !p.flaggedWeakTracks.both) return false;
       if (filterKind === 'modified' && !p.isModifiedFromSource) return false;
       if (filterKind === 'withImage' && !p.imageDataUrl) return false;
       if (!q) return true;
@@ -144,10 +146,12 @@ export const LibraryView: React.FC = () => {
           ))}
         </select>
 
-        <div className="inline-flex rounded-xl bg-slate-200/70 dark:bg-slate-800/80 p-0.5 text-xs">
+        <div className="inline-flex flex-wrap rounded-xl bg-slate-200/70 dark:bg-slate-800/80 p-0.5 text-xs">
           {[
             { id: 'all', label: '全部' },
-            { id: 'weak', label: '弱桩' },
+            { id: 'weak-zh', label: '中文弱桩' },
+            { id: 'weak-en', label: 'Major弱桩' },
+            { id: 'weak-both', label: '双语弱桩' },
             { id: 'modified', label: '已修改' },
             { id: 'withImage', label: '有配图' },
           ].map((f) => (
@@ -187,7 +191,21 @@ export const LibraryView: React.FC = () => {
                     {peg.zhHint}
                   </span>
                 )}
-                {peg.flaggedWeak && <Flag className="w-3.5 h-3.5 text-rose-500" />}
+                {peg.flaggedWeakTracks.zh && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300 font-semibold">
+                    <Flag className="w-2.5 h-2.5" /> 中文弱
+                  </span>
+                )}
+                {peg.flaggedWeakTracks.en && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300 font-semibold">
+                    <Flag className="w-2.5 h-2.5" /> Major弱
+                  </span>
+                )}
+                {peg.flaggedWeakTracks.both && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 font-semibold">
+                    <Flag className="w-2.5 h-2.5" /> 双语弱
+                  </span>
+                )}
                 {peg.imageDataUrl && <ImageIcon className="w-3.5 h-3.5 text-emerald-500" />}
                 {peg.isModifiedFromSource && (
                   <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">

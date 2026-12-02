@@ -252,6 +252,75 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
+const DUPLICATE_SYNC_REGEX = /^sync\s+\d+\.json$/i;
+const STRAY_IOS_TEXT_REGEX = /^文本(?:\s+\d+)?\.txt$/;
+
+function scanDuplicateSyncFiles(syncFilePath: string): Array<{
+  filename: string;
+  bundle: unknown;
+  mtimeMs: number;
+}> {
+  if (path.basename(syncFilePath).toLowerCase() !== 'sync.json') return [];
+  const dir = path.dirname(syncFilePath);
+  if (!fs.existsSync(dir)) return [];
+
+  const extras: Array<{ filename: string; bundle: unknown; mtimeMs: number }> = [];
+  for (const name of fs.readdirSync(dir)) {
+    if (!DUPLICATE_SYNC_REGEX.test(name)) continue;
+    const full = path.join(dir, name);
+    try {
+      const stat = fs.statSync(full);
+      if (!stat.isFile()) continue;
+      const raw = fs.readFileSync(full, 'utf8');
+      const parsed: unknown = JSON.parse(raw);
+      if (isValidSyncBundleObject(parsed)) {
+        extras.push({ filename: name, bundle: parsed, mtimeMs: stat.mtimeMs });
+      }
+    } catch {
+      // Ignore unreadable or non-bundle duplicate files
+    }
+  }
+  return extras.sort((a, b) => a.mtimeMs - b.mtimeMs);
+}
+
+function cleanupAbsorbedSyncDuplicates(syncFilePath: string, filenames?: string[]): void {
+  const dir = path.dirname(syncFilePath);
+  if (!fs.existsSync(dir)) return;
+
+  if (Array.isArray(filenames)) {
+    for (const name of filenames) {
+      if (typeof name !== 'string' || !DUPLICATE_SYNC_REGEX.test(name)) continue;
+      const full = path.join(dir, name);
+      if (!fs.existsSync(full)) continue;
+      try {
+        const stat = fs.statSync(full);
+        const raw = fs.readFileSync(full, 'utf8');
+        archiveValidSyncContent(raw, stat.mtimeMs, true);
+        fs.unlinkSync(full);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+
+  // Safely clean stray iOS "文本.txt" / "文本 2.txt" files whose exact content is "sync.json"
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!STRAY_IOS_TEXT_REGEX.test(name)) continue;
+      const full = path.join(dir, name);
+      const stat = fs.statSync(full);
+      if (stat.isFile() && stat.size <= 32) {
+        const text = fs.readFileSync(full, 'utf8').trim();
+        if (text === 'sync.json') {
+          fs.unlinkSync(full);
+        }
+      }
+    }
+  } catch {
+    // Ignore best-effort cleanup
+  }
+}
+
 function pegsLocalBridgePlugin(): Plugin {
   return {
     name: 'pegs-local-bridge',
@@ -271,7 +340,10 @@ function pegsLocalBridgePlugin(): Plugin {
               pathError = e instanceof Error ? e.message : String(e);
             }
             const syncFileExists = !pathError && fs.existsSync(resolvedSyncPath);
-            const syncFileMtimeMs = syncFileExists ? fs.statSync(resolvedSyncPath).mtimeMs : null;
+            const extraSyncFiles = !pathError ? scanDuplicateSyncFiles(resolvedSyncPath) : [];
+            const mainMtime = syncFileExists ? fs.statSync(resolvedSyncPath).mtimeMs : 0;
+            const extraMaxMtime = extraSyncFiles.reduce((m, e) => Math.max(m, e.mtimeMs), 0);
+            const syncFileMtimeMs = Math.max(mainMtime, extraMaxMtime) || null;
             const pegsMdExists = fs.existsSync(PEGS_MD_PATH);
             const pegsMdMtimeMs = pegsMdExists ? fs.statSync(PEGS_MD_PATH).mtimeMs : null;
             sendJson(res, 200, {
@@ -279,8 +351,9 @@ function pegsLocalBridgePlugin(): Plugin {
               icloudRootExists: fs.existsSync(ICLOUD_ROOT),
               defaultSyncPath: DEFAULT_ICLOUD_SYNC_PATH,
               resolvedSyncPath,
-              syncFileExists,
+              syncFileExists: syncFileExists || extraSyncFiles.length > 0,
               syncFileMtimeMs,
+              duplicateSyncCount: extraSyncFiles.length,
               pegsMdExists,
               pegsMdMtimeMs,
               backupsDir: BACKUPS_ROOT,
@@ -309,8 +382,15 @@ function pegsLocalBridgePlugin(): Plugin {
           if (pathname === '/icloud-sync' && req.method === 'GET') {
             const reqPath = url.searchParams.get('syncPath') || undefined;
             const resolved = resolveAllowedSyncPath(reqPath);
+            const extraBundles = scanDuplicateSyncFiles(resolved);
             if (!fs.existsSync(resolved)) {
-              sendJson(res, 200, { exists: false, corrupted: false, bundle: null, resolvedPath: resolved });
+              sendJson(res, 200, {
+                exists: false,
+                corrupted: false,
+                bundle: null,
+                extraBundles,
+                resolvedPath: resolved,
+              });
               return;
             }
             const stat = fs.statSync(resolved);
@@ -324,6 +404,7 @@ function pegsLocalBridgePlugin(): Plugin {
                   corrupted: true,
                   error: 'sync.json 数据结构不完整，可能在同步过程中发生截断或损坏',
                   bundle: null,
+                  extraBundles,
                   mtimeMs: stat.mtimeMs,
                   resolvedPath: resolved,
                   latestBackup: backups[0] ?? null,
@@ -334,6 +415,7 @@ function pegsLocalBridgePlugin(): Plugin {
                 exists: true,
                 corrupted: false,
                 bundle: parsed,
+                extraBundles,
                 mtimeMs: stat.mtimeMs,
                 resolvedPath: resolved,
               });
@@ -344,6 +426,7 @@ function pegsLocalBridgePlugin(): Plugin {
                 corrupted: true,
                 error: 'sync.json JSON 解析失败，文件已损坏',
                 bundle: null,
+                extraBundles,
                 mtimeMs: stat.mtimeMs,
                 resolvedPath: resolved,
                 latestBackup: backups[0] ?? null,
@@ -353,7 +436,11 @@ function pegsLocalBridgePlugin(): Plugin {
           }
 
           if (pathname === '/icloud-sync' && req.method === 'POST') {
-            const body = (await readJsonBody(req)) as { syncPath?: string; bundle?: unknown };
+            const body = (await readJsonBody(req)) as {
+              syncPath?: string;
+              bundle?: unknown;
+              absorbedDuplicates?: string[];
+            };
             if (!body || typeof body !== 'object' || !isValidSyncBundleObject(body.bundle)) {
               sendJson(res, 400, { error: '同步包数据校验失败，已拒绝写入以保护现有 sync.json' });
               return;
@@ -374,6 +461,9 @@ function pegsLocalBridgePlugin(): Plugin {
             const serialized = JSON.stringify(body.bundle, null, 2);
             atomicWriteFile(resolved, serialized);
             const stat = fs.statSync(resolved);
+
+            // Archive & clean absorbed iOS duplicate sync files (e.g. "sync 2.json")
+            cleanupAbsorbedSyncDuplicates(resolved, body.absorbedDuplicates);
 
             // Ensure today's daily snapshot reflects latest healthy write
             archiveValidSyncContent(serialized, stat.mtimeMs, false);

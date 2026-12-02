@@ -33,7 +33,7 @@ const STATUS_STYLE: Record<MasteryStatus, { label: string; cell: string; dot: st
 };
 
 export const HeatmapView: React.FC = () => {
-  const { pegs, cards, reviewLogs, settings, launchTrain, setEditingPegNum } = useApp();
+  const { pegs, cards, reviewLogs, pegResetAt, settings, launchTrain, setEditingPegNum } = useApp();
   const [track, setTrack] = useState<Track>(settings.primaryTrack);
   const [direction, setDirection] = useState<Direction>('forward');
 
@@ -57,7 +57,8 @@ export const HeatmapView: React.FC = () => {
         reviewLogs,
         settings.targetResponseMs,
         now,
-        peg.flaggedWeak
+        peg.flaggedWeakTracks[track],
+        pegResetAt
       );
       countsMap[m.status] += 1;
       if (m.status === 'weak' || m.status === 'slow') {
@@ -72,7 +73,7 @@ export const HeatmapView: React.FC = () => {
       counts: countsMap,
       weakSlowNums: weakNums,
     };
-  }, [cards, direction, pegs, reviewLogs, settings.targetResponseMs, track]);
+  }, [cards, direction, pegResetAt, pegs, reviewLogs, settings.targetResponseMs, track]);
 
   return (
     <div className="space-y-4">
@@ -106,7 +107,7 @@ export const HeatmapView: React.FC = () => {
           <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5 text-xs">
             {[
               { id: 'zh', label: '中文' },
-              { id: 'en', label: '英文' },
+              { id: 'en', label: 'Major System' },
               { id: 'both', label: '双语' },
             ].map((t) => (
               <button

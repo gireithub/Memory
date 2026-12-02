@@ -65,13 +65,16 @@ export const DashboardView: React.FC = () => {
     cards,
     reviewLogs,
     dailyQuests,
+    pegResetAt,
     settings,
     lastSyncedAt,
     localBridge,
+    gistConfig,
     launchTrain,
     launchQuestStage,
     setActiveTab,
     syncWithMacICloud,
+    syncWithGitHubGist,
     toast,
   } = useApp();
 
@@ -79,6 +82,8 @@ export const DashboardView: React.FC = () => {
   const [inspectTrack, setInspectTrack] = useState<'zh' | 'en'>(settings.primaryTrack);
   const [showRoadmap, setShowRoadmap] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  // Manual expand/collapse overrides keyed by `${questTrack}:${cat.id}:${isAllDone}`
+  const [categoryOverrides, setCategoryOverrides] = useState<Record<string, boolean>>({});
 
   const todayStr = formatLocalDate(new Date());
   const planDay = getCurrentPlanDay(settings.planStartDate);
@@ -95,9 +100,33 @@ export const DashboardView: React.FC = () => {
         reviewLogs,
         settings,
         dailyQuests,
+        pegResetAt,
       }),
-    [cards, dailyQuests, pegs, questTrack, reviewLogs, settings, todayStr]
+    [cards, dailyQuests, pegResetAt, pegs, questTrack, reviewLogs, settings, todayStr]
   );
+
+  // Learned / unseen counts for the active questTrack (so after clearing quests, user can immediately learn new pegs)
+  const questTrackProgress = useMemo(() => {
+    const now = Date.now();
+    let learned = 0;
+    let unseen = 0;
+    for (const p of pegs) {
+      const m = computePegMastery(
+        p.num,
+        questTrack,
+        'forward',
+        cards,
+        reviewLogs,
+        settings.targetResponseMs,
+        now,
+        p.flaggedWeakTracks[questTrack],
+        pegResetAt
+      );
+      if (m.reps > 0) learned += 1;
+      else unseen += 1;
+    }
+    return { learned, unseen };
+  }, [cards, pegResetAt, pegs, questTrack, reviewLogs, settings.targetResponseMs]);
 
   const questSummary = useMemo(() => {
     let completedCount = 0;
@@ -145,7 +174,8 @@ export const DashboardView: React.FC = () => {
         reviewLogs,
         settings.targetResponseMs,
         now,
-        p.flaggedWeak
+        p.flaggedWeakTracks[inspectTrack],
+        pegResetAt
       )
     );
 
@@ -184,9 +214,23 @@ export const DashboardView: React.FC = () => {
       accuracy,
       passedGate,
     };
-  }, [cards, inspectTrack, pegs, reviewLogs, settings.targetResponseMs]);
+  }, [cards, inspectTrack, pegResetAt, pegs, reviewLogs, settings.targetResponseMs]);
 
   const handleQuickSync = async () => {
+    if (gistConfig.token.trim()) {
+      setSyncing(true);
+      try {
+        await syncWithGitHubGist({ silent: false, reason: 'manual' });
+        if (localBridge.available) {
+          await syncWithMacICloud();
+        }
+      } catch (err) {
+        toast(err instanceof Error ? err.message : '同步失败', 'error');
+      } finally {
+        setSyncing(false);
+      }
+      return;
+    }
     if (!localBridge.available) {
       setActiveTab('settings');
       return;
@@ -222,12 +266,14 @@ export const DashboardView: React.FC = () => {
         >
           <Cloud className="w-3.5 h-3.5 text-sky-500" />
           {syncing
-            ? '正在同步 iCloud…'
-            : localBridge.available
-              ? 'Mac 立即同步 iCloud'
-              : lastSyncedAt
-                ? `上次同步 ${new Date(lastSyncedAt).toLocaleDateString()}`
-                : '配置 iCloud 同步'}
+            ? '正在同步…'
+            : gistConfig.token.trim()
+              ? '立即云同步 Gist'
+              : localBridge.available
+                ? 'Mac 立即同步 iCloud'
+                : lastSyncedAt
+                  ? `上次同步 ${new Date(lastSyncedAt).toLocaleDateString()}`
+                  : '配置跨端同步'}
         </button>
       </div>
 
@@ -251,7 +297,7 @@ export const DashboardView: React.FC = () => {
           <div className="inline-flex rounded-xl bg-black/20 p-0.5 text-xs">
             {[
               { id: 'zh', label: '中文桩' },
-              { id: 'en', label: '英文 Major' },
+              { id: 'en', label: 'Major System' },
               { id: 'both', label: '双语' },
             ].map((t) => (
               <button
@@ -312,28 +358,65 @@ export const DashboardView: React.FC = () => {
         {/* Primary Action CTA */}
         <div className="flex flex-wrap items-center gap-2 pt-1">
           {questSummary.nextStage ? (
-            <button
-              type="button"
-              onClick={() => launchQuestStage(questSummary.nextStage!)}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-white text-indigo-700 font-bold text-sm shadow-xs hover:bg-indigo-50 transition cursor-pointer"
-            >
-              <Play className="w-4 h-4 fill-indigo-700" />
-              {questSummary.completedCount > 0 ? '继续下一关：' : '开始第 1 关：'}
-              {questSummary.nextStage.title}
-              <ArrowRight className="w-4 h-4" />
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => launchQuestStage(questSummary.nextStage!)}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-white text-indigo-700 font-bold text-sm shadow-xs hover:bg-indigo-50 transition cursor-pointer"
+              >
+                <Play className="w-4 h-4 fill-indigo-700" />
+                {questSummary.completedCount > 0 ? '继续下一关：' : '开始第 1 关：'}
+                {questSummary.nextStage.title}
+                <ArrowRight className="w-4 h-4" />
+              </button>
+              <span className="text-xs text-white/80 ml-1 tabular-nums">
+                已学 {questTrackProgress.learned}/110 · 未学 {questTrackProgress.unseen}
+              </span>
+            </>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-emerald-400/25 border border-emerald-300/40 text-white font-bold text-sm">
+              <span className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl bg-emerald-400/25 border border-emerald-300/40 text-white font-bold text-sm">
                 <Trophy className="w-4 h-4 text-amber-300" />
-                今日全部 {questSummary.totalCount} 关已完美通关！
+                今日全部 {questSummary.totalCount} 关已通关！
               </span>
+              {questTrackProgress.unseen > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    launchTrain({
+                      subTab: 'flashcard',
+                      track: questTrack,
+                      direction: 'forward',
+                      groupId: 'unseen',
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-white text-indigo-700 font-bold text-sm hover:bg-indigo-50 shadow-xs cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4" /> 加学新桩（剩 {questTrackProgress.unseen} 个）
+                </button>
+              )}
+              {questTrackProgress.learned > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    launchTrain({
+                      subTab: 'speed',
+                      track: questTrack,
+                      direction: 'forward',
+                      groupId: 'learned',
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-white/15 border border-white/30 text-white font-bold text-sm hover:bg-white/25 cursor-pointer"
+                >
+                  <Zap className="w-4 h-4" /> 已学桩竞速巩固（{questTrackProgress.learned}）
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setActiveTab('history')}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-white text-indigo-700 font-bold text-sm hover:bg-indigo-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-white/15 border border-white/25 text-white font-semibold text-xs hover:bg-white/25 cursor-pointer"
               >
-                <Sparkles className="w-4 h-4" /> 去写今日复盘笔记
+                写今日复盘笔记 →
               </button>
             </div>
           )}
@@ -389,116 +472,150 @@ export const DashboardView: React.FC = () => {
         </div>
       )}
 
-      {/* All 4 Categories Daily 10-Question Quest Board */}
-      <div className="space-y-4">
+      {/* All 4 Categories Daily 10-Question Quest Board (auto-collapse all-done categories) */}
+      <div className="space-y-3.5">
         {CATEGORY_META.map((cat) => {
           const catStages = todayStages.filter((s) => s.category === cat.id);
           if (catStages.length === 0) return null;
           const Icon = cat.icon;
-          const catDone = catStages.filter(
-            (s) => Boolean(dailyQuests[makeDailyQuestKey(todayStr, questTrack, s.id)])
+          const catDone = catStages.filter((s) =>
+            Boolean(dailyQuests[makeDailyQuestKey(todayStr, questTrack, s.id)])
           ).length;
+          const catStars = catStages.reduce((acc, s) => {
+            const done = dailyQuests[makeDailyQuestKey(todayStr, questTrack, s.id)];
+            return acc + (done ? done.stars : 0);
+          }, 0);
+          const isAllDone = catDone === catStages.length;
+          const collapseKey = `${questTrack}:${cat.id}:${isAllDone ? 'done' : 'open'}`;
+          const isExpanded = categoryOverrides[collapseKey] ?? !isAllDone;
 
           return (
             <section
               key={cat.id}
-              className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3"
+              className={`rounded-3xl bg-white dark:bg-slate-900 border transition ${
+                isAllDone
+                  ? 'border-emerald-200/80 dark:border-emerald-900/60'
+                  : 'border-slate-200 dark:border-slate-800'
+              } overflow-hidden`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <div className={`w-8 h-8 rounded-xl flex items-center justify-center ${cat.badgeCls}`}>
+              <button
+                type="button"
+                onClick={() =>
+                  setCategoryOverrides((prev) => ({ ...prev, [collapseKey]: !isExpanded }))
+                }
+                className="w-full px-4 sm:px-5 py-3.5 sm:py-4 flex items-center justify-between gap-2 text-left hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition cursor-pointer"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${cat.badgeCls}`}>
                     <Icon className="w-4 h-4" />
                   </div>
-                  <h3 className="font-bold text-sm sm:text-base">{cat.label}</h3>
+                  <div className="min-w-0">
+                    <h3 className="font-bold text-sm sm:text-base truncate">{cat.label}</h3>
+                    {isAllDone && !isExpanded && (
+                      <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                        已全部完成 · ★ {catStars}/{catStages.length * 3} · 点击展开可重刷
+                      </p>
+                    )}
+                  </div>
                 </div>
-                <span
-                  className={`px-2.5 py-0.5 rounded-full text-xs font-mono font-bold ${
-                    catDone === catStages.length
-                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
-                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                  }`}
-                >
-                  {catDone} / {catStages.length} 关
-                </span>
-              </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-mono font-bold ${
+                      isAllDone
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                        : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                    }`}
+                  >
+                    {isAllDone && <CheckCircle2 className="w-3.5 h-3.5" />}
+                    {catDone} / {catStages.length} 关
+                  </span>
+                  {isExpanded ? (
+                    <ChevronUp className="w-4 h-4 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-400" />
+                  )}
+                </div>
+              </button>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {catStages.map((stage) => {
-                  const done = dailyQuests[makeDailyQuestKey(todayStr, questTrack, stage.id)];
-                  const isNext = questSummary.nextStage?.id === stage.id;
+              {isExpanded && (
+                <div className="px-4 sm:px-5 pb-4 sm:pb-5 pt-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {catStages.map((stage) => {
+                    const done = dailyQuests[makeDailyQuestKey(todayStr, questTrack, stage.id)];
+                    const isNext = questSummary.nextStage?.id === stage.id;
 
-                  return (
-                    <button
-                      key={stage.id}
-                      type="button"
-                      onClick={() => launchQuestStage(stage)}
-                      className={`group text-left rounded-2xl border p-3.5 transition cursor-pointer flex flex-col justify-between gap-2.5 ${
-                        done
-                          ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200/80 dark:border-emerald-900/70 hover:border-emerald-400'
-                          : isNext
-                            ? 'bg-indigo-50/70 dark:bg-indigo-950/40 border-indigo-400 dark:border-indigo-600 ring-1 ring-indigo-300 dark:ring-indigo-800'
-                            : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200/80 dark:border-slate-800 hover:border-indigo-400'
-                      }`}
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[10px] font-bold ${
-                              done
-                                ? 'bg-emerald-600 text-white'
-                                : isNext
-                                  ? 'bg-indigo-600 text-white'
-                                  : 'bg-slate-200/80 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            {done && <CheckCircle2 className="w-3 h-3" />}
-                            第 {stage.order} 关{isNext ? ' · 推荐下一关' : ''}
-                          </span>
-                          <span className="font-mono text-[11px] font-semibold text-slate-500">
-                            {stage.questionCount} 题
-                          </span>
+                    return (
+                      <button
+                        key={stage.id}
+                        type="button"
+                        onClick={() => launchQuestStage(stage)}
+                        className={`group text-left rounded-2xl border p-3.5 transition cursor-pointer flex flex-col justify-between gap-2.5 ${
+                          done
+                            ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200/80 dark:border-emerald-900/70 hover:border-emerald-400'
+                            : isNext
+                              ? 'bg-indigo-50/70 dark:bg-indigo-950/40 border-indigo-400 dark:border-indigo-600 ring-1 ring-indigo-300 dark:ring-indigo-800'
+                              : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200/80 dark:border-slate-800 hover:border-indigo-400'
+                        }`}
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[10px] font-bold ${
+                                done
+                                  ? 'bg-emerald-600 text-white'
+                                  : isNext
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'bg-slate-200/80 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {done && <CheckCircle2 className="w-3 h-3" />}
+                              第 {stage.order} 关{isNext ? ' · 推荐下一关' : ''}
+                            </span>
+                            <span className="font-mono text-[11px] font-semibold text-slate-500">
+                              {stage.questionCount} 题
+                            </span>
+                          </div>
+                          <div className="font-bold text-sm text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition">
+                            {stage.title}
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed line-clamp-2">
+                            {stage.subtitle}
+                          </p>
                         </div>
-                        <div className="font-bold text-sm text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition">
-                          {stage.title}
-                        </div>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed line-clamp-2">
-                          {stage.subtitle}
-                        </p>
-                      </div>
 
-                      <div className="flex items-center justify-between pt-1 border-t border-slate-200/60 dark:border-slate-800/80 text-xs">
-                        {done ? (
-                          <>
-                            <div className="flex items-center gap-1.5">
-                              <QuestStars stars={done.stars} />
-                              <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                                {done.accuracy}%
-                              </span>
-                              {done.medianMs != null && (
-                                <span className="font-mono text-[11px] text-slate-400">
-                                  {(done.medianMs / 1000).toFixed(2)}s
+                        <div className="flex items-center justify-between pt-1 border-t border-slate-200/60 dark:border-slate-800/80 text-xs">
+                          {done ? (
+                            <>
+                              <div className="flex items-center gap-1.5">
+                                <QuestStars stars={done.stars} />
+                                <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                                  {done.accuracy}%
                                 </span>
-                              )}
-                            </div>
-                            <span className="text-[11px] font-semibold text-slate-400 group-hover:text-indigo-600">
-                              再刷 →
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="text-[11px] text-slate-400">
-                              {isNext ? '点击立即开刷' : '随时可挑战'}
-                            </span>
-                            <span className="inline-flex items-center gap-0.5 font-bold text-indigo-600 dark:text-indigo-400">
-                              开始 <ArrowRight className="w-3.5 h-3.5" />
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+                                {done.medianMs != null && (
+                                  <span className="font-mono text-[11px] text-slate-400">
+                                    {(done.medianMs / 1000).toFixed(2)}s
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[11px] font-semibold text-slate-400 group-hover:text-indigo-600">
+                                再刷 →
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="text-[11px] text-slate-400">
+                                {isNext ? '点击立即开刷' : '随时可挑战'}
+                              </span>
+                              <span className="inline-flex items-center gap-0.5 font-bold text-indigo-600 dark:text-indigo-400">
+                                开始 <ArrowRight className="w-3.5 h-3.5" />
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           );
         })}
@@ -534,7 +651,7 @@ export const DashboardView: React.FC = () => {
                   : 'text-slate-500'
               }`}
             >
-              英文 Major
+              Major System
             </button>
           </div>
         </div>

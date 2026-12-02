@@ -28,6 +28,19 @@ export function makeCardKey(num: string, track: Track, direction: Direction): Ca
   return `${num}:${track}:${direction}`;
 }
 
+export function makeResetKey(num: string, track: Track): string {
+  return `${num}:${track}`;
+}
+
+export function getPegResetTimestamp(
+  pegResetAt: Record<string, number> | undefined,
+  num: string,
+  track: Track
+): number {
+  if (!pegResetAt) return 0;
+  return pegResetAt[makeResetKey(num, track)] ?? 0;
+}
+
 export function parseCardKey(cardKey: CardKey): { num: string; track: Track; direction: Direction } {
   const [num, track, direction] = cardKey.split(':') as [string, Track, Direction];
   return { num, track, direction };
@@ -124,13 +137,21 @@ export function applyReviewToCard(
 
 /**
  * Rebuilds StoredCardState map deterministically from sorted review logs.
+ * Ignores logs older than `pegResetAt["${num}:${track}"]` so edited pegs cleanly reset to unseen.
  * Ensures cross-device sync yields identical FSRS schedules.
  */
-export function replayLogsToCardStates(logs: ReviewLogEvent[]): Record<CardKey, StoredCardState> {
+export function replayLogsToCardStates(
+  logs: ReviewLogEvent[],
+  pegResetAt?: Record<string, number>
+): Record<CardKey, StoredCardState> {
   const sorted = [...logs].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
   const cards: Record<CardKey, StoredCardState> = {};
 
   for (const log of sorted) {
+    const resetTs = getPegResetTimestamp(pegResetAt, log.num, log.track);
+    if (resetTs > 0 && log.ts < resetTs) {
+      continue;
+    }
     cards[log.cardKey] = applyReviewToCard(cards[log.cardKey], log);
   }
   return cards;
@@ -151,11 +172,14 @@ export function computePegMastery(
   logs: ReviewLogEvent[],
   targetResponseMs: number,
   nowMs = Date.now(),
-  flaggedWeak = false
+  flaggedWeak = false,
+  pegResetAt?: Record<string, number>
 ): PegMasteryMetrics {
   const key = makeCardKey(num, track, direction);
+  const resetTs = getPegResetTimestamp(pegResetAt, num, track);
   const state = cards[key];
-  if (!state || state.reps === 0) {
+  const isStaleState = Boolean(state && resetTs > 0 && (state.lastReviewedAt ?? 0) < resetTs);
+  if (!state || state.reps === 0 || isStaleState) {
     return {
       num,
       status: flaggedWeak ? 'weak' : 'unseen',
@@ -168,7 +192,7 @@ export function computePegMastery(
     };
   }
 
-  const cardLogs = logs.filter((l) => l.cardKey === key);
+  const cardLogs = logs.filter((l) => l.cardKey === key && (resetTs === 0 || l.ts >= resetTs));
   const recentLogs = cardLogs.slice(-6);
   const passed = recentLogs.filter((l) => l.rating >= 2).length;
   const accuracy = recentLogs.length > 0 ? passed / recentLogs.length : null;

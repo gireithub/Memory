@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, Brain, Hash, Zap } from 'lucide-react';
+import { ArrowLeft, BookOpen, Brain, Grid3x3, Hash, Zap } from 'lucide-react';
 import { useApp, type TrainSubTab } from '../../context/AppContext';
 import { FlashcardView } from '../flashcard/FlashcardView';
 import { DigitPracticeView } from '../practice/DigitPracticeView';
@@ -14,7 +14,7 @@ const SUB_TABS: readonly { id: TrainSubTab; label: string; short: string; icon: 
 ];
 
 export const TrainHubView: React.FC = () => {
-  const { trainIntent } = useApp();
+  const { trainIntent, mobileTrainingActive, setActiveTab } = useApp();
   const [subTab, setSubTab] = useState<TrainSubTab>(trainIntent.subTab);
 
   useEffect(() => {
@@ -22,7 +22,28 @@ export const TrainHubView: React.FC = () => {
   }, [trainIntent.nonce, trainIntent.subTab]);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3.5">
+      {/* Mobile Focus Header (replaces hidden bottom tab bar during active drills) */}
+      {mobileTrainingActive && (
+        <div className="md:hidden flex items-center justify-between gap-2 pb-0.5">
+          <button
+            type="button"
+            onClick={() => setActiveTab('dashboard')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 active:scale-[0.98] cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" /> 返回路线
+          </button>
+          <span className="text-[11px] text-slate-400">专注答题中（已隐藏底栏防误触）</span>
+          <button
+            type="button"
+            onClick={() => setActiveTab('heatmap')}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+          >
+            <Grid3x3 className="w-3.5 h-3.5" /> 热力图
+          </button>
+        </div>
+      )}
+
       {/* 4-stage pill switcher */}
       <div className="grid grid-cols-4 gap-1.5 rounded-2xl bg-slate-200/70 dark:bg-slate-800/80 p-1">
         {SUB_TABS.map((tab) => {

@@ -1,4 +1,4 @@
-import type { MergedPeg, PegItem, PegOverride } from '../types/peg';
+import type { MergedPeg, PegItem, PegOverride, ReviewLogEvent, Track } from '../types/peg';
 
 export interface MajorRule {
   digit: string;
@@ -75,7 +75,7 @@ export const MAJOR_SYSTEM_RULES: readonly MajorRule[] = [
 ] as const;
 
 export const PEG_GROUPS: readonly { id: string; label: string; shortLabel: string; description: string }[] = [
-  { id: '0-9', label: '单位数 0～9', shortLabel: '0–9', description: '中文象形 + 英文单辅音 Major System' },
+  { id: '0-9', label: '单位数 0～9', shortLabel: '0–9', description: '中文象形 + 单辅音 Major System' },
   { id: '00-09', label: '00～09 组', shortLabel: '00–09', description: '中文零/灵前缀 + 英文 s/z 开头' },
   { id: '10-19', label: '10～19 组', shortLabel: '10–19', description: '英文 t/d 开头' },
   { id: '20-29', label: '20～29 组', shortLabel: '20–29', description: '英文 n 开头' },
@@ -153,6 +153,104 @@ export function serializePegsMarkdown(originalMarkdown: string, pegs: PegItem[])
     .join('\n');
 }
 
+export function resolveWeakTracks(ov?: PegOverride): Record<Track, boolean> {
+  if (!ov) {
+    return { zh: false, en: false, both: false };
+  }
+  if (ov.flaggedWeakTracks) {
+    return {
+      zh: Boolean(ov.flaggedWeakTracks.zh),
+      en: Boolean(ov.flaggedWeakTracks.en),
+      both: Boolean(ov.flaggedWeakTracks.both),
+    };
+  }
+  // Legacy fallback if unmigrated
+  const legacy = Boolean(ov.flaggedWeak);
+  return { zh: legacy, en: legacy, both: legacy };
+}
+
+export function isPegWeakInTrack(peg: Pick<MergedPeg, 'flaggedWeakTracks'>, track: Track): boolean {
+  return Boolean(peg.flaggedWeakTracks[track]);
+}
+
+/**
+ * Migrates legacy global `flaggedWeak: true` overrides into per-track `flaggedWeakTracks`
+ * using historical mistake logs (`rating === 1`), falling back to `defaultTrack` if none exist.
+ */
+export function migrateLegacyWeakOverrides(
+  overrides: Record<string, PegOverride>,
+  reviewLogs: readonly ReviewLogEvent[],
+  defaultTrack: Track = 'zh'
+): { overrides: Record<string, PegOverride>; changed: boolean } {
+  let changed = false;
+  const next: Record<string, PegOverride> = { ...overrides };
+
+  for (const [num, ov] of Object.entries(overrides)) {
+    if (ov.flaggedWeakTracks === undefined && ov.flaggedWeak !== undefined) {
+      changed = true;
+      const cleaned: PegOverride = { ...ov };
+      delete cleaned.flaggedWeak;
+      if (ov.flaggedWeak) {
+        const mistakeTracks = new Set<Track>();
+        for (const log of reviewLogs) {
+          if (log.num === num && log.rating === 1) {
+            mistakeTracks.add(log.track);
+          }
+        }
+        const tracks: Partial<Record<Track, boolean>> = {};
+        if (mistakeTracks.size > 0) {
+          for (const t of mistakeTracks) {
+            tracks[t] = true;
+          }
+        } else {
+          tracks[defaultTrack] = true;
+        }
+        cleaned.flaggedWeakTracks = tracks;
+      }
+      next[num] = cleaned;
+    }
+  }
+
+  return { overrides: next, changed };
+}
+
+/**
+ * Detects which peg tracks changed core mnemonic words between two peg lists.
+ * - Changing zhWord resets 'zh' and 'both'
+ * - Changing enWord or enCode resets 'en' and 'both'
+ */
+export function detectChangedPegTracks(
+  prevPegs: readonly PegItem[],
+  nextPegs: readonly PegItem[]
+): Array<{ num: string; tracks: Track[] }> {
+  const prevMap = new Map(prevPegs.map((p) => [p.num, p]));
+  const changes: Array<{ num: string; tracks: Track[] }> = [];
+
+  for (const next of nextPegs) {
+    const prev = prevMap.get(next.num);
+    if (!prev) continue;
+    const zhChanged = prev.zhWord.trim() !== next.zhWord.trim();
+    const enChanged =
+      prev.enWord.trim() !== next.enWord.trim() ||
+      prev.enCode.trim().toLowerCase() !== next.enCode.trim().toLowerCase();
+
+    if (zhChanged || enChanged) {
+      const tracks = new Set<Track>();
+      if (zhChanged) {
+        tracks.add('zh');
+        tracks.add('both');
+      }
+      if (enChanged) {
+        tracks.add('en');
+        tracks.add('both');
+      }
+      changes.push({ num: next.num, tracks: Array.from(tracks) });
+    }
+  }
+
+  return changes;
+}
+
 export function mergePegsWithOverrides(
   basePegs: PegItem[],
   overrides: Record<string, PegOverride>
@@ -164,6 +262,7 @@ export function mergePegsWithOverrides(
         ...base,
         personalNote: '',
         flaggedWeak: false,
+        flaggedWeakTracks: { zh: false, en: false, both: false },
         isModifiedFromSource: false,
       };
     }
@@ -183,6 +282,9 @@ export function mergePegsWithOverrides(
       enKK !== base.enKK ||
       enCode !== base.enCode;
 
+    const flaggedWeakTracks = resolveWeakTracks(ov);
+    const flaggedWeak = flaggedWeakTracks.zh || flaggedWeakTracks.en || flaggedWeakTracks.both;
+
     return {
       ...base,
       zhWord,
@@ -193,7 +295,8 @@ export function mergePegsWithOverrides(
       enCode,
       personalNote: ov.personalNote ?? '',
       imageDataUrl: ov.imageDataUrl,
-      flaggedWeak: Boolean(ov.flaggedWeak),
+      flaggedWeak,
+      flaggedWeakTracks,
       isModifiedFromSource,
       updatedAt: ov.updatedAt,
     };

@@ -80,13 +80,25 @@ function pickPrioritizedPegNums(params: {
   track: Track;
   direction: Direction;
   targetResponseMs: number;
+  pegResetAt?: Record<string, number>;
   fallbackGroupId?: string;
   limit: number;
   now: number;
   seedKey: string;
 }): string[] {
-  const { pegs, cards, reviewLogs, track, direction, targetResponseMs, fallbackGroupId, limit, now, seedKey } =
-    params;
+  const {
+    pegs,
+    cards,
+    reviewLogs,
+    track,
+    direction,
+    targetResponseMs,
+    pegResetAt,
+    fallbackGroupId,
+    limit,
+    now,
+    seedKey,
+  } = params;
 
   const weakOrSlow: string[] = [];
   const learnedOther: string[] = [];
@@ -102,7 +114,8 @@ function pickPrioritizedPegNums(params: {
       reviewLogs,
       targetResponseMs,
       now,
-      peg.flaggedWeak
+      peg.flaggedWeakTracks[track],
+      pegResetAt
     );
     if (m.status === 'weak' || m.status === 'slow') {
       weakOrSlow.push(peg.num);
@@ -181,11 +194,12 @@ export function generateDailyQuests(params: {
   reviewLogs: ReviewLogEvent[];
   settings: UserSettings;
   dailyQuests: Record<string, DailyQuestCompletion>;
+  pegResetAt?: Record<string, number>;
   now?: number;
 }): DailyQuestStage[] {
   const now = params.now ?? Date.now();
   const date = params.date ?? formatLocalDate(new Date(now));
-  const { track, pegs, cards, reviewLogs, settings, dailyQuests } = params;
+  const { track, pegs, cards, reviewLogs, settings, dailyQuests, pegResetAt } = params;
 
   const planDay = getCurrentPlanDay(settings.planStartDate, new Date(now));
   const todayPlan = PLAN_21_DAYS[planDay - 1] ?? PLAN_21_DAYS[0];
@@ -266,6 +280,7 @@ export function generateDailyQuests(params: {
       track,
       direction: newStageDir,
       targetResponseMs: settings.targetResponseMs,
+      pegResetAt,
       fallbackGroupId,
       limit: QUEST_STAGE_SIZE,
       now,
@@ -319,6 +334,7 @@ export function generateDailyQuests(params: {
         track,
         direction: 'forward',
         targetResponseMs: settings.targetResponseMs,
+        pegResetAt,
         fallbackGroupId,
         limit: QUEST_STAGE_SIZE,
         now,
@@ -379,6 +395,7 @@ export function generateDailyQuests(params: {
       track,
       direction: 'reverse',
       targetResponseMs: settings.targetResponseMs,
+      pegResetAt,
       fallbackGroupId,
       limit: QUEST_STAGE_SIZE,
       now,
@@ -407,6 +424,7 @@ export function generateDailyQuests(params: {
     track,
     direction: 'forward',
     targetResponseMs: settings.targetResponseMs,
+    pegResetAt,
     fallbackGroupId,
     limit: QUEST_STAGE_SIZE,
     now,
@@ -420,6 +438,7 @@ export function generateDailyQuests(params: {
     track,
     direction: 'reverse',
     targetResponseMs: settings.targetResponseMs,
+    pegResetAt,
     fallbackGroupId,
     limit: QUEST_STAGE_SIZE,
     now,

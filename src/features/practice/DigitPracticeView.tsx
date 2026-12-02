@@ -1,17 +1,27 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Eye, EyeOff, Flag, Play, RefreshCw, Sparkles, X } from 'lucide-react';
+import { MajorCodeBadge } from '../../components/MajorCodeBadge';
 import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
 import { useApp } from '../../context/AppContext';
 import type { DailyQuestStage } from '../../core/dailyQuests';
 import { chunkDigitsToPegs, generateRandomDigits, PI_DIGITS_100 } from '../../core/digitChunker';
+import { makeCardKey } from '../../core/fsrsEngine';
 import type { DailyQuestCompletion, Track } from '../../types/peg';
 
 type SourceType = 'random' | 'pi' | 'custom';
 type PracticePhase = 'setup' | 'memorize' | 'recall' | 'result';
 
+const TRACK_LABELS: Record<Track, string> = {
+  zh: '中文',
+  en: 'Major System',
+  both: '双语',
+};
+
 export const DigitPracticeView: React.FC = () => {
   const {
+    pegs,
     pegMap,
+    cards,
     settings,
     trainIntent,
     flagPegsWeak,
@@ -19,11 +29,13 @@ export const DigitPracticeView: React.FC = () => {
     completeDailyQuest,
     launchNextDailyQuest,
     setActiveTab,
+    setMobileTrainingActive,
   } = useApp();
 
   const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
   const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
   const [source, setSource] = useState<SourceType>('random');
+  const [onlyLearnedRandom, setOnlyLearnedRandom] = useState<boolean>(true);
   const [length, setLength] = useState<number>(12);
   const [customInput, setCustomInput] = useState<string>('13800138000');
   const [track, setTrack] = useState<Track>(settings.primaryTrack);
@@ -41,7 +53,23 @@ export const DigitPracticeView: React.FC = () => {
   const [recallMarks, setRecallMarks] = useState<boolean[]>([]);
   const handledNonceRef = useRef<number>(0);
 
+  const learnedTwoDigitNums = useMemo(() => {
+    return pegs
+      .filter((p) => p.num.length === 2)
+      .filter((p) => {
+        const f = cards[makeCardKey(p.num, track, 'forward')];
+        const r = cards[makeCardKey(p.num, track, 'reverse')];
+        return (f && f.reps > 0) || (r && r.reps > 0);
+      })
+      .map((p) => p.num);
+  }, [cards, pegs, track]);
+
   const chunks = useMemo(() => chunkDigitsToPegs(digits, pegMap), [digits, pegMap]);
+
+  useEffect(() => {
+    setMobileTrainingActive(phase === 'recall');
+    return () => setMobileTrainingActive(false);
+  }, [phase, setMobileTrainingActive]);
 
   const startQuestPractice = (stage: DailyQuestStage) => {
     const raw = stage.practiceDigits || generateRandomDigits(20);
@@ -76,7 +104,16 @@ export const DigitPracticeView: React.FC = () => {
     setQuestResult(null);
     let raw = '';
     if (source === 'random') {
-      raw = generateRandomDigits(length);
+      if (onlyLearnedRandom && learnedTwoDigitNums.length >= 2) {
+        const pairCount = Math.floor(length / 2);
+        const picked: string[] = [];
+        for (let i = 0; i < pairCount; i += 1) {
+          picked.push(learnedTwoDigitNums[Math.floor(Math.random() * learnedTwoDigitNums.length)]);
+        }
+        raw = picked.join('') + (length % 2 === 1 ? String(Math.floor(Math.random() * 10)) : '');
+      } else {
+        raw = generateRandomDigits(length);
+      }
     } else if (source === 'pi') {
       raw = PI_DIGITS_100.slice(0, length);
     } else {
@@ -165,18 +202,18 @@ export const DigitPracticeView: React.FC = () => {
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">辅助桩语言</label>
+            <label className="block text-xs font-semibold text-slate-500 mb-1.5">辅助桩体系</label>
             <div className="grid grid-cols-3 gap-1.5">
               {[
                 { id: 'zh', label: '中文' },
-                { id: 'en', label: '英文' },
+                { id: 'en', label: 'Major System' },
                 { id: 'both', label: '双语' },
               ].map((t) => (
                 <button
                   key={t.id}
                   type="button"
                   onClick={() => setTrack(t.id as Track)}
-                  className={`py-2 rounded-xl text-xs sm:text-sm font-semibold border transition cursor-pointer ${
+                  className={`py-2 px-1 rounded-xl text-xs sm:text-sm font-semibold border transition cursor-pointer ${
                     track === t.id
                       ? 'bg-indigo-600 text-white border-indigo-600'
                       : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
@@ -204,26 +241,44 @@ export const DigitPracticeView: React.FC = () => {
             />
           </div>
         ) : (
-          <div>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">
-              数字长度（位）
-            </label>
-            <div className="grid grid-cols-4 gap-2">
-              {(source === 'pi' ? [20, 40, 60, 100] : [8, 12, 20, 40]).map((len) => (
-                <button
-                  key={len}
-                  type="button"
-                  onClick={() => setLength(len)}
-                  className={`py-2.5 rounded-xl font-mono text-sm font-bold border transition cursor-pointer ${
-                    length === len
-                      ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {len} 位
-                </button>
-              ))}
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+                数字长度（位）
+              </label>
+              <div className="grid grid-cols-4 gap-2">
+                {(source === 'pi' ? [20, 40, 60, 100] : [8, 12, 20, 40]).map((len) => (
+                  <button
+                    key={len}
+                    type="button"
+                    onClick={() => setLength(len)}
+                    className={`py-2.5 rounded-xl font-mono text-sm font-bold border transition cursor-pointer ${
+                      length === len
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {len} 位
+                  </button>
+                ))}
+              </div>
             </div>
+
+            {source === 'random' && (
+              <label className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5 text-xs cursor-pointer">
+                <span>
+                  仅从已学两位数字桩中随机出题（当前【{TRACK_LABELS[track]}】已学{' '}
+                  <strong>{learnedTwoDigitNums.length}</strong> / 100 个两位桩）
+                </span>
+                <input
+                  type="checkbox"
+                  checked={onlyLearnedRandom && learnedTwoDigitNums.length >= 2}
+                  disabled={learnedTwoDigitNums.length < 2}
+                  onChange={(e) => setOnlyLearnedRandom(e.target.checked)}
+                  className="w-4 h-4 accent-indigo-600 shrink-0"
+                />
+              </label>
+            )}
           </div>
         )}
 
@@ -278,12 +333,25 @@ export const DigitPracticeView: React.FC = () => {
                 </span>
               </div>
               {showPegHints && c.peg && (
-                <div className="text-xs font-medium text-slate-700 dark:text-slate-200 min-h-[1.25rem]">
-                  {track === 'zh'
-                    ? c.peg.zhWord
-                    : track === 'en'
-                      ? `${c.peg.enWord} (${c.peg.enMeaning})`
-                      : `${c.peg.zhWord} / ${c.peg.enWord}`}
+                <div className="text-xs font-medium min-h-[1.25rem]">
+                  {track === 'zh' ? (
+                    <span className="text-slate-800 dark:text-slate-100 font-semibold">
+                      {c.peg.zhWord}
+                    </span>
+                  ) : track === 'en' ? (
+                    <span className="text-indigo-700 dark:text-indigo-300 font-semibold">
+                      {c.peg.enWord} ({c.peg.enMeaning})
+                    </span>
+                  ) : (
+                    <div className="flex flex-wrap gap-1">
+                      <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 font-semibold">
+                        {c.peg.zhWord}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 font-semibold">
+                        {c.peg.enWord}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
               <input
@@ -386,13 +454,38 @@ export const DigitPracticeView: React.FC = () => {
               </span>
             )}
             {chunkRevealed ? (
-              <div className="space-y-2">
+              <div className="w-full max-w-md space-y-3">
                 <div className="font-mono text-6xl font-extrabold text-indigo-600 dark:text-indigo-400">
                   {current.num}
                 </div>
-                {current.peg && (
-                  <div className="text-lg font-semibold">
-                    {current.peg.zhWord} · {current.peg.enWord} ({current.peg.enMeaning})
+                {current.peg && track === 'zh' && (
+                  <div className="text-xl font-bold text-slate-900 dark:text-white">
+                    {current.peg.zhWord}
+                  </div>
+                )}
+                {current.peg && track === 'en' && (
+                  <MajorCodeBadge
+                    peg={current.peg}
+                    ttsRate={settings.ttsRate}
+                    ttsVoiceName={settings.ttsVoiceName}
+                    size="sm"
+                  />
+                )}
+                {current.peg && track === 'both' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/40 px-3 py-2">
+                      <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300">中文桩</div>
+                      <div className="text-lg font-bold">{current.peg.zhWord}</div>
+                    </div>
+                    <div className="rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 px-3 py-2 flex flex-col items-center">
+                      <div className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300">Major System</div>
+                      <MajorCodeBadge
+                        peg={current.peg}
+                        ttsRate={settings.ttsRate}
+                        ttsVoiceName={settings.ttsVoiceName}
+                        size="sm"
+                      />
+                    </div>
                   </div>
                 )}
               </div>
@@ -404,32 +497,34 @@ export const DigitPracticeView: React.FC = () => {
           </div>
         )}
 
-        {!chunkRevealed ? (
-          <button
-            type="button"
-            onClick={() => setChunkRevealed(true)}
-            className="w-full py-4 rounded-2xl bg-indigo-600 text-white font-bold"
-          >
-            揭晓本段数字核对
-          </button>
-        ) : (
-          <div className="grid grid-cols-2 gap-3">
+        <div className="pb-[calc(1rem+env(safe-area-inset-bottom,0px))] md:pb-0">
+          {!chunkRevealed ? (
             <button
               type="button"
-              onClick={() => markRecall(false)}
-              className="flex items-center justify-center gap-2 py-4 rounded-2xl bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-900 font-bold cursor-pointer"
+              onClick={() => setChunkRevealed(true)}
+              className="w-full py-4 rounded-2xl bg-indigo-600 text-white font-bold cursor-pointer"
             >
-              <X className="w-5 h-5" /> 没想起来
+              揭晓本段数字核对
             </button>
-            <button
-              type="button"
-              onClick={() => markRecall(true)}
-              className="flex items-center justify-center gap-2 py-4 rounded-2xl bg-emerald-600 text-white font-bold hover:bg-emerald-700 cursor-pointer"
-            >
-              <Check className="w-5 h-5" /> 回忆正确
-            </button>
-          </div>
-        )}
+          ) : (
+            <div className="grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => markRecall(false)}
+                className="flex items-center justify-center gap-2 py-4 rounded-2xl bg-rose-50 text-rose-700 border-2 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-900 font-bold cursor-pointer"
+              >
+                <X className="w-5 h-5" /> 错 · 没想起
+              </button>
+              <button
+                type="button"
+                onClick={() => markRecall(true)}
+                className="flex items-center justify-center gap-2 py-4 rounded-2xl bg-emerald-600 text-white font-bold hover:bg-emerald-700 cursor-pointer"
+              >
+                <Check className="w-5 h-5" /> 对 · 回忆正确
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -461,7 +556,7 @@ export const DigitPracticeView: React.FC = () => {
             盲测完成：{accuracy}% 正确（{correctChunks}/{chunks.length} 段）
           </h3>
           <p className="text-xs text-slate-500 mt-1">
-            共 {digits.length} 位数字 · 编故事记忆耗时 {memorizeElapsedSec} 秒
+            共 {digits.length} 位数字 · 编故事记忆耗时 {memorizeElapsedSec} 秒 · {TRACK_LABELS[track]}
           </p>
         </div>
 
@@ -476,7 +571,15 @@ export const DigitPracticeView: React.FC = () => {
               }`}
             >
               {c.num}
-              {c.peg && <span className="ml-1 font-sans font-normal opacity-80">{c.peg.zhWord}</span>}
+              {c.peg && (
+                <span className="ml-1 font-sans font-normal opacity-80">
+                  {track === 'en'
+                    ? c.peg.enWord
+                    : track === 'both'
+                      ? `${c.peg.zhWord}/${c.peg.enWord}`
+                      : c.peg.zhWord}
+                </span>
+              )}
             </div>
           ))}
         </div>
@@ -485,10 +588,10 @@ export const DigitPracticeView: React.FC = () => {
           {missedChunks.length > 0 && (
             <button
               type="button"
-              onClick={() => flagPegsWeak(missedChunks.map((c) => c.num))}
+              onClick={() => flagPegsWeak(missedChunks.map((c) => c.num), track)}
               className="inline-flex items-center gap-1.5 px-4 py-3 rounded-2xl bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 cursor-pointer"
             >
-              <Flag className="w-4 h-4" /> 把 {missedChunks.length} 个卡壳桩加入弱桩
+              <Flag className="w-4 h-4" /> 把 {missedChunks.length} 个卡壳桩标为【{TRACK_LABELS[track]}】弱桩
             </button>
           )}
           <button

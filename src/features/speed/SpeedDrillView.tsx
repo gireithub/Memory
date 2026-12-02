@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Flame, Play, RotateCcw, Trophy, X, Zap } from 'lucide-react';
-import { MajorCodeBadge } from '../../components/MajorCodeBadge';
+import { PegFrontFace, PegRevealFace } from '../../components/PegCardFaces';
 import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestStageChrome';
 import { useApp } from '../../context/AppContext';
 import type { DailyQuestStage } from '../../core/dailyQuests';
@@ -15,17 +15,29 @@ import type {
   Track,
 } from '../../types/peg';
 
+interface SpeedDeckItem {
+  peg: MergedPeg;
+  isRetry?: boolean;
+}
+
 interface SpeedResultItem {
   peg: MergedPeg;
   responseMs: number;
   passed: boolean;
 }
 
+const TRACK_LABELS: Record<Track, string> = {
+  zh: '中文',
+  en: 'Major System',
+  both: '双语',
+};
+
 export const SpeedDrillView: React.FC = () => {
   const {
     pegs,
     cards,
     reviewLogs,
+    pegResetAt,
     settings,
     trainIntent,
     recordReview,
@@ -33,44 +45,98 @@ export const SpeedDrillView: React.FC = () => {
     completeDailyQuest,
     launchNextDailyQuest,
     setActiveTab,
+    setMobileTrainingActive,
   } = useApp();
 
   const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
   const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
   const [track, setTrack] = useState<Track>(settings.primaryTrack);
   const [direction, setDirection] = useState<Direction>('forward');
-  const [pool, setPool] = useState<string>('all'); // 'all' | 'weak' | groupId
+  const [pool, setPool] = useState<string>('learned'); // 'learned' | 'unseen' | 'weak' | 'all' | groupId
   const [count, setCount] = useState<number>(30);
   const [phase, setPhase] = useState<'setup' | 'running' | 'summary'>('setup');
 
-  const [deck, setDeck] = useState<MergedPeg[]>([]);
+  const [deck, setDeck] = useState<SpeedDeckItem[]>([]);
+  const [initialDeckPegs, setInitialDeckPegs] = useState<MergedPeg[]>([]);
   const [idx, setIdx] = useState(0);
   const [revealed, setRevealed] = useState(false);
   const [responseMs, setResponseMs] = useState(0);
   const [liveMs, setLiveMs] = useState(0);
-  const [results, setResults] = useState<SpeedResultItem[]>([]);
+  const [firstAttemptResults, setFirstAttemptResults] = useState<SpeedResultItem[]>([]);
+  const [retryCount, setRetryCount] = useState(0);
+  const [requeueHint, setRequeueHint] = useState<string | null>(null);
 
   const shownAtRef = useRef<number>(performance.now());
   const handledNonceRef = useRef<number>(0);
   const isMistakeRetryRef = useRef<boolean>(false);
+  const submittingRef = useRef<boolean>(false);
+
+  const poolStats = useMemo(() => {
+    const now = Date.now();
+    const learned: MergedPeg[] = [];
+    const unseen: MergedPeg[] = [];
+    const weak: MergedPeg[] = [];
+    const groupLearned: Record<string, number> = {};
+
+    for (const p of pegs) {
+      const m = computePegMastery(
+        p.num,
+        track,
+        direction,
+        cards,
+        reviewLogs,
+        settings.targetResponseMs,
+        now,
+        p.flaggedWeakTracks[track],
+        pegResetAt
+      );
+      if (m.reps > 0) {
+        learned.push(p);
+        groupLearned[p.group] = (groupLearned[p.group] ?? 0) + 1;
+      } else {
+        unseen.push(p);
+      }
+      if (m.status === 'weak' || m.status === 'slow') {
+        weak.push(p);
+      }
+    }
+    return { learned, unseen, weak, groupLearned };
+  }, [cards, direction, pegResetAt, pegs, reviewLogs, settings.targetResponseMs, track]);
+
+  // If user has 0 learned pegs in this track on setup, fall back gracefully to 'all'
+  useEffect(() => {
+    if (phase === 'setup' && pool === 'learned' && poolStats.learned.length === 0) {
+      setPool('all');
+    }
+  }, [phase, pool, poolStats.learned.length]);
 
   const startRound = useCallback(
     (items: MergedPeg[], nextTrack = track, nextDir = direction) => {
       if (items.length === 0) return;
       const shuffled = [...items].sort(() => Math.random() - 0.5);
+      submittingRef.current = false;
       setTrack(nextTrack);
       setDirection(nextDir);
-      setDeck(shuffled);
+      setInitialDeckPegs(shuffled);
+      setDeck(shuffled.map((peg) => ({ peg })));
       setIdx(0);
       setRevealed(false);
-      setResults([]);
+      setFirstAttemptResults([]);
+      setRetryCount(0);
+      setRequeueHint(null);
       setPhase('running');
       shownAtRef.current = performance.now();
     },
     [direction, track]
   );
 
-  // Support deep launch from Daily Quests or Heatmap "专项轰炸红橙慢桩"
+  // Hide bottom tab bar on mobile during active speed drill
+  useEffect(() => {
+    setMobileTrainingActive(phase === 'running');
+    return () => setMobileTrainingActive(false);
+  }, [phase, setMobileTrainingActive]);
+
+  // Support deep launch from Daily Quests / Dashboard / Heatmap / History
   useEffect(() => {
     if (trainIntent.subTab !== 'speed' || trainIntent.nonce === handledNonceRef.current) return;
     handledNonceRef.current = trainIntent.nonce;
@@ -99,33 +165,22 @@ export const SpeedDrillView: React.FC = () => {
       if (selected.length > 0) {
         startRound(selected, t, d);
       }
-    } else if (trainIntent.groupId === 'weak') {
-      setPool('weak');
+    } else if (trainIntent.groupId) {
+      setPool(trainIntent.groupId);
+      setPhase('setup');
     }
   }, [direction, pegs, startRound, track, trainIntent]);
 
   const candidatePegs = useMemo(() => {
     if (pool === 'all') return pegs;
-    if (pool === 'weak') {
-      const now = Date.now();
-      return pegs.filter((p) => {
-        const m = computePegMastery(
-          p.num,
-          track,
-          direction,
-          cards,
-          reviewLogs,
-          settings.targetResponseMs,
-          now,
-          p.flaggedWeak
-        );
-        return m.status === 'weak' || m.status === 'slow';
-      });
-    }
+    if (pool === 'learned') return poolStats.learned;
+    if (pool === 'unseen') return poolStats.unseen;
+    if (pool === 'weak') return poolStats.weak;
     return pegs.filter((p) => p.group === pool);
-  }, [cards, direction, pegs, pool, reviewLogs, settings.targetResponseMs, track]);
+  }, [pegs, pool, poolStats.learned, poolStats.unseen, poolStats.weak]);
 
-  const current = deck[idx];
+  const currentItem = deck[idx];
+  const current = currentItem?.peg;
 
   useEffect(() => {
     if (phase !== 'running' || revealed || !current) return;
@@ -142,6 +197,7 @@ export const SpeedDrillView: React.FC = () => {
     const ms = Math.max(50, Math.round(performance.now() - shownAtRef.current));
     setResponseMs(ms);
     setRevealed(true);
+    setRequeueHint(null);
     if (settings.ttsAutoPlay && (track === 'en' || track === 'both')) {
       speakEnglishWord(current.enWord, { rate: settings.ttsRate, voiceName: settings.ttsVoiceName });
     }
@@ -149,43 +205,77 @@ export const SpeedDrillView: React.FC = () => {
 
   const handleJudge = useCallback(
     async (passed: boolean) => {
-      if (phase !== 'running' || !revealed || !current) return;
-      const target = settings.targetResponseMs;
-      let rating: RatingLevel = 1;
-      if (passed) {
-        rating = responseMs <= target ? 4 : responseMs <= target * 2 ? 3 : 2;
-      }
-
-      await recordReview({
-        num: current.num,
-        track,
-        direction,
-        rating,
-        responseMs,
-        mode: 'speed',
-      });
-
-      const nextResults = [...results, { peg: current, responseMs, passed }];
-      setResults(nextResults);
-
-      if (idx + 1 >= deck.length) {
-        setPhase('summary');
-        if (activeQuest) {
-          const passedCount = nextResults.filter((r) => r.passed).length;
-          const medianMs = computeMedian(nextResults.map((r) => r.responseMs));
-          void completeDailyQuest(activeQuest, {
-            totalItems: nextResults.length,
-            correctItems: passedCount,
-            medianMs,
-            isMistakeRetry: isMistakeRetryRef.current,
-          }).then((res) => setQuestResult(res));
+      if (phase !== 'running' || !revealed || !currentItem || submittingRef.current) return;
+      submittingRef.current = true;
+      try {
+        const peg = currentItem.peg;
+        const target = settings.targetResponseMs;
+        let rating: RatingLevel = 1;
+        if (passed) {
+          rating = responseMs <= target ? 4 : responseMs <= target * 2 ? 3 : 2;
         }
-      } else {
-        setIdx((i) => i + 1);
-        setRevealed(false);
+
+        await recordReview({
+          num: peg.num,
+          track,
+          direction,
+          rating,
+          responseMs,
+          mode: 'speed',
+        });
+
+        let nextFirstResults = firstAttemptResults;
+        if (!currentItem.isRetry) {
+          nextFirstResults = [...firstAttemptResults, { peg, responseMs, passed }];
+          setFirstAttemptResults(nextFirstResults);
+        }
+
+        let nextDeckLen = deck.length;
+        if (!passed) {
+          // Append missed card to the end of the training queue
+          nextDeckLen = deck.length + 1;
+          setDeck((prev) => [...prev, { peg, isRetry: true }]);
+          setRetryCount((n) => n + 1);
+          setRequeueHint(`数字 ${peg.num} 已加入队尾重练`);
+        } else {
+          setRequeueHint(null);
+        }
+
+        if (idx + 1 >= nextDeckLen) {
+          setPhase('summary');
+          if (activeQuest) {
+            const passedCount = nextFirstResults.filter((r) => r.passed).length;
+            const medianMs = computeMedian(nextFirstResults.map((r) => r.responseMs));
+            void completeDailyQuest(activeQuest, {
+              totalItems: nextFirstResults.length,
+              correctItems: passedCount,
+              medianMs,
+              isMistakeRetry: isMistakeRetryRef.current,
+            }).then((res) => setQuestResult(res));
+          }
+        } else {
+          setIdx((i) => i + 1);
+          setRevealed(false);
+        }
+      } finally {
+        submittingRef.current = false;
       }
     },
-    [activeQuest, completeDailyQuest, current, deck.length, direction, idx, phase, recordReview, responseMs, results, revealed, settings.targetResponseMs, track]
+    [
+      activeQuest,
+      completeDailyQuest,
+      currentItem,
+      deck.length,
+      direction,
+      firstAttemptResults,
+      idx,
+      phase,
+      recordReview,
+      responseMs,
+      revealed,
+      settings.targetResponseMs,
+      track,
+    ]
   );
 
   useEffect(() => {
@@ -194,13 +284,13 @@ export const SpeedDrillView: React.FC = () => {
       if (e.code === 'Space') {
         e.preventDefault();
         if (!revealed) handleReveal();
-        else handleJudge(true);
+        else void handleJudge(true);
       } else if (revealed && (e.key === '1' || e.key === 'ArrowLeft' || e.key === 'x' || e.key === 'X')) {
         e.preventDefault();
-        handleJudge(false);
+        void handleJudge(false);
       } else if (revealed && (e.key === '2' || e.key === 'ArrowRight')) {
         e.preventDefault();
-        handleJudge(true);
+        void handleJudge(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -208,39 +298,51 @@ export const SpeedDrillView: React.FC = () => {
   }, [handleJudge, handleReveal, phase, revealed]);
 
   const summaryStats = useMemo(() => {
-    if (results.length === 0) return null;
-    const times = results.map((r) => r.responseMs).sort((a, b) => a - b);
+    if (firstAttemptResults.length === 0) return null;
+    const times = firstAttemptResults.map((r) => r.responseMs).sort((a, b) => a - b);
     const median = computeMedian(times) ?? 0;
     const p90 = times[Math.min(times.length - 1, Math.floor(times.length * 0.9))];
-    const passedCount = results.filter((r) => r.passed).length;
-    const reflexCount = results.filter((r) => r.passed && r.responseMs <= settings.targetResponseMs).length;
-    const slowest = [...results]
+    const passedCount = firstAttemptResults.filter((r) => r.passed).length;
+    const reflexCount = firstAttemptResults.filter(
+      (r) => r.passed && r.responseMs <= settings.targetResponseMs
+    ).length;
+    const slowest = [...firstAttemptResults]
       .sort((a, b) => (a.passed === b.passed ? b.responseMs - a.responseMs : a.passed ? 1 : -1))
       .slice(0, 10);
     return {
       median,
       p90,
-      passRate: Math.round((passedCount / results.length) * 100),
-      reflexRate: Math.round((reflexCount / results.length) * 100),
+      passRate: Math.round((passedCount / firstAttemptResults.length) * 100),
+      reflexRate: Math.round((reflexCount / firstAttemptResults.length) * 100),
       slowest,
-      missedNums: results.filter((r) => !r.passed).map((r) => r.peg.num),
+      missedNums: firstAttemptResults.filter((r) => !r.passed).map((r) => r.peg.num),
     };
-  }, [results, settings.targetResponseMs]);
+  }, [firstAttemptResults, settings.targetResponseMs]);
 
   if (phase === 'setup') {
     const effectiveCount = Math.min(count, candidatePegs.length);
     return (
       <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-5">
-        <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-2xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center">
-            <Zap className="w-6 h-6" />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+              <Zap className="w-6 h-6" />
+            </div>
+            <div>
+              <h3 className="text-lg font-bold">条件反射竞速</h3>
+              <p className="text-xs text-slate-500">
+                目标：在 {(settings.targetResponseMs / 1000).toFixed(1)}s 内大脑自动弹出画面，错题自动加入队尾重练
+              </p>
+            </div>
           </div>
-          <div>
-            <h3 className="text-lg font-bold">条件反射竞速</h3>
-            <p className="text-xs text-slate-500">
-              目标：在 {(settings.targetResponseMs / 1000).toFixed(1)}s 内大脑自动弹出画面，揪出卡顿慢桩
-            </p>
-          </div>
+
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
+            <span>已学 {poolStats.learned.length}/110</span>
+            <span className="text-slate-300 dark:text-slate-600">·</span>
+            <span className="text-indigo-600 dark:text-indigo-400 font-semibold">
+              未学 {poolStats.unseen.length}
+            </span>
+          </span>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -249,14 +351,14 @@ export const SpeedDrillView: React.FC = () => {
             <div className="grid grid-cols-3 gap-1.5">
               {[
                 { id: 'zh', label: '中文' },
-                { id: 'en', label: '英文' },
+                { id: 'en', label: 'Major System' },
                 { id: 'both', label: '双语' },
               ].map((t) => (
                 <button
                   key={t.id}
                   type="button"
                   onClick={() => setTrack(t.id as Track)}
-                  className={`py-2 rounded-xl text-sm font-semibold border transition cursor-pointer ${
+                  className={`py-2 px-1 rounded-xl text-xs sm:text-sm font-semibold border transition cursor-pointer ${
                     track === t.id
                       ? 'bg-indigo-600 text-white border-indigo-600'
                       : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
@@ -292,19 +394,29 @@ export const SpeedDrillView: React.FC = () => {
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">抽题池</label>
+            <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+              抽题池（按【{TRACK_LABELS[track]}】区分已学 / 未学）
+            </label>
             <select
               value={pool}
               onChange={(e) => setPool(e.target.value)}
               className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2.5 text-sm font-medium"
             >
+              <option value="learned">仅已学桩（{poolStats.learned.length} 个）</option>
+              <option value="unseen">仅未学新桩（{poolStats.unseen.length} 个）</option>
+              <option value="weak">
+                仅【{TRACK_LABELS[track]}】红/橙慢桩与弱桩（{poolStats.weak.length} 个）
+              </option>
               <option value="all">全部 110 桩</option>
-              <option value="weak">仅红/橙慢桩与弱桩（当前匹配 {pool === 'weak' ? candidatePegs.length : '动态'} 个）</option>
-              {PEG_GROUPS.map((g) => (
-                <option key={g.id} value={g.id}>
-                  分组：{g.label}（10 桩）
-                </option>
-              ))}
+              {PEG_GROUPS.map((g) => {
+                const gCount = poolStats.groupLearned[g.id] ?? 0;
+                const tag = gCount >= 10 ? '✓ 已学完' : gCount === 0 ? '未学' : `已学 ${gCount}/10`;
+                return (
+                  <option key={g.id} value={g.id}>
+                    分组：{g.label}（{tag}）
+                  </option>
+                );
+              })}
             </select>
           </div>
 
@@ -339,14 +451,18 @@ export const SpeedDrillView: React.FC = () => {
           className="w-full flex items-center justify-center gap-2 py-4 rounded-2xl bg-indigo-600 text-white font-bold text-base hover:bg-indigo-700 disabled:opacity-40 transition cursor-pointer"
         >
           <Play className="w-5 h-5" />
-          {effectiveCount === 0 ? '当前范围没有可刷的慢桩（太棒了！）' : `开始竞速（${effectiveCount} 题）`}
+          {effectiveCount === 0
+            ? pool === 'weak'
+              ? '当前体系没有可刷的慢桩（太棒了！）'
+              : '当前抽题池为空，请切换其他范围'
+            : `开始竞速（${effectiveCount} 题）`}
         </button>
       </div>
     );
   }
 
   if (phase === 'summary' && summaryStats) {
-    const failedPegs = results.filter((r) => !r.passed).map((r) => r.peg);
+    const failedPegs = firstAttemptResults.filter((r) => !r.passed).map((r) => r.peg);
     return (
       <div className="space-y-4">
         {activeQuest && (
@@ -384,8 +500,11 @@ export const SpeedDrillView: React.FC = () => {
                 <Trophy className="w-6 h-6" />
               </div>
               <div>
-                <h3 className="text-lg font-bold">竞速体检报告</h3>
-                <p className="text-xs text-slate-500">共完成 {results.length} 桩 · 已自动写入热力图</p>
+                <h3 className="text-lg font-bold">竞速体检报告（{TRACK_LABELS[track]}）</h3>
+                <p className="text-xs text-slate-500">
+                  共完成 {firstAttemptResults.length} 桩
+                  {retryCount > 0 ? `（含 ${retryCount} 次队尾重练全部过关）` : ''} · 已自动写入热力图
+                </p>
               </div>
             </div>
             <button
@@ -417,7 +536,7 @@ export const SpeedDrillView: React.FC = () => {
               </div>
             </div>
             <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3.5 text-center">
-              <div className="text-xs text-slate-500">正确率</div>
+              <div className="text-xs text-slate-500">首答正确率</div>
               <div className="text-2xl font-mono font-extrabold mt-1 text-indigo-600 dark:text-indigo-400 tabular-nums">
                 {summaryStats.passRate}%
               </div>
@@ -434,17 +553,17 @@ export const SpeedDrillView: React.FC = () => {
 
           {/* Slowest Top 10 */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between flex-wrap gap-2">
               <h4 className="text-sm font-bold flex items-center gap-1.5">
                 <Flame className="w-4 h-4 text-rose-500" /> 本轮最慢 / 卡壳 Top {summaryStats.slowest.length}
               </h4>
               {summaryStats.missedNums.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => flagPegsWeak(summaryStats.missedNums)}
+                  onClick={() => flagPegsWeak(summaryStats.missedNums, track)}
                   className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
                 >
-                  把 {summaryStats.missedNums.length} 个卡壳桩标为弱桩
+                  把 {summaryStats.missedNums.length} 个卡壳桩标为【{TRACK_LABELS[track]}】弱桩
                 </button>
               )}
             </div>
@@ -460,13 +579,17 @@ export const SpeedDrillView: React.FC = () => {
                       {item.peg.num}
                     </span>
                     <span className="font-medium truncate">
-                      {track === 'en' ? `${item.peg.enWord} (${item.peg.enMeaning})` : item.peg.zhWord}
+                      {track === 'en'
+                        ? `${item.peg.enWord} (${item.peg.enMeaning})`
+                        : track === 'both'
+                          ? `${item.peg.zhWord} / ${item.peg.enWord}`
+                          : item.peg.zhWord}
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     {!item.passed && (
                       <span className="px-2 py-0.5 rounded-md text-xs bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300">
-                        卡壳
+                        首答卡壳
                       </span>
                     )}
                     <span className="font-mono text-xs font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
@@ -488,7 +611,7 @@ export const SpeedDrillView: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => startRound(deck)}
+              onClick={() => startRound(initialDeckPegs)}
               className="inline-flex items-center justify-center gap-1.5 px-5 py-3.5 rounded-2xl bg-slate-100 dark:bg-slate-800 font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
             >
               <RotateCcw className="w-4 h-4" /> 再刷同批
@@ -509,9 +632,16 @@ export const SpeedDrillView: React.FC = () => {
         <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
       )}
       <div className="flex items-center justify-between text-xs text-slate-500 px-1">
-        <span className="font-semibold tabular-nums">
-          竞速 {idx + 1} / {deck.length}
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="font-semibold tabular-nums">
+            竞速 {idx + 1} / {deck.length}
+          </span>
+          {retryCount > 0 && (
+            <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-300 text-[11px] font-semibold">
+              队尾重练 +{retryCount}
+            </span>
+          )}
+        </div>
         <span
           className={`font-mono text-sm font-bold tabular-nums ${
             overTarget ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'
@@ -528,80 +658,88 @@ export const SpeedDrillView: React.FC = () => {
         />
       </div>
 
-      {current && (
+      {requeueHint && (
+        <div className="text-center text-xs font-semibold text-rose-600 dark:text-rose-400">
+          ↩ {requeueHint}
+        </div>
+      )}
+
+      {current && currentItem && (
         <div
           onClick={() => !revealed && handleReveal()}
-          className="min-h-[320px] sm:min-h-[360px] rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none"
+          className="relative min-h-[260px] sm:min-h-[340px] rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-5 sm:p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none"
         >
-          {direction === 'forward' ? (
-            <div className="font-mono text-8xl font-extrabold tracking-tight tabular-nums">
-              {current.num}
-            </div>
-          ) : (
-            <div className="text-4xl font-bold">
-              {track === 'en' ? current.enWord : current.zhWord}
-            </div>
+          {currentItem.isRetry && (
+            <span className="absolute top-4 left-4 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+              错题重练
+            </span>
           )}
+
+          <PegFrontFace
+            peg={current}
+            track={track}
+            direction={direction}
+            revealed={revealed}
+            ttsRate={settings.ttsRate}
+            ttsVoiceName={settings.ttsVoiceName}
+          />
 
           {revealed && (
-            <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800 w-full max-w-md space-y-3">
-              {direction === 'reverse' && (
-                <div className="font-mono text-5xl font-extrabold text-indigo-600 dark:text-indigo-400">
-                  {current.num}
-                </div>
-              )}
-              {(track === 'zh' || track === 'both') && direction === 'forward' && (
-                <div className="text-3xl font-bold">
-                  {current.zhWord}
-                  {current.zhHint && (
-                    <span className="ml-2 text-xs font-normal text-amber-600 dark:text-amber-400">
-                      ({current.zhHint})
-                    </span>
-                  )}
-                </div>
-              )}
-              {(track === 'en' || track === 'both') && (
-                <MajorCodeBadge
-                  peg={current}
-                  ttsRate={settings.ttsRate}
-                  ttsVoiceName={settings.ttsVoiceName}
-                  size="sm"
-                />
-              )}
-              {current.personalNote && (
-                <p className="text-xs text-indigo-600 dark:text-indigo-300">💡 {current.personalNote}</p>
-              )}
-            </div>
+            <PegRevealFace
+              peg={current}
+              track={track}
+              direction={direction}
+              ttsRate={settings.ttsRate}
+              ttsVoiceName={settings.ttsVoiceName}
+              showMedia={false}
+            />
           )}
         </div>
       )}
 
-      {!revealed ? (
-        <button
-          type="button"
-          onClick={handleReveal}
-          className="w-full py-4 rounded-2xl bg-indigo-600 text-white font-bold text-base hover:bg-indigo-700 cursor-pointer"
-        >
-          秒停计时并翻面 <span className="hidden sm:inline text-xs opacity-75">[Space]</span>
-        </button>
-      ) : (
-        <div className="grid grid-cols-2 gap-3">
+      <div className="pb-[calc(1rem+env(safe-area-inset-bottom,0px))] md:pb-0">
+        {!revealed ? (
           <button
             type="button"
-            onClick={() => handleJudge(false)}
-            className="flex items-center justify-center gap-2 py-4 rounded-2xl bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-900 font-bold cursor-pointer"
+            onClick={handleReveal}
+            className="w-full py-4 rounded-2xl bg-indigo-600 text-white font-bold text-base hover:bg-indigo-700 active:scale-[0.99] transition cursor-pointer"
           >
-            <X className="w-5 h-5" /> 卡壳/想错 <span className="hidden sm:inline text-xs opacity-70">[1]</span>
+            秒停计时并翻面 <span className="hidden sm:inline text-xs opacity-75">[Space]</span>
           </button>
-          <button
-            type="button"
-            onClick={() => handleJudge(true)}
-            className="flex items-center justify-center gap-2 py-4 rounded-2xl bg-emerald-600 text-white font-bold hover:bg-emerald-700 cursor-pointer"
-          >
-            <Check className="w-5 h-5" /> 过关 <span className="hidden sm:inline text-xs opacity-80">[Space]</span>
-          </button>
-        </div>
-      )}
+        ) : (
+          <div className="grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => void handleJudge(false)}
+              className="flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-rose-50 text-rose-700 border-2 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-900 font-bold active:scale-[0.98] transition cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5 text-base">
+                <X className="w-5 h-5" /> 错 · 卡壳
+                <span className="hidden sm:inline text-xs font-normal opacity-70">[1]</span>
+              </span>
+              <span className="text-[11px] font-medium opacity-75 mt-0.5">加入队尾重练</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleJudge(true)}
+              className="flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-emerald-600 text-white border-2 border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition cursor-pointer shadow-xs"
+            >
+              <span className="inline-flex items-center gap-1.5 text-base">
+                <Check className="w-5 h-5" /> 对 · 过关
+                <span className="hidden sm:inline text-xs font-normal opacity-80">[Space]</span>
+              </span>
+              <span className="text-[11px] font-medium text-emerald-100 mt-0.5 tabular-nums">
+                {(responseMs / 1000).toFixed(2)}s{' '}
+                {responseMs <= settings.targetResponseMs
+                  ? '秒出'
+                  : responseMs <= settings.targetResponseMs * 2
+                    ? '想起'
+                    : '卡顿'}
+              </span>
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

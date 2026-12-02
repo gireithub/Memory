@@ -25,6 +25,7 @@ function makeSynthetic110Pegs(): MergedPeg[] {
       enCode: 's',
       personalNote: '',
       flaggedWeak: false,
+      flaggedWeakTracks: { zh: false, en: false, both: false },
       isModifiedFromSource: false,
     });
   }
@@ -41,6 +42,7 @@ function makeSynthetic110Pegs(): MergedPeg[] {
       enCode: 's-s',
       personalNote: '',
       flaggedWeak: false,
+      flaggedWeakTracks: { zh: false, en: false, both: false },
       isModifiedFromSource: false,
     });
   }
@@ -174,5 +176,41 @@ describe('dailyQuests generator', () => {
     expect(computeQuestStars(90, 3000, 1500)).toBe(2);
     expect(computeQuestStars(75, null, 1500)).toBe(2);
     expect(computeQuestStars(50, null, 1500)).toBe(1);
+  });
+
+  it('isolates per-track weak flags between zh, en, and both in daily quests', () => {
+    const flaggedPegs = pegs.map((p) =>
+      p.num === '99'
+        ? { ...p, flaggedWeak: true, flaggedWeakTracks: { zh: true, en: false, both: false } }
+        : p
+    );
+    const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01' };
+    const now = new Date(2026, 11, 1, 9, 0, 0).getTime();
+
+    const zhStages = generateDailyQuests({
+      date: '2026-12-01',
+      track: 'zh',
+      pegs: flaggedPegs,
+      cards: {},
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+    const enStages = generateDailyQuests({
+      date: '2026-12-01',
+      track: 'en',
+      pegs: flaggedPegs,
+      cards: {},
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+
+    const zhSpeedFwd = zhStages.find((s) => s.id === 'speed-forward');
+    const enSpeedFwd = enStages.find((s) => s.id === 'speed-forward');
+    expect(zhSpeedFwd?.targetNums).toContain('99');
+    expect(enSpeedFwd?.targetNums).not.toContain('99');
   });
 });

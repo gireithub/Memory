@@ -13,6 +13,7 @@ const WARMUP_MODE_LABELS: Record<WarmupSubMode, string> = {
 };
 
 interface WarmupCard {
+  id: string;
   kind: WarmupSubMode;
   prompt: string;
   promptTokens?: readonly string[];
@@ -22,6 +23,7 @@ interface WarmupCard {
   answerExtraNote?: string;
   pairBreakdown?: readonly { sound: string; digit: string }[];
   tip: string;
+  isRetry?: boolean;
 }
 
 function buildWarmupDeck(mode: WarmupSubMode, limit?: number): WarmupCard[] {
@@ -29,6 +31,7 @@ function buildWarmupDeck(mode: WarmupSubMode, limit?: number): WarmupCard[] {
   if (mode === 'digit-to-sound') {
     for (const r of MAJOR_SYSTEM_RULES) {
       cards.push({
+        id: `d2s-${r.digit}`,
         kind: 'digit-to-sound',
         prompt: r.digit,
         promptSub: '想出对应 Major System 辅音发音',
@@ -39,10 +42,10 @@ function buildWarmupDeck(mode: WarmupSubMode, limit?: number): WarmupCard[] {
     }
   } else if (mode === 'sound-to-digit') {
     if (limit === 10) {
-      // Pick 1 random representative consonant per digit 0..9 for balanced 10-question stage
       for (const r of MAJOR_SYSTEM_RULES) {
         const s = r.sounds[Math.floor(Math.random() * r.sounds.length)];
         cards.push({
+          id: `s2d-${r.digit}-${s}`,
           kind: 'sound-to-digit',
           prompt: s,
           promptTokens: [s],
@@ -57,6 +60,7 @@ function buildWarmupDeck(mode: WarmupSubMode, limit?: number): WarmupCard[] {
       for (const r of MAJOR_SYSTEM_RULES) {
         for (const s of r.sounds) {
           cards.push({
+            id: `s2d-${r.digit}-${s}`,
             kind: 'sound-to-digit',
             prompt: s,
             promptTokens: [s],
@@ -77,6 +81,7 @@ function buildWarmupDeck(mode: WarmupSubMode, limit?: number): WarmupCard[] {
       const s1 = r1.sounds[Math.floor(Math.random() * r1.sounds.length)];
       const s2 = r2.sounds[Math.floor(Math.random() * r2.sounds.length)];
       cards.push({
+        id: `pair-${i}-${s1}-${s2}`,
         kind: 'pair-decode',
         prompt: `${s1} - ${s2}`,
         promptTokens: [s1, s2],
@@ -143,6 +148,7 @@ export const WarmupView: React.FC = () => {
     completeDailyQuest,
     launchNextDailyQuest,
     setActiveTab,
+    setMobileTrainingActive,
   } = useApp();
 
   const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
@@ -152,30 +158,45 @@ export const WarmupView: React.FC = () => {
   const [missedCards, setMissedCards] = useState<WarmupCard[]>([]);
   const [idx, setIdx] = useState(0);
   const [revealed, setRevealed] = useState(false);
-  const [passed, setPassed] = useState(0);
-  const [missed, setMissed] = useState(0);
+  const [firstPassed, setFirstPassed] = useState(0);
+  const [firstMissed, setFirstMissed] = useState(0);
+  const [retryCount, setRetryCount] = useState(0);
+  const [requeueHint, setRequeueHint] = useState<string | null>(null);
   const [showTable, setShowTable] = useState(false);
 
   const startedAtRef = useRef<number>(Date.now());
   const sessionLoggedRef = useRef<boolean>(false);
   const handledNonceRef = useRef<number>(0);
   const isMistakeRetryRef = useRef<boolean>(false);
+  const initialCountRef = useRef<number>(10);
 
   const current = deck[idx];
   const finished = idx >= deck.length;
 
+  useEffect(() => {
+    setMobileTrainingActive(!finished && Boolean(current));
+    return () => setMobileTrainingActive(false);
+  }, [current, finished, setMobileTrainingActive]);
+
   const startQuestDeck = useCallback((stage: DailyQuestStage, customCards?: WarmupCard[]) => {
     const subMode = stage.warmupSubMode ?? 'digit-to-sound';
+    const nextDeck = (customCards ?? buildWarmupDeck(subMode, stage.questionCount)).map((c) => ({
+      ...c,
+      isRetry: false,
+    }));
     isMistakeRetryRef.current = Boolean(customCards);
+    initialCountRef.current = nextDeck.length;
     setActiveQuest(stage);
     setQuestResult(null);
     setMode(subMode);
-    setDeck(customCards ?? buildWarmupDeck(subMode, stage.questionCount));
+    setDeck(nextDeck);
     setMissedCards([]);
     setIdx(0);
     setRevealed(false);
-    setPassed(0);
-    setMissed(0);
+    setFirstPassed(0);
+    setFirstMissed(0);
+    setRetryCount(0);
+    setRequeueHint(null);
     startedAtRef.current = Date.now();
     sessionLoggedRef.current = false;
   }, []);
@@ -193,61 +214,69 @@ export const WarmupView: React.FC = () => {
   }, [startQuestDeck, trainIntent]);
 
   useEffect(() => {
-    if (finished && !sessionLoggedRef.current && passed + missed > 0) {
+    if (finished && !sessionLoggedRef.current && firstPassed + firstMissed > 0) {
       sessionLoggedRef.current = true;
+      const total = firstPassed + firstMissed;
       void recordStudySession({
         mode: 'warmup',
         track: activeQuest?.track ?? 'en',
         durationMs: Date.now() - startedAtRef.current,
-        totalItems: passed + missed,
-        correctItems: passed,
+        totalItems: total,
+        correctItems: firstPassed,
         detail: WARMUP_MODE_LABELS[mode],
       });
       if (activeQuest) {
         void completeDailyQuest(activeQuest, {
-          totalItems: passed + missed,
-          correctItems: passed,
+          totalItems: total,
+          correctItems: firstPassed,
           isMistakeRetry: isMistakeRetryRef.current,
         }).then((res) => setQuestResult(res));
       }
     }
-  }, [activeQuest, completeDailyQuest, finished, missed, mode, passed, recordStudySession]);
+  }, [activeQuest, completeDailyQuest, finished, firstMissed, firstPassed, mode, recordStudySession]);
 
   const restart = useCallback((nextMode: WarmupSubMode) => {
+    const nextDeck = buildWarmupDeck(nextMode);
+    initialCountRef.current = nextDeck.length;
     setActiveQuest(null);
     setQuestResult(null);
     setMode(nextMode);
-    setDeck(buildWarmupDeck(nextMode));
+    setDeck(nextDeck);
     setMissedCards([]);
     setIdx(0);
     setRevealed(false);
-    setPassed(0);
-    setMissed(0);
+    setFirstPassed(0);
+    setFirstMissed(0);
+    setRetryCount(0);
+    setRequeueHint(null);
     startedAtRef.current = Date.now();
     sessionLoggedRef.current = false;
   }, []);
 
   const handleJudge = useCallback(
     (ok: boolean) => {
-      if (!revealed || finished) return;
+      if (!revealed || finished || !current) return;
       if (ok) {
-        setPassed((n) => n + 1);
-      } else {
-        setMissed((n) => n + 1);
-        setMissedCards((prev) => [...prev, deck[idx]]);
-        if (!activeQuest) {
-          setDeck((prev) => {
-            const copy = [...prev];
-            const insertAt = Math.min(copy.length, idx + 4);
-            copy.splice(insertAt, 0, prev[idx]);
-            return copy;
-          });
+        if (!current.isRetry) {
+          setFirstPassed((n) => n + 1);
         }
+        setRequeueHint(null);
+      } else {
+        if (!current.isRetry) {
+          setFirstMissed((n) => n + 1);
+          setMissedCards((prev) =>
+            prev.some((c) => c.id === current.id) ? prev : [...prev, current]
+          );
+        }
+        // Always append wrong card to the end of the training queue
+        setDeck((prev) => [...prev, { ...current, isRetry: true }]);
+        setRetryCount((n) => n + 1);
+        setRequeueHint(`「${current.prompt}」已加入队尾重练`);
       }
       setIdx((n) => n + 1);
       setRevealed(false);
     },
-    [activeQuest, deck, finished, idx, revealed]
+    [current, finished, revealed]
   );
 
   useEffect(() => {
@@ -257,7 +286,7 @@ export const WarmupView: React.FC = () => {
         e.preventDefault();
         if (!revealed && !finished) setRevealed(true);
         else if (revealed) handleJudge(true);
-      } else if (revealed && (e.key === '1' || e.key === 'ArrowLeft')) {
+      } else if (revealed && (e.key === '1' || e.key === 'ArrowLeft' || e.key === 'x' || e.key === 'X')) {
         e.preventDefault();
         handleJudge(false);
       } else if (revealed && (e.key === '2' || e.key === 'ArrowRight')) {
@@ -270,9 +299,9 @@ export const WarmupView: React.FC = () => {
   }, [finished, handleJudge, revealed]);
 
   const accuracy = useMemo(() => {
-    const total = passed + missed;
-    return total > 0 ? Math.round((passed / total) * 100) : 100;
-  }, [missed, passed]);
+    const total = firstPassed + firstMissed;
+    return total > 0 ? Math.round((firstPassed / total) * 100) : 100;
+  }, [firstMissed, firstPassed]);
 
   return (
     <div className="space-y-4">
@@ -358,8 +387,8 @@ export const WarmupView: React.FC = () => {
             </div>
             <h3 className="text-xl font-bold">本轮规则热身完成！</h3>
             <p className="text-sm text-slate-500">
-              正确率 <span className="font-bold text-emerald-600 dark:text-emerald-400">{accuracy}%</span>
-              （秒出 {passed} 次 · 需巩固 {missed} 次）
+              首答正确率 <span className="font-bold text-emerald-600 dark:text-emerald-400">{accuracy}%</span>
+              （首答过关 {firstPassed} 次 · 队尾重练 {retryCount} 次）
             </p>
             <div className="flex flex-wrap justify-center gap-2 pt-2">
               <button
@@ -382,18 +411,37 @@ export const WarmupView: React.FC = () => {
           </div>
         )
       ) : (
-        <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-3.5">
           <div className="flex items-center justify-between text-xs text-slate-500 px-1">
-            <span>
-              进度 {idx + 1} / {deck.length}
-            </span>
-            <span>正确率 {accuracy}%</span>
+            <div className="flex items-center gap-2">
+              <span className="font-semibold tabular-nums">
+                进度 {idx + 1} / {deck.length}
+              </span>
+              {retryCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-300 text-[11px] font-semibold">
+                  队尾重练 +{retryCount}
+                </span>
+              )}
+            </div>
+            <span>首答正确率 {accuracy}%</span>
           </div>
+
+          {requeueHint && (
+            <div className="text-center text-xs font-semibold text-rose-600 dark:text-rose-400">
+              ↩ {requeueHint}
+            </div>
+          )}
 
           <div
             onClick={() => !revealed && setRevealed(true)}
-            className="min-h-[300px] sm:min-h-[340px] rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none active:scale-[0.995] transition"
+            className="relative min-h-[260px] sm:min-h-[330px] rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none active:scale-[0.995] transition"
           >
+            {current.isRetry && (
+              <span className="absolute top-4 left-4 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+                错题重练
+              </span>
+            )}
+
             <p className="text-xs font-medium text-slate-400 mb-4">{current.promptSub}</p>
 
             {/* Front Prompt */}
@@ -477,32 +525,42 @@ export const WarmupView: React.FC = () => {
             )}
           </div>
 
-          {!revealed ? (
-            <button
-              type="button"
-              onClick={() => setRevealed(true)}
-              className="w-full py-4 rounded-2xl bg-indigo-600 text-white font-semibold text-base shadow-sm hover:bg-indigo-700 active:scale-[0.99] transition cursor-pointer"
-            >
-              翻面核对 <span className="hidden sm:inline opacity-75 text-xs ml-1">[Space]</span>
-            </button>
-          ) : (
-            <div className="grid grid-cols-2 gap-3">
+          <div className="pb-[calc(1rem+env(safe-area-inset-bottom,0px))] md:pb-0">
+            {!revealed ? (
               <button
                 type="button"
-                onClick={() => handleJudge(false)}
-                className="flex items-center justify-center gap-2 py-4 rounded-2xl bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900 font-semibold active:scale-[0.98] transition cursor-pointer"
+                onClick={() => setRevealed(true)}
+                className="w-full py-4 rounded-2xl bg-indigo-600 text-white font-semibold text-base shadow-sm hover:bg-indigo-700 active:scale-[0.99] transition cursor-pointer"
               >
-                <X className="w-5 h-5" /> 卡壳再练 <span className="hidden sm:inline text-xs opacity-70">[1]</span>
+                翻面核对 <span className="hidden sm:inline opacity-75 text-xs ml-1">[Space]</span>
               </button>
-              <button
-                type="button"
-                onClick={() => handleJudge(true)}
-                className="flex items-center justify-center gap-2 py-4 rounded-2xl bg-emerald-600 text-white font-semibold hover:bg-emerald-700 active:scale-[0.98] transition cursor-pointer"
-              >
-                <Check className="w-5 h-5" /> 秒出过关 <span className="hidden sm:inline text-xs opacity-80">[Space]</span>
-              </button>
-            </div>
-          )}
+            ) : (
+              <div className="grid grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => handleJudge(false)}
+                  className="flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-rose-50 text-rose-700 border-2 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900 font-bold active:scale-[0.98] transition cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5 text-base">
+                    <X className="w-5 h-5" /> 错 · 卡壳
+                    <span className="hidden sm:inline text-xs font-normal opacity-70">[1]</span>
+                  </span>
+                  <span className="text-[11px] font-medium opacity-75 mt-0.5">加入队尾重练</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleJudge(true)}
+                  className="flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-emerald-600 text-white border-2 border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition cursor-pointer shadow-xs"
+                >
+                  <span className="inline-flex items-center gap-1.5 text-base">
+                    <Check className="w-5 h-5" /> 对 · 过关
+                    <span className="hidden sm:inline text-xs font-normal opacity-80">[Space]</span>
+                  </span>
+                  <span className="text-[11px] font-medium text-emerald-100 mt-0.5">继续下一题</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -28,7 +28,11 @@ export const PegDetailModal: React.FC = () => {
   const [enCode, setEnCode] = useState('');
   const [personalNote, setPersonalNote] = useState('');
   const [imageDataUrl, setImageDataUrl] = useState<string | undefined>(undefined);
-  const [flaggedWeak, setFlaggedWeak] = useState(false);
+  const [weakTracks, setWeakTracks] = useState<Record<'zh' | 'en' | 'both', boolean>>({
+    zh: false,
+    en: false,
+    both: false,
+  });
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -41,12 +45,16 @@ export const PegDetailModal: React.FC = () => {
     setEnCode(peg.enCode);
     setPersonalNote(peg.personalNote);
     setImageDataUrl(peg.imageDataUrl);
-    setFlaggedWeak(peg.flaggedWeak);
+    setWeakTracks({ ...peg.flaggedWeakTracks });
   }, [peg]);
 
   if (!editingPegNum || !peg || !basePeg) return null;
 
   const majorCheck = validateMajorCode(peg.num, enCode);
+  const willResetZh = zhWord.trim() !== peg.zhWord.trim();
+  const willResetEn =
+    enWord.trim() !== peg.enWord.trim() ||
+    enCode.trim().toLowerCase() !== peg.enCode.trim().toLowerCase();
 
   const handleImageFile = async (file: File) => {
     try {
@@ -97,9 +105,21 @@ export const PegDetailModal: React.FC = () => {
         enCode: nextEnCode !== basePeg.enCode ? nextEnCode : undefined,
         personalNote: nextPersonalNote,
         imageDataUrl,
-        flaggedWeak,
+        flaggedWeak: undefined,
+        flaggedWeakTracks: weakTracks,
       });
-      toast(`已保存数字 ${peg.num} 的设置`, 'success');
+      if (willResetZh || willResetEn) {
+        const resetLabels: string[] = [];
+        if (willResetZh) resetLabels.push('中文');
+        if (willResetEn) resetLabels.push('Major System');
+        resetLabels.push('双语');
+        toast(
+          `已保存数字 ${peg.num}，并自动归零【${resetLabels.join(' / ')}】记忆进度重新记忆`,
+          'success'
+        );
+      } else {
+        toast(`已保存数字 ${peg.num} 的设置`, 'success');
+      }
       setEditingPegNum(null);
     } finally {
       setSaving(false);
@@ -142,24 +162,53 @@ export const PegDetailModal: React.FC = () => {
         </div>
 
         <div className="space-y-4 mt-4">
-          {/* Weak flag */}
-          <div className="flex items-center justify-between rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3">
-            <div className="flex items-center gap-2 text-sm">
-              <Flag className={`w-4 h-4 ${flaggedWeak ? 'text-rose-500' : 'text-slate-400'}`} />
-              <span>标记为弱桩（纳入慢桩专项强化）</span>
+          {/* Per-track Weak Flags */}
+          <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 space-y-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-600 dark:text-slate-300">
+              <Flag className="w-3.5 h-3.5 text-rose-500" />
+              <span>分体系弱桩标记（中文 / Major System / 双语各自独立，互不影响）</span>
             </div>
-            <button
-              type="button"
-              onClick={() => setFlaggedWeak((v) => !v)}
-              className={`px-3 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
-                flaggedWeak
-                  ? 'bg-rose-500 text-white'
-                  : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200'
-              }`}
-            >
-              {flaggedWeak ? '已标弱桩' : '未标记'}
-            </button>
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  { id: 'zh', label: '中文弱桩' },
+                  { id: 'en', label: 'Major 弱桩' },
+                  { id: 'both', label: '双语弱桩' },
+                ] as const
+              ).map((t) => {
+                const active = weakTracks[t.id];
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setWeakTracks((prev) => ({ ...prev, [t.id]: !prev[t.id] }))}
+                    className={`py-1.5 px-2 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      active
+                        ? 'bg-rose-500 text-white shadow-2xs'
+                        : 'bg-slate-200/80 text-slate-700 dark:bg-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    {active ? `✓ ${t.label}` : t.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
+
+          {(willResetZh || willResetEn) && (
+            <div className="flex items-center gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                检测到修改了桩词，保存后将自动归零
+                <strong>
+                  {[willResetZh ? '中文' : null, willResetEn ? 'Major System' : null, '双语']
+                    .filter(Boolean)
+                    .join(' / ')}
+                </strong>
+                的记忆进度，重新开始记忆。
+              </span>
+            </div>
+          )}
 
           {/* Personal Note */}
           <div>
@@ -236,7 +285,7 @@ export const PegDetailModal: React.FC = () => {
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                英文 Major System
+                Major System
               </span>
               <button
                 type="button"

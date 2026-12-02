@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { formatLocalDate } from '../../core/curriculum';
-import { computeMedian } from '../../core/fsrsEngine';
+import { computeMedian, getPegResetTimestamp } from '../../core/fsrsEngine';
 import {
   buildCalendarHeatmap,
   buildDailyHistory,
@@ -38,7 +38,7 @@ const RATING_LABELS: Record<RatingLevel, { text: string; cls: string }> = {
 
 const TRACK_LABELS: Record<Track, string> = {
   zh: '中文',
-  en: '英文',
+  en: 'Major System',
   both: '双语',
 };
 
@@ -132,6 +132,8 @@ export const HistoryView: React.FC = () => {
     reviewLogs,
     studySessions,
     dailyNotes,
+    pegResetAt,
+    pegs,
     pegMap,
     saveDailyStudyNote,
     setEditingPegNum,
@@ -179,6 +181,31 @@ export const HistoryView: React.FC = () => {
       durationMs,
     };
   }, [reviewLogs, studySessions]);
+
+  // Independent mistake buckets per track (zh / en / both strictly separated, respecting pegResetAt)
+  const mistakesByTrack = useMemo(() => {
+    const sets: Record<Track, Set<string>> = {
+      zh: new Set<string>(),
+      en: new Set<string>(),
+      both: new Set<string>(),
+    };
+    for (const peg of pegs) {
+      if (peg.flaggedWeakTracks.zh) sets.zh.add(peg.num);
+      if (peg.flaggedWeakTracks.en) sets.en.add(peg.num);
+      if (peg.flaggedWeakTracks.both) sets.both.add(peg.num);
+    }
+    for (const log of reviewLogs) {
+      if (log.rating !== 1) continue;
+      const resetTs = getPegResetTimestamp(pegResetAt, log.num, log.track);
+      if (resetTs > 0 && log.ts < resetTs) continue;
+      sets[log.track].add(log.num);
+    }
+    return {
+      zh: Array.from(sets.zh).sort(),
+      en: Array.from(sets.en).sort(),
+      both: Array.from(sets.both).sort(),
+    };
+  }, [pegResetAt, pegs, reviewLogs]);
 
   // Filtered view for timeline cards
   const filteredDays = useMemo(() => {
@@ -364,13 +391,122 @@ export const HistoryView: React.FC = () => {
         </div>
       </div>
 
+      {/* Separate Mistake Books per Track (zh / Major System / both) */}
+      {(mistakesByTrack.zh.length > 0 ||
+        mistakesByTrack.en.length > 0 ||
+        mistakesByTrack.both.length > 0) && (
+        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold flex items-center gap-1.5">
+                <Flame className="w-4 h-4 text-rose-500" /> 分体系独立错题本
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                中文、Major System、双语的记忆逻辑不同，错题与弱桩严格分开统计与专项重刷
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            {(
+              [
+                {
+                  track: 'zh' as Track,
+                  title: '中文错题',
+                  nums: mistakesByTrack.zh,
+                  cls: 'border-amber-200/80 bg-amber-50/50 dark:border-amber-900/60 dark:bg-amber-950/25',
+                  btnCls: 'bg-amber-600 hover:bg-amber-700 text-white',
+                },
+                {
+                  track: 'en' as Track,
+                  title: 'Major System 错题',
+                  nums: mistakesByTrack.en,
+                  cls: 'border-indigo-200/80 bg-indigo-50/50 dark:border-indigo-900/60 dark:bg-indigo-950/25',
+                  btnCls: 'bg-indigo-600 hover:bg-indigo-700 text-white',
+                },
+                {
+                  track: 'both' as Track,
+                  title: '双语错题',
+                  nums: mistakesByTrack.both,
+                  cls: 'border-rose-200/80 bg-rose-50/50 dark:border-rose-900/60 dark:bg-rose-950/25',
+                  btnCls: 'bg-rose-600 hover:bg-rose-700 text-white',
+                },
+              ]
+            ).map((bucket) => (
+              <div
+                key={bucket.track}
+                className={`rounded-2xl border p-3.5 flex flex-col justify-between gap-2.5 ${bucket.cls}`}
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold">{bucket.title}</span>
+                    <span className="font-mono text-xs font-extrabold tabular-nums">
+                      {bucket.nums.length} 桩
+                    </span>
+                  </div>
+                  {bucket.nums.length > 0 ? (
+                    <div className="flex flex-wrap gap-1">
+                      {bucket.nums.slice(0, 8).map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => setEditingPegNum(n)}
+                          className="px-1.5 py-0.5 rounded-md bg-white/85 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-700 font-mono text-[11px] font-bold hover:border-indigo-400 cursor-pointer"
+                        >
+                          {n}
+                        </button>
+                      ))}
+                      {bucket.nums.length > 8 && (
+                        <span className="text-[11px] text-slate-400 px-1">
+                          +{bucket.nums.length - 8}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-400">暂无错题，继续保持！</p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={bucket.nums.length === 0}
+                    onClick={() =>
+                      launchTrain({
+                        subTab: 'flashcard',
+                        track: bucket.track,
+                        direction: 'forward',
+                        specificNums: bucket.nums,
+                      })
+                    }
+                    className={`flex-1 py-1.5 px-2.5 rounded-xl text-xs font-bold transition disabled:opacity-40 cursor-pointer ${bucket.btnCls}`}
+                  >
+                    专项重刷 →
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTrackFilter(bucket.track);
+                      setMistakesOnly(true);
+                    }}
+                    className="py-1.5 px-2.5 rounded-xl text-[11px] font-semibold bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 cursor-pointer"
+                  >
+                    筛选流水
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="inline-flex rounded-xl bg-slate-200/70 dark:bg-slate-800/80 p-0.5 text-xs">
           {[
             { id: 'all', label: '全部体系' },
             { id: 'zh', label: '中文' },
-            { id: 'en', label: '英文' },
+            { id: 'en', label: 'Major System' },
             { id: 'both', label: '双语' },
           ].map((item) => (
             <button
