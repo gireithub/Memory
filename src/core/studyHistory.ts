@@ -80,6 +80,7 @@ export function buildDailyHistory(
   };
 
   for (const log of reviewLogs) {
+    if (log.isContextFeedback) continue;
     const date = formatLocalDate(new Date(log.ts));
     ensure(date).logs.push(log);
   }
@@ -120,7 +121,12 @@ export function buildDailyHistory(
       passed += s.correctItems;
     }
 
-    const medianMs = computeMedian(sortedLogs.map((l) => l.responseMs));
+    const validTimes = sortedLogs
+      .filter((l) => !l.isRetry && l.responseMs <= 15_000)
+      .map((l) => l.responseMs);
+    const medianMs = computeMedian(
+      validTimes.length > 0 ? validTimes : sortedLogs.map((l) => l.responseMs)
+    );
     const accuracy = totalChecked > 0 ? Math.round((passed / totalChecked) * 100) : null;
 
     summaries.push({

@@ -127,7 +127,8 @@ export const DashboardView: React.FC = () => {
         p.flaggedWeakTracks[questTrack],
         pegResetAt,
         cardLogIndex,
-        progressResetAt
+        progressResetAt,
+        settings.targetRetention
       );
       if (m.reps > 0) learned += 1;
       else unseen += 1;
@@ -142,6 +143,7 @@ export const DashboardView: React.FC = () => {
     questTrack,
     reviewLogs,
     settings.targetResponseMs,
+    settings.targetRetention,
   ]);
 
   const questSummary = useMemo(() => {
@@ -186,7 +188,9 @@ export const DashboardView: React.FC = () => {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
     const todayCutoff = Math.max(startOfToday.getTime(), progressResetAt);
-    const todayReviewCount = reviewLogs.filter((l) => l.ts >= todayCutoff).length;
+    const todayReviewCount = reviewLogs.filter(
+      (l) => !l.isContextFeedback && l.ts >= todayCutoff
+    ).length;
 
     const metrics = pegs.map((p) =>
       computePegMastery(
@@ -200,7 +204,8 @@ export const DashboardView: React.FC = () => {
         p.flaggedWeakTracks[inspectTrack],
         pegResetAt,
         cardLogIndex,
-        progressResetAt
+        progressResetAt,
+        settings.targetRetention
       )
     );
 
@@ -212,6 +217,8 @@ export const DashboardView: React.FC = () => {
 
     const trackLogs = reviewLogs.filter(
       (l) =>
+        !l.isContextFeedback &&
+        !l.isRetry &&
         l.track === inspectTrack &&
         l.direction === 'forward' &&
         (progressResetAt <= 0 || l.ts >= progressResetAt)
@@ -249,6 +256,7 @@ export const DashboardView: React.FC = () => {
     progressResetAt,
     reviewLogs,
     settings.targetResponseMs,
+    settings.targetRetention,
   ]);
 
   const handleQuickSync = async () => {

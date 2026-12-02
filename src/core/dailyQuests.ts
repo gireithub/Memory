@@ -1,3 +1,11 @@
+import {
+  applySiblingSoftBurying,
+  pickConfusionDrillNums,
+  prioritizeDueQueue,
+  SIBLING_BURY_WINDOW_MS,
+  spreadSameGroupAdjacent,
+  type PrioritizedDueCandidate,
+} from './cognitiveScheduler';
 import { formatLocalDate, getCurrentPlanDay, PLAN_21_DAYS } from './curriculum';
 import { PI_DIGITS_100 } from './digitChunker';
 import {
@@ -14,6 +22,7 @@ import type {
   Direction,
   DrillMode,
   MergedPeg,
+  PegMasteryMetrics,
   ReviewLogEvent,
   StoredCardState,
   Track,
@@ -35,6 +44,10 @@ export interface DailyQuestStage {
   warmupSubMode?: WarmupSubMode;
   targetNums?: string[];
   groupId?: string;
+  /** True when learning unseen pegs so FlashcardView uses two-phase shuffled mini-batches */
+  isNewLearning?: boolean;
+  /** True when targetNums order should be preserved (e.g. interleaved confusion pairs) */
+  preserveOrder?: boolean;
   practiceSource?: 'random' | 'pi';
   practiceDigits?: string;
   practiceRangeLabel?: string;
@@ -152,82 +165,69 @@ function isActiveCardState(
 
 function pickPrioritizedPegNums(params: {
   pegs: MergedPeg[];
-  cards: Record<CardKey, StoredCardState>;
-  reviewLogs: readonly ReviewLogEvent[];
-  cardLogIndex: CardLogIndex;
-  track: Track;
-  direction: Direction;
-  targetResponseMs: number;
-  pegResetAt?: Record<string, number>;
-  progressResetAt?: number;
+  metricsByNum: ReadonlyMap<string, PegMasteryMetrics>;
   fallbackGroupId?: string;
   limit: number;
   now: number;
   seedKey: string;
 }): string[] {
-  const {
-    pegs,
-    cards,
-    reviewLogs,
-    cardLogIndex,
-    track,
-    direction,
-    targetResponseMs,
-    pegResetAt,
-    progressResetAt = 0,
-    fallbackGroupId,
-    limit,
-    now,
-    seedKey,
-  } = params;
+  const { pegs, metricsByNum, fallbackGroupId, limit, now, seedKey } = params;
 
-  const weakOrSlow: string[] = [];
-  const learnedOther: string[] = [];
-  const fallbackGroup: string[] = [];
-  const remaining: string[] = [];
+  const weakOrContext: MergedPeg[] = [];
+  const staleList: Array<{ peg: MergedPeg; r: number }> = [];
+  const slowList: MergedPeg[] = [];
+  const learnedOther: Array<{ peg: MergedPeg; r: number }> = [];
+  const fallbackGroup: MergedPeg[] = [];
+  const remaining: MergedPeg[] = [];
 
   for (const peg of pegs) {
-    const m = computePegMastery(
-      peg.num,
-      track,
-      direction,
-      cards,
-      reviewLogs,
-      targetResponseMs,
-      now,
-      peg.flaggedWeakTracks[track],
-      pegResetAt,
-      cardLogIndex,
-      progressResetAt
-    );
-    if (m.status === 'weak' || m.status === 'slow') {
-      weakOrSlow.push(peg.num);
+    const m = metricsByNum.get(peg.num);
+    if (!m) {
+      remaining.push(peg);
+      continue;
+    }
+    const hasRecentContextMiss =
+      m.contextMissAt !== null && now - m.contextMissAt <= 7 * 86_400_000;
+
+    if (m.status === 'weak' || hasRecentContextMiss) {
+      weakOrContext.push(peg);
+    } else if (m.status === 'stale') {
+      staleList.push({ peg, r: m.retrievability ?? 0.65 });
+    } else if (m.status === 'slow') {
+      slowList.push(peg);
     } else if (m.reps > 0) {
-      learnedOther.push(peg.num);
+      learnedOther.push({ peg, r: m.retrievability ?? 0.95 });
     } else if (fallbackGroupId && peg.group === fallbackGroupId) {
-      fallbackGroup.push(peg.num);
+      fallbackGroup.push(peg);
     } else {
-      remaining.push(peg.num);
+      remaining.push(peg);
     }
   }
 
-  const ordered = [
-    ...seededShuffle(weakOrSlow, `${seedKey}:ws`),
-    ...seededShuffle(learnedOther, `${seedKey}:lo`),
+  // Sort stale & learnedOther by lowest retrievability first (most at-risk recalled earliest)
+  staleList.sort((a, b) => a.r - b.r);
+  learnedOther.sort((a, b) => a.r - b.r);
+
+  const orderedPegs = [
+    ...seededShuffle(weakOrContext, `${seedKey}:wc`),
+    ...staleList.map((e) => e.peg),
+    ...seededShuffle(slowList, `${seedKey}:sl`),
+    ...learnedOther.map((e) => e.peg),
     ...seededShuffle(fallbackGroup, `${seedKey}:fg`),
     ...seededShuffle(remaining, `${seedKey}:rm`),
   ];
 
-  const unique: string[] = [];
+  const uniquePegs: MergedPeg[] = [];
   const seen = new Set<string>();
-  for (const num of ordered) {
-    if (!seen.has(num)) {
-      seen.add(num);
-      unique.push(num);
-      if (unique.length >= limit) break;
+  for (const peg of orderedPegs) {
+    if (!seen.has(peg.num)) {
+      seen.add(peg.num);
+      uniquePegs.push(peg);
+      if (uniquePegs.length >= limit) break;
     }
   }
-  return unique;
+
+  return spreadSameGroupAdjacent(uniquePegs).map((p) => p.num);
 }
 
 function buildRandom20DigitsFromLearned(params: {
@@ -262,7 +262,6 @@ function buildRandom20DigitsFromLearned(params: {
     pool = [...pool, ...seededShuffle(allTwoDigit, `${seedKey}:fill`).slice(0, QUEST_STAGE_SIZE - pool.length)];
   }
   if (pool.length === 0) {
-    // Fallback if pegs list is empty
     return '01234567890123456789';
   }
 
@@ -297,6 +296,46 @@ export function generateDailyQuests(params: {
   const planDay = getCurrentPlanDay(settings.planStartDate, new Date(now));
   const todayPlan = PLAN_21_DAYS[planDay - 1] ?? PLAN_21_DAYS[0];
   const fallbackGroupId = todayPlan.targetGroupId ?? '0-9';
+
+  // Precompute O(1) mastery metrics for both forward and reverse directions once
+  const forwardMetrics = new Map<string, PegMasteryMetrics>();
+  const reverseMetrics = new Map<string, PegMasteryMetrics>();
+  for (const peg of pegs) {
+    forwardMetrics.set(
+      peg.num,
+      computePegMastery(
+        peg.num,
+        track,
+        'forward',
+        cards,
+        reviewLogs,
+        settings.targetResponseMs,
+        now,
+        peg.flaggedWeakTracks[track],
+        pegResetAt,
+        cardLogIndex,
+        progressResetAt,
+        settings.targetRetention
+      )
+    );
+    reverseMetrics.set(
+      peg.num,
+      computePegMastery(
+        peg.num,
+        track,
+        'reverse',
+        cards,
+        reviewLogs,
+        settings.targetResponseMs,
+        now,
+        peg.flaggedWeakTracks[track],
+        pegResetAt,
+        cardLogIndex,
+        progressResetAt,
+        settings.targetRetention
+      )
+    );
+  }
 
   const stages: Omit<DailyQuestStage, 'order'>[] = [];
 
@@ -337,66 +376,143 @@ export function generateDailyQuests(params: {
   );
 
   // =========================================================================
-  // ② FSRS 闪卡（今日新学 10 题 + 全部到期复习按每 10 题自动切关）
+  // ② FSRS 闪卡：先计算到期队列 + 同源软错峰 + 积压保护
   // =========================================================================
+  const dueForwardRaw: PrioritizedDueCandidate[] = [];
+  const dueReverseRaw: PrioritizedDueCandidate[] = [];
+  const recentForwardNums = new Set<string>();
+  const siblingCutoff = now - SIBLING_BURY_WINDOW_MS;
+
+  for (const peg of pegs) {
+    const fState = cards[makeCardKey(peg.num, track, 'forward')];
+    const fMetric = forwardMetrics.get(peg.num)!;
+    const fActive = isActiveCardState(fState, peg.num, track, pegResetAt, progressResetAt);
+    if (fActive) {
+      if ((fState.lastReviewedAt ?? 0) >= siblingCutoff) {
+        recentForwardNums.add(peg.num);
+      }
+      if (normalizeFsrsCard(fState.card).due.getTime() <= now) {
+        dueForwardRaw.push({
+          num: peg.num,
+          group: peg.group,
+          direction: 'forward',
+          metrics: fMetric,
+        });
+        recentForwardNums.add(peg.num);
+      }
+    }
+
+    const rState = cards[makeCardKey(peg.num, track, 'reverse')];
+    const rMetric = reverseMetrics.get(peg.num)!;
+    if (
+      isActiveCardState(rState, peg.num, track, pegResetAt, progressResetAt) &&
+      normalizeFsrsCard(rState.card).due.getTime() <= now
+    ) {
+      dueReverseRaw.push({
+        num: peg.num,
+        group: peg.group,
+        direction: 'reverse',
+        metrics: rMetric,
+      });
+    }
+  }
+
+  // Soft sibling burying: defer non-urgent reverse siblings whose forward counterpart is active today
+  const { kept: keptReverseDue } = applySiblingSoftBurying({
+    reverseDue: dueReverseRaw,
+    recentForwardNums,
+  });
+
+  // Evaluate combined due load for Backlog Protection
+  const combinedDuePlan = prioritizeDueQueue({
+    items: [...dueForwardRaw, ...keptReverseDue],
+    dailyNewLimit: settings.dailyNewLimit,
+    nowMs: now,
+    seedKey: `${date}:${track}:due-all`,
+  });
+
+  const prioritizedForwardNums = combinedDuePlan.ordered
+    .filter((item) => item.direction === 'forward')
+    .map((item) => item.num);
+  const prioritizedReverseNums = combinedDuePlan.ordered
+    .filter((item) => item.direction === 'reverse')
+    .map((item) => item.num);
+
+  // Build new-learning / reinforcement stage (throttled automatically under Backlog Protection)
   const unseenPegs = pegs.filter((p) => {
     const state = cards[makeCardKey(p.num, track, 'forward')];
     return !isActiveCardState(state, p.num, track, pegResetAt, progressResetAt);
   });
 
-  let newStageNums: string[] = [];
-  let newStageTitle = '闪卡 · 今日新学';
-  let newStageSubtitle = '10 桩正向建桩，建立清晰第一画面';
-  let newStageDir: Direction = todayPlan.direction;
+  const effectiveNewQuota = Math.min(QUEST_STAGE_SIZE, combinedDuePlan.recommendedNewLimit);
+  const alreadyCompletedNew = Boolean(
+    getValidDailyQuestCompletion(dailyQuests, date, track, 'flashcard-new', progressResetAt)
+  );
 
-  const targetGroupPegs = pegs.filter((p) => p.group === fallbackGroupId);
-  const targetGroupUnseen = targetGroupPegs.filter((p) => {
-    const st = cards[makeCardKey(p.num, track, 'forward')];
-    return !isActiveCardState(st, p.num, track, pegResetAt, progressResetAt);
-  });
+  // Under severe backlog (>40 due) when user hasn't started new stage today, defer new cards completely
+  if (effectiveNewQuota > 0 || alreadyCompletedNew || unseenPegs.length === 0) {
+    let newStageNums: string[] = [];
+    let newStageTitle = '闪卡 · 今日新学';
+    let newStageSubtitle = '10 桩正向建桩，分小批打乱巩固';
+    let newStageDir: Direction = todayPlan.direction;
+    let isNewLearning = false;
 
-  if (targetGroupUnseen.length > 0) {
-    newStageNums = targetGroupPegs.slice(0, QUEST_STAGE_SIZE).map((p) => p.num);
-    newStageTitle = `闪卡 · 主线建桩（${fallbackGroupId}）`;
-    newStageSubtitle = `今日计划分组 ${fallbackGroupId}（10 桩正向建桩）`;
-    newStageDir = 'forward';
-  } else if (unseenPegs.length > 0) {
-    newStageNums = unseenPegs.slice(0, QUEST_STAGE_SIZE).map((p) => p.num);
-    newStageTitle = `闪卡 · 顺延新学（${newStageNums[0]}～${newStageNums[newStageNums.length - 1]}）`;
-    newStageSubtitle = `自动顺延下一批未学数字桩（${newStageNums.length} 题）`;
-    newStageDir = 'forward';
-  } else {
-    newStageNums = pickPrioritizedPegNums({
-      pegs,
-      cards,
-      reviewLogs,
-      cardLogIndex,
-      track,
-      direction: newStageDir,
-      targetResponseMs: settings.targetResponseMs,
-      pegResetAt,
-      progressResetAt,
-      fallbackGroupId,
-      limit: QUEST_STAGE_SIZE,
-      now,
-      seedKey: `${date}:${track}:fc-reinforce`,
+    const targetGroupPegs = pegs.filter((p) => p.group === fallbackGroupId);
+    const targetGroupUnseen = targetGroupPegs.filter((p) => {
+      const st = cards[makeCardKey(p.num, track, 'forward')];
+      return !isActiveCardState(st, p.num, track, pegResetAt, progressResetAt);
     });
-    newStageTitle = newStageDir === 'reverse' ? '闪卡 · 反向薄弱强化' : '闪卡 · 慢桩专项强化';
-    newStageSubtitle = '110 桩已全部点亮，精选 10 个薄弱/慢桩强化';
-  }
 
-  stages.push({
-    id: 'flashcard-new',
-    category: 'flashcard',
-    categoryLabel: '② FSRS 闪卡',
-    title: newStageTitle,
-    subtitle: newStageSubtitle,
-    questionCount: newStageNums.length || QUEST_STAGE_SIZE,
-    track,
-    direction: newStageDir,
-    targetNums: newStageNums,
-    groupId: fallbackGroupId,
-  });
+    const quota = Math.max(1, effectiveNewQuota || QUEST_STAGE_SIZE);
+
+    if (targetGroupUnseen.length > 0 && effectiveNewQuota > 0) {
+      newStageNums = targetGroupPegs.slice(0, quota).map((p) => p.num);
+      newStageTitle = combinedDuePlan.isBacklogActive
+        ? `闪卡 · 轻载新学（${fallbackGroupId}）`
+        : `闪卡 · 主线建桩（${fallbackGroupId}）`;
+      newStageSubtitle = combinedDuePlan.isBacklogActive
+        ? `积压保护已自动减负，今日仅新学 ${newStageNums.length} 桩`
+        : `今日计划分组 ${fallbackGroupId}（${newStageNums.length} 桩正向建桩）`;
+      newStageDir = 'forward';
+      isNewLearning = true;
+    } else if (unseenPegs.length > 0 && effectiveNewQuota > 0) {
+      newStageNums = unseenPegs.slice(0, quota).map((p) => p.num);
+      newStageTitle = `闪卡 · 顺延新学（${newStageNums[0]}～${newStageNums[newStageNums.length - 1]}）`;
+      newStageSubtitle = combinedDuePlan.isBacklogActive
+        ? `积压保护已减负 · 顺延新学 ${newStageNums.length} 题`
+        : `自动顺延下一批未学数字桩（${newStageNums.length} 题）`;
+      newStageDir = 'forward';
+      isNewLearning = true;
+    } else if (unseenPegs.length === 0) {
+      const reinforceMetrics = newStageDir === 'reverse' ? reverseMetrics : forwardMetrics;
+      newStageNums = pickPrioritizedPegNums({
+        pegs,
+        metricsByNum: reinforceMetrics,
+        fallbackGroupId,
+        limit: QUEST_STAGE_SIZE,
+        now,
+        seedKey: `${date}:${track}:fc-reinforce`,
+      });
+      newStageTitle = newStageDir === 'reverse' ? '闪卡 · 反向薄弱强化' : '闪卡 · 衰减与慢桩强化';
+      newStageSubtitle = '110 桩已全部点亮，优先召回久未复习与薄弱/慢桩';
+    }
+
+    if (newStageNums.length > 0) {
+      stages.push({
+        id: 'flashcard-new',
+        category: 'flashcard',
+        categoryLabel: '② FSRS 闪卡',
+        title: newStageTitle,
+        subtitle: newStageSubtitle,
+        questionCount: newStageNums.length,
+        track,
+        direction: newStageDir,
+        targetNums: newStageNums,
+        groupId: fallbackGroupId,
+        isNewLearning,
+      });
+    }
+  }
 
   // Preserve already-completed due stages today so stage IDs stay stable
   const completedDueIndices: number[] = [];
@@ -428,14 +544,7 @@ export function generateDailyQuests(params: {
       direction: 'forward',
       targetNums: pickPrioritizedPegNums({
         pegs,
-        cards,
-        reviewLogs,
-        cardLogIndex,
-        track,
-        direction: 'forward',
-        targetResponseMs: settings.targetResponseMs,
-        pegResetAt,
-        progressResetAt,
+        metricsByNum: forwardMetrics,
         fallbackGroupId,
         limit: QUEST_STAGE_SIZE,
         now,
@@ -444,37 +553,21 @@ export function generateDailyQuests(params: {
     });
   }
 
-  // Gather all currently due cards (forward first, then reverse) and chunk into stages of 10
-  const dueForward: string[] = [];
-  const dueReverse: string[] = [];
-  for (const peg of pegs) {
-    const fState = cards[makeCardKey(peg.num, track, 'forward')];
-    if (
-      isActiveCardState(fState, peg.num, track, pegResetAt, progressResetAt) &&
-      normalizeFsrsCard(fState.card).due.getTime() <= now
-    ) {
-      dueForward.push(peg.num);
-    }
-    const rState = cards[makeCardKey(peg.num, track, 'reverse')];
-    if (
-      isActiveCardState(rState, peg.num, track, pegResetAt, progressResetAt) &&
-      normalizeFsrsCard(rState.card).due.getTime() <= now
-    ) {
-      dueReverse.push(peg.num);
-    }
-  }
-
   const nextDueStartIdx =
     completedDueIndices.length > 0 ? completedDueIndices[completedDueIndices.length - 1] + 1 : 1;
 
   const dueChunks: Array<{ dir: Direction; nums: string[] }> = [];
-  const shuffledDueF = seededShuffle(dueForward, `${date}:${track}:due-f`);
-  for (let i = 0; i < shuffledDueF.length; i += QUEST_STAGE_SIZE) {
-    dueChunks.push({ dir: 'forward', nums: shuffledDueF.slice(i, i + QUEST_STAGE_SIZE) });
+  for (let i = 0; i < prioritizedForwardNums.length; i += QUEST_STAGE_SIZE) {
+    dueChunks.push({
+      dir: 'forward',
+      nums: prioritizedForwardNums.slice(i, i + QUEST_STAGE_SIZE),
+    });
   }
-  const shuffledDueR = seededShuffle(dueReverse, `${date}:${track}:due-r`);
-  for (let i = 0; i < shuffledDueR.length; i += QUEST_STAGE_SIZE) {
-    dueChunks.push({ dir: 'reverse', nums: shuffledDueR.slice(i, i + QUEST_STAGE_SIZE) });
+  for (let i = 0; i < prioritizedReverseNums.length; i += QUEST_STAGE_SIZE) {
+    dueChunks.push({
+      dir: 'reverse',
+      nums: prioritizedReverseNums.slice(i, i + QUEST_STAGE_SIZE),
+    });
   }
 
   if (dueChunks.length > 0) {
@@ -486,25 +579,21 @@ export function generateDailyQuests(params: {
         category: 'flashcard',
         categoryLabel: '② FSRS 闪卡',
         title: `闪卡 · 到期复习 ${idx}（${dirLabel}）`,
-        subtitle: `FSRS 到期必刷队列 · 本关 ${chunk.nums.length} 题`,
+        subtitle: combinedDuePlan.isBacklogActive
+          ? `积压保护 · 临界高价值抢救队列（本关 ${chunk.nums.length} 题）`
+          : `按遗忘风险与衰减度智能排期 · 本关 ${chunk.nums.length} 题`,
         questionCount: chunk.nums.length,
         track,
         direction: chunk.dir,
         targetNums: chunk.nums,
+        preserveOrder: true,
       });
     });
   } else if (completedDueIndices.length === 0) {
     // No due cards yet (e.g., Day 1): schedule 1 reverse/reinforcement stage of 10 cards
     const reinforceNums = pickPrioritizedPegNums({
       pegs,
-      cards,
-      reviewLogs,
-      cardLogIndex,
-      track,
-      direction: 'reverse',
-      targetResponseMs: settings.targetResponseMs,
-      pegResetAt,
-      progressResetAt,
+      metricsByNum: reverseMetrics,
       fallbackGroupId,
       limit: QUEST_STAGE_SIZE,
       now,
@@ -524,18 +613,11 @@ export function generateDailyQuests(params: {
   }
 
   // =========================================================================
-  // ③ 反射竞速（正向 + 反向，各 10 题）
+  // ③ 反射竞速（正向 + 反向 + 已学达标时自动生成易混对抗辨析关）
   // =========================================================================
   const speedForwardNums = pickPrioritizedPegNums({
     pegs,
-    cards,
-    reviewLogs,
-    cardLogIndex,
-    track,
-    direction: 'forward',
-    targetResponseMs: settings.targetResponseMs,
-    pegResetAt,
-    progressResetAt,
+    metricsByNum: forwardMetrics,
     fallbackGroupId,
     limit: QUEST_STAGE_SIZE,
     now,
@@ -544,14 +626,7 @@ export function generateDailyQuests(params: {
 
   const speedReverseNums = pickPrioritizedPegNums({
     pegs,
-    cards,
-    reviewLogs,
-    cardLogIndex,
-    track,
-    direction: 'reverse',
-    targetResponseMs: settings.targetResponseMs,
-    pegResetAt,
-    progressResetAt,
+    metricsByNum: reverseMetrics,
     fallbackGroupId,
     limit: QUEST_STAGE_SIZE,
     now,
@@ -564,7 +639,7 @@ export function generateDailyQuests(params: {
       category: 'speed',
       categoryLabel: '③ 反射竞速',
       title: '竞速 1：正向提速（数字 → 桩）',
-      subtitle: '优先抽红/橙慢桩与已学桩 · 10 题冲刺 ≤1.5s',
+      subtitle: '优先抽弱桩、久未复习与慢桩 · 10 题冲刺 ≤1.5s',
       questionCount: speedForwardNums.length || QUEST_STAGE_SIZE,
       track,
       direction: 'forward',
@@ -582,6 +657,30 @@ export function generateDailyQuests(params: {
       targetNums: speedReverseNums,
     }
   );
+
+  // Automatic Confusion-Pair Discrimination stage once >= 3 learned confusable pairs exist
+  const confusionDrill = pickConfusionDrillNums({
+    pegs,
+    metricsByNum: forwardMetrics,
+    track,
+    maxPairs: 5,
+    minPairs: 3,
+    seedKey: `${date}:${track}:confusion`,
+  });
+  if (confusionDrill.nums.length >= 6) {
+    stages.push({
+      id: 'speed-confusion',
+      category: 'speed',
+      categoryLabel: '③ 反射竞速',
+      title: '竞速 3：易混桩对抗辨析',
+      subtitle: `镜像/前导零/近邻易混对成对穿插（${confusionDrill.pairs.length} 组 ${confusionDrill.nums.length} 题）`,
+      questionCount: confusionDrill.nums.length,
+      track,
+      direction: 'forward',
+      targetNums: confusionDrill.nums,
+      preserveOrder: true,
+    });
+  }
 
   // =========================================================================
   // ④ 数字串实战（随机 20 位 + 圆周率 π 20 位，各 10 个桩段）

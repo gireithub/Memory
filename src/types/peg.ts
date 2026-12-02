@@ -54,8 +54,11 @@ export interface StoredCardState {
   card: FsrsCard;
   reps: number;
   lapses: number;
-  recentMs: number[]; // Last 5 recall response times (ms)
+  recentMs: number[]; // Last 5 valid recall response times (ms, outliers excluded)
+  firstReviewedAt?: number;
   lastReviewedAt?: number;
+  /** Most recent Digit Practice contextual miss timestamp (cleared on next clean recall) */
+  lastContextMissAt?: number;
 }
 
 export interface ReviewLogEvent {
@@ -68,12 +71,18 @@ export interface ReviewLogEvent {
   responseMs: number;
   mode: DrillMode;
   ts: number; // Epoch ms
+  /** Same-session mistake retry or consolidation pass: verifies recall without inflating FSRS/recentMs */
+  isRetry?: boolean;
+  /** Contextual miss from Digit Practice: gently boosts review priority without resetting mature FSRS stability */
+  isContextFeedback?: boolean;
 }
 
 export interface UserSettings {
   primaryTrack: 'zh' | 'en';
   dailyNewLimit: number;
   targetResponseMs: number; // Default 1500ms
+  /** FSRS desired retention rate in [0.85, 0.97], default 0.92 */
+  targetRetention?: number;
   planStartDate: string;    // YYYY-MM-DD
   ttsAutoPlay: boolean;
   ttsRate: number;
@@ -255,7 +264,7 @@ export interface LocalSnapshotRecord {
   bundle: AnySyncBundle;
 }
 
-export type MasteryStatus = 'unseen' | 'weak' | 'slow' | 'familiar' | 'reflex';
+export type MasteryStatus = 'unseen' | 'weak' | 'slow' | 'stale' | 'familiar' | 'reflex';
 
 export interface PegMasteryMetrics {
   num: string;
@@ -266,4 +275,14 @@ export interface PegMasteryMetrics {
   accuracy: number | null; // 0..1
   dueAt: number | null;
   isDue: boolean;
+  /** Real-time FSRS retrievability R(t) in [0, 1], null when unseen */
+  retrievability: number | null;
+  /** FSRS memory stability in days, null when unseen */
+  stabilityDays: number | null;
+  /** Days elapsed since last review, null when unseen */
+  daysSinceReview: number | null;
+  /** True when card exhibits chronic lapses or repeated multi-day struggle (Leech) */
+  isLeech: boolean;
+  /** Timestamp of unresolved contextual miss from Digit Practice, if any */
+  contextMissAt: number | null;
 }

@@ -24,6 +24,7 @@ import {
   saveDailyQuest,
   saveOverride,
   savePegResetAt,
+  saveReviewLogOnly,
   saveStudySession,
 } from '../core/storage';
 import { syncCoordinator } from '../services/syncCoordinator';
@@ -69,8 +70,11 @@ export interface ProgressStoreState {
     rating: RatingLevel;
     responseMs: number;
     mode: DrillMode;
+    isRetry?: boolean;
+    isContextFeedback?: boolean;
   }) => Promise<ReviewLogEvent>;
   undoReview: (logId: string) => Promise<boolean>;
+  rebuildCardsForRetention: (targetRetention?: number) => Promise<void>;
   recordStudySession: (params: {
     mode: 'warmup' | 'practice';
     track?: Track;
@@ -126,7 +130,7 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
 
   recordReview: async (params) => {
     const prev = get();
-    const { deviceId } = useSyncStore.getState();
+    const { deviceId, settings } = useSyncStore.getState();
     const ts = Date.now();
     const cardKey = makeCardKey(params.num, params.track, params.direction);
     const log: ReviewLogEvent = {
@@ -139,10 +143,21 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
       responseMs: Math.max(50, Math.round(params.responseMs)),
       mode: params.mode,
       ts,
+      ...(params.isRetry ? { isRetry: true } : {}),
+      ...(params.isContextFeedback ? { isContextFeedback: true } : {}),
     };
 
-    const updatedCard = applyReviewToCard(prev.cards[cardKey], log);
-    const nextCards = { ...prev.cards, [cardKey]: updatedCard };
+    const existingCard = prev.cards[cardKey];
+    const shouldSkipCardWrite =
+      (Boolean(log.isRetry) && !existingCard) ||
+      (Boolean(log.isContextFeedback) && (!existingCard || existingCard.reps === 0));
+
+    const updatedCard = shouldSkipCardWrite
+      ? existingCard
+      : applyReviewToCard(existingCard, log, settings.targetRetention);
+    const nextCards = updatedCard
+      ? { ...prev.cards, [cardKey]: updatedCard }
+      : prev.cards;
     const nextLogs = [...prev.reviewLogs, log];
     const nextCardLogIndex = updateCardLogIndex(prev.cardLogIndex, log);
 
@@ -152,7 +167,11 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
       cardLogIndex: nextCardLogIndex,
     });
 
-    await saveCardAndLog(updatedCard, log);
+    if (updatedCard) {
+      await saveCardAndLog(updatedCard, log);
+    } else {
+      await saveReviewLogOnly(log);
+    }
     syncCoordinator.broadcastStateUpdated();
     syncCoordinator.scheduleAfterMutation();
     return log;
@@ -160,13 +179,19 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
 
   undoReview: async (logId) => {
     const prev = get();
+    const { settings } = useSyncStore.getState();
     const targetLog = prev.reviewLogs.find((l) => l.id === logId);
     if (!targetLog) return false;
 
     const cardKey = targetLog.cardKey;
     const nextLogs = prev.reviewLogs.filter((l) => l.id !== logId);
     const cardLogs = nextLogs.filter((l) => l.cardKey === cardKey);
-    const rebuiltMap = replayLogsToCardStates(cardLogs, prev.pegResetAt, prev.progressResetAt);
+    const rebuiltMap = replayLogsToCardStates(
+      cardLogs,
+      prev.pegResetAt,
+      prev.progressResetAt,
+      settings.targetRetention
+    );
     const rebuiltCard = rebuiltMap[cardKey] ?? null;
 
     const nextCards: Record<CardKey, StoredCardState> = { ...prev.cards };
@@ -195,6 +220,18 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
     syncCoordinator.broadcastStateUpdated();
     syncCoordinator.scheduleAfterMutation();
     return true;
+  },
+
+  rebuildCardsForRetention: async (targetRetention) => {
+    const prev = get();
+    const rebuiltCards = replayLogsToCardStates(
+      prev.reviewLogs,
+      prev.pegResetAt,
+      prev.progressResetAt,
+      targetRetention
+    );
+    set({ cards: rebuiltCards });
+    await replaceCardsStore(rebuiltCards);
   },
 
   recordStudySession: async (params) => {
@@ -314,10 +351,12 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
       }
     }
 
+    const { settings } = useSyncStore.getState();
     const rebuiltCards = replayLogsToCardStates(
       prev.reviewLogs,
       nextResetAt,
-      prev.progressResetAt
+      prev.progressResetAt,
+      settings.targetRetention
     );
     const nextCardLogIndex = buildCardLogIndex(
       prev.reviewLogs,

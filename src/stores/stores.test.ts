@@ -33,6 +33,7 @@ const storageMocks = vi.hoisted(() => ({
   saveOverride: vi.fn().mockResolvedValue(undefined),
   savePegResetAt: vi.fn().mockResolvedValue(undefined),
   savePegsMarkdown: vi.fn().mockResolvedValue(undefined),
+  saveReviewLogOnly: vi.fn().mockResolvedValue(undefined),
   saveSettings: vi.fn().mockResolvedValue(undefined),
   saveStudySession: vi.fn().mockResolvedValue(undefined),
 }));

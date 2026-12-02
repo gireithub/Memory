@@ -295,7 +295,8 @@ export function initAppRuntime(): () => void {
                   initialCards = replayLogsToCardStates(
                     data.reviewLogs,
                     initialPegResetAt,
-                    data.progressResetAt
+                    data.progressResetAt,
+                    data.settings.targetRetention
                   );
                   await Promise.all([
                     savePegResetAt(initialPegResetAt),
@@ -320,15 +321,13 @@ export function initAppRuntime(): () => void {
 
       if (!active) return;
 
-      // Ensure card states always reflect pegResetAt & progressResetAt
-      if (
-        (Object.keys(initialPegResetAt).length > 0 || data.progressResetAt > 0) &&
-        startupAutoResetNums.length === 0
-      ) {
+      // Always ensure card states reflect latest cognitive replay rules, resets, and targetRetention
+      if (data.reviewLogs.length > 0 && startupAutoResetNums.length === 0) {
         initialCards = replayLogsToCardStates(
           data.reviewLogs,
           initialPegResetAt,
-          data.progressResetAt
+          data.progressResetAt,
+          data.settings.targetRetention
         );
       }
 

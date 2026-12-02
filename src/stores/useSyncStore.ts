@@ -148,6 +148,13 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
     set({ settings: next });
     await saveSettings(next);
 
+    if (
+      patch.targetRetention !== undefined &&
+      patch.targetRetention !== prev.settings.targetRetention
+    ) {
+      await useProgressStore.getState().rebuildCardsForRetention(next.targetRetention);
+    }
+
     if (patch.icloudSyncPath !== undefined) {
       await get().refreshLocalBridge(next.icloudSyncPath);
     }

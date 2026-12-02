@@ -1248,7 +1248,8 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     const rebuiltCards = replayLogsToCardStates(
       bundle.reviewLogs,
       restoredResets,
-      restoredProgressResetAt
+      restoredProgressResetAt,
+      restoredSettings.targetRetention
     );
 
     const hasExtractedMedia = Object.keys(normalized.extractedMedia).length > 0;

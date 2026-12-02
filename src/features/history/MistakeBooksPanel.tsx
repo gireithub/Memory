@@ -4,6 +4,7 @@ import type { Track } from '../../types/peg';
 
 export interface MistakeBooksPanelProps {
   mistakesByTrack: Record<Track, string[]>;
+  leechesByTrack?: Record<Track, ReadonlySet<string>>;
   onEditPeg: (num: string) => void;
   onDrillTrack: (track: Track, nums: string[]) => void;
   onFilterLogs: (track: Track) => void;
@@ -37,6 +38,7 @@ const BUCKET_META: ReadonlyArray<{
 
 export const MistakeBooksPanel: React.FC<MistakeBooksPanelProps> = ({
   mistakesByTrack,
+  leechesByTrack,
   onEditPeg,
   onDrillTrack,
   onFilterLogs,
@@ -77,16 +79,34 @@ export const MistakeBooksPanel: React.FC<MistakeBooksPanelProps> = ({
                 </div>
                 {nums.length > 0 ? (
                   <div className="flex flex-wrap gap-1">
-                    {nums.slice(0, 8).map((n) => (
-                      <button
-                        key={n}
-                        type="button"
-                        onClick={() => onEditPeg(n)}
-                        className="touch-btn px-1.5 py-0.5 rounded-md bg-white dark:bg-[#0b1120] border border-slate-200/80 dark:border-slate-800 font-mono text-[11px] font-bold hover:border-indigo-400 cursor-pointer tabular-nums"
-                      >
-                        {n}
-                      </button>
-                    ))}
+                    {nums.slice(0, 8).map((n) => {
+                      const isLeech = Boolean(leechesByTrack?.[bucket.track]?.has(n));
+                      return (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => onEditPeg(n)}
+                          title={
+                            isLeech
+                              ? `顽固弱桩 ${n}：点击补充画面配图或更换更顺手的桩词`
+                              : `点击编辑数字桩 ${n}`
+                          }
+                          className={`touch-btn inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border font-mono text-[11px] font-bold hover:border-indigo-400 cursor-pointer tabular-nums ${
+                            isLeech
+                              ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-300/90 dark:border-amber-700/80 text-amber-900 dark:text-amber-200'
+                              : 'bg-white dark:bg-[#0b1120] border-slate-200/80 dark:border-slate-800'
+                          }`}
+                        >
+                          {isLeech && (
+                            <span
+                              className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"
+                              aria-hidden="true"
+                            />
+                          )}
+                          {n}
+                        </button>
+                      );
+                    })}
                     {nums.length > 8 && (
                       <span className="text-[11px] text-slate-400 px-1 tabular-nums">
                         +{nums.length - 8}

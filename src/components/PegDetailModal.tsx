@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,10 +9,12 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import { computePegMastery } from '../core/fsrsEngine';
 import { compressImageFile } from '../core/imageCompress';
 import { validateMajorCode } from '../core/pegParser';
 import { speakEnglishWord } from '../core/tts';
-import { usePegStore, useSyncStore, useUiStore } from '../stores';
+import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../stores';
+import type { Track } from '../types/peg';
 
 export const PegDetailModal: React.FC = () => {
   const editingPegNum = useUiStore((s) => s.editingPegNum);
@@ -26,9 +28,72 @@ export const PegDetailModal: React.FC = () => {
 
   const ttsRate = useSyncStore((s) => s.settings.ttsRate);
   const ttsVoiceName = useSyncStore((s) => s.settings.ttsVoiceName);
+  const targetResponseMs = useSyncStore((s) => s.settings.targetResponseMs);
+  const targetRetention = useSyncStore((s) => s.settings.targetRetention);
+  const primaryTrack = useSyncStore((s) => s.settings.primaryTrack);
+
+  const cards = useProgressStore((s) => s.cards);
+  const reviewLogs = useProgressStore((s) => s.reviewLogs);
+  const cardLogIndex = useProgressStore((s) => s.cardLogIndex);
+  const pegResetAt = useProgressStore((s) => s.pegResetAt);
+  const progressResetAt = useProgressStore((s) => s.progressResetAt);
 
   const peg = editingPegNum ? pegMap.get(editingPegNum) : undefined;
   const basePeg = editingPegNum ? basePegs.find((p) => p.num === editingPegNum) : undefined;
+
+  const memoryHealth = useMemo(() => {
+    if (!peg) return null;
+    const now = Date.now();
+    const tracksToCheck: Track[] = [primaryTrack, primaryTrack === 'zh' ? 'en' : 'zh', 'both'];
+    let primaryMetric = null;
+    let leechLapses = 0;
+    let isLeech = false;
+
+    for (const t of tracksToCheck) {
+      const m = computePegMastery(
+        peg.num,
+        t,
+        'forward',
+        cards,
+        reviewLogs,
+        targetResponseMs,
+        now,
+        peg.flaggedWeakTracks[t],
+        pegResetAt,
+        cardLogIndex,
+        progressResetAt,
+        targetRetention
+      );
+      if (t === primaryTrack && m.reps > 0) {
+        primaryMetric = m;
+      } else if (!primaryMetric && m.reps > 0) {
+        primaryMetric = m;
+      }
+      if (m.isLeech) {
+        isLeech = true;
+        leechLapses = Math.max(leechLapses, m.lapses);
+      }
+    }
+
+    if (!primaryMetric && !isLeech) return null;
+    return {
+      retrievability: primaryMetric?.retrievability ?? null,
+      stabilityDays: primaryMetric?.stabilityDays ?? null,
+      daysSinceReview: primaryMetric?.daysSinceReview ?? null,
+      isLeech,
+      leechLapses,
+    };
+  }, [
+    cardLogIndex,
+    cards,
+    peg,
+    pegResetAt,
+    primaryTrack,
+    progressResetAt,
+    reviewLogs,
+    targetResponseMs,
+    targetRetention,
+  ]);
 
   const [zhWord, setZhWord] = useState('');
   const [zhHint, setZhHint] = useState('');
@@ -193,6 +258,43 @@ export const PegDetailModal: React.FC = () => {
         </div>
 
         <div className="space-y-4 mt-4">
+          {memoryHealth && (
+            <div
+              className={`rounded-xl border px-3 py-2 text-xs space-y-1 ${
+                memoryHealth.isLeech
+                  ? 'bg-amber-50/80 dark:bg-amber-950/35 border-amber-200/90 dark:border-amber-800/80 text-amber-900 dark:text-amber-200'
+                  : 'bg-slate-50/80 dark:bg-[#1e293b]/55 border-slate-200/80 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
+                {memoryHealth.retrievability !== null && (
+                  <span>
+                    实时记忆保持率 <strong>{Math.round(memoryHealth.retrievability * 100)}%</strong>
+                  </span>
+                )}
+                {memoryHealth.stabilityDays !== null && (
+                  <span>
+                    稳定性 <strong>{memoryHealth.stabilityDays.toFixed(1)} 天</strong>
+                  </span>
+                )}
+                {memoryHealth.daysSinceReview !== null && memoryHealth.daysSinceReview >= 1 && (
+                  <span>
+                    距上次复习 <strong>{Math.floor(memoryHealth.daysSinceReview)} 天</strong>
+                  </span>
+                )}
+              </div>
+              {memoryHealth.isLeech && (
+                <div className="flex items-start gap-1.5 text-[11px] font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    顽固弱桩（累计遗忘 {memoryHealth.leechLapses}{' '}
+                    次）：继续硬刷效率低，建议补充画面配图、重写生动故事或直接换一个更顺手的桩词。
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Per-track Weak Flags */}
           <div className="rounded-xl bg-slate-50 dark:bg-[#1e293b]/70 border border-slate-200/80 dark:border-slate-800 p-3 space-y-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-600 dark:text-slate-300">

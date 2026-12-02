@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Moon, Sun, Volume2 } from 'lucide-react';
+import { normalizeTargetRetention, TARGET_RETENTION_PRESETS } from '../../core/fsrsEngine';
 import { listEnglishVoices, speakEnglishWord, type VoiceOption } from '../../core/tts';
 import { useSyncStore } from '../../stores';
 
@@ -102,6 +103,40 @@ export const TrainingPrefsPanel: React.FC = () => {
                   {(ms / 1000).toFixed(1)}s
                 </button>
               ))}
+            </div>
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5 tabular-nums">
+              FSRS-5 目标记忆保持率（越高复习越紧凑、条件反射越稳）：
+              <strong>{Math.round(normalizeTargetRetention(settings.targetRetention) * 100)}%</strong>
+            </label>
+            <div className="grid grid-cols-4 gap-1.5">
+              {TARGET_RETENTION_PRESETS.map((ret) => {
+                const active = normalizeTargetRetention(settings.targetRetention) === ret;
+                const label =
+                  ret === 0.88
+                    ? '88% 轻松'
+                    : ret === 0.9
+                      ? '90% 标准'
+                      : ret === 0.92
+                        ? '92% 推荐'
+                        : '95% 强反射';
+                return (
+                  <button
+                    key={ret}
+                    type="button"
+                    onClick={() => void updateSettings({ targetRetention: ret })}
+                    className={`touch-btn py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer tabular-nums ${
+                      active
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 dark:bg-[#0b1120] border-slate-200/80 dark:border-slate-800 hover:border-indigo-400'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

@@ -8,11 +8,13 @@ import {
   TrackSegmentedControl,
 } from '../../components/TrackDirectionBar';
 import type { DailyQuestStage } from '../../core/dailyQuests';
+import { insertRetryWithSpacing } from '../../core/cognitiveScheduler';
 import { computeMedian, computePegMastery } from '../../core/fsrsEngine';
 import { PEG_GROUPS } from '../../core/pegParser';
 import { shuffleArray } from '../../core/shuffle';
 import { speakEnglishWord } from '../../core/tts';
 import { useCardTapZones } from '../../hooks/useCardTapZones';
+import { usePauseableTimer } from '../../hooks/usePauseableTimer';
 import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
 import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
 import type {
@@ -25,7 +27,9 @@ import type {
 
 interface SpeedDeckItem {
   peg: MergedPeg;
+  direction: Direction;
   isRetry?: boolean;
+  isPadding?: boolean;
 }
 
 interface SpeedResultItem {
@@ -35,7 +39,7 @@ interface SpeedResultItem {
 }
 
 interface SpeedUndoEntry {
-  reviewLogId: string;
+  reviewLogId: string | null;
   idx: number;
   deck: SpeedDeckItem[];
   responseMs: number;
@@ -95,7 +99,12 @@ export const SpeedDrillView: React.FC = () => {
   const [requeueHint, setRequeueHint] = useState<string | null>(null);
   const [undoStack, setUndoStack] = useState<SpeedUndoEntry[]>([]);
 
-  const shownAtRef = useRef<number>(performance.now());
+  const {
+    startedAtRef: shownAtRef,
+    pausedAtRef,
+    resetTimer: resetSpeedTimer,
+    readElapsedMs: readSpeedElapsedMs,
+  } = usePauseableTimer(phase === 'running' && !revealed && Boolean(deck[idx]));
   const handledNonceRef = useRef<number>(0);
   const isMistakeRetryRef = useRef<boolean>(false);
   const submittingRef = useRef<boolean>(false);
@@ -105,6 +114,8 @@ export const SpeedDrillView: React.FC = () => {
     const learned: MergedPeg[] = [];
     const unseen: MergedPeg[] = [];
     const weak: MergedPeg[] = [];
+    const stale: MergedPeg[] = [];
+    const familiar: MergedPeg[] = [];
     const groupLearned: Record<string, number> = {};
 
     for (const p of pegs) {
@@ -119,19 +130,25 @@ export const SpeedDrillView: React.FC = () => {
         p.flaggedWeakTracks[track],
         pegResetAt,
         cardLogIndex,
-        progressResetAt
+        progressResetAt,
+        settings.targetRetention
       );
       if (m.reps > 0) {
         learned.push(p);
         groupLearned[p.group] = (groupLearned[p.group] ?? 0) + 1;
+        if (m.status === 'reflex' || m.status === 'familiar') {
+          familiar.push(p);
+        }
       } else {
         unseen.push(p);
       }
       if (m.status === 'weak' || m.status === 'slow') {
         weak.push(p);
+      } else if (m.status === 'stale') {
+        stale.push(p);
       }
     }
-    return { learned, unseen, weak, groupLearned };
+    return { learned, unseen, weak, stale, familiar, groupLearned };
   }, [
     cardLogIndex,
     cards,
@@ -141,6 +158,7 @@ export const SpeedDrillView: React.FC = () => {
     progressResetAt,
     reviewLogs,
     settings.targetResponseMs,
+    settings.targetRetention,
     track,
   ]);
 
@@ -152,14 +170,19 @@ export const SpeedDrillView: React.FC = () => {
   }, [phase, pool, poolStats.learned.length]);
 
   const startRound = useCallback(
-    (items: MergedPeg[], nextTrack = track, nextDir = direction) => {
+    (
+      items: MergedPeg[],
+      nextTrack = track,
+      nextDir = direction,
+      options?: { preserveOrder?: boolean }
+    ) => {
       if (items.length === 0) return;
-      const shuffled = shuffleArray(items);
+      const ordered = options?.preserveOrder ? [...items] : shuffleArray(items);
       submittingRef.current = false;
       setTrack(nextTrack);
       setDirection(nextDir);
-      setInitialDeckPegs(shuffled);
-      setDeck(shuffled.map((peg) => ({ peg })));
+      setInitialDeckPegs(ordered);
+      setDeck(ordered.map((peg) => ({ peg, direction: nextDir })));
       setIdx(0);
       setRevealed(false);
       setResponseMs(0);
@@ -168,9 +191,9 @@ export const SpeedDrillView: React.FC = () => {
       setRequeueHint(null);
       setUndoStack([]);
       setPhase('running');
-      shownAtRef.current = performance.now();
+      resetSpeedTimer();
     },
-    [direction, track]
+    [direction, resetSpeedTimer, track]
   );
 
   // Hide bottom tab bar on mobile during active speed drill
@@ -196,7 +219,9 @@ export const SpeedDrillView: React.FC = () => {
         .map((n) => pegMap.get(n))
         .filter((p): p is MergedPeg => Boolean(p));
       if (selected.length > 0) {
-        startRound(selected, t, d);
+        startRound(selected, t, d, {
+          preserveOrder: Boolean(trainIntent.questStage.preserveOrder),
+        });
       }
       return;
     }
@@ -221,8 +246,9 @@ export const SpeedDrillView: React.FC = () => {
     if (pool === 'learned') return poolStats.learned;
     if (pool === 'unseen') return poolStats.unseen;
     if (pool === 'weak') return poolStats.weak;
+    if (pool === 'stale') return poolStats.stale;
     return pegs.filter((p) => p.group === pool);
-  }, [pegs, pool, poolStats.learned, poolStats.unseen, poolStats.weak]);
+  }, [pegs, pool, poolStats.learned, poolStats.stale, poolStats.unseen, poolStats.weak]);
 
   const currentItem = deck[idx];
   const current = currentItem ? (pegMap.get(currentItem.peg.num) ?? currentItem.peg) : undefined;
@@ -230,19 +256,28 @@ export const SpeedDrillView: React.FC = () => {
   // Reset high-precision start timestamp on each new unrevealed card (zero setInterval!)
   useEffect(() => {
     if (phase !== 'running' || revealed || !current) return;
-    shownAtRef.current = performance.now();
-  }, [current, idx, phase, revealed]);
+    resetSpeedTimer();
+  }, [current, idx, phase, resetSpeedTimer, revealed]);
 
   const handleReveal = useCallback(() => {
     if (phase !== 'running' || revealed || !current) return;
-    const ms = Math.max(50, Math.round(performance.now() - shownAtRef.current));
+    const ms = readSpeedElapsedMs();
     setResponseMs(ms);
     setRevealed(true);
     setRequeueHint(null);
     if (settings.ttsAutoPlay && (track === 'en' || track === 'both')) {
       speakEnglishWord(current.enWord, { rate: settings.ttsRate, voiceName: settings.ttsVoiceName });
     }
-  }, [current, phase, revealed, settings.ttsAutoPlay, settings.ttsRate, settings.ttsVoiceName, track]);
+  }, [
+    current,
+    phase,
+    readSpeedElapsedMs,
+    revealed,
+    settings.ttsAutoPlay,
+    settings.ttsRate,
+    settings.ttsVoiceName,
+    track,
+  ]);
 
   const handleJudge = useCallback(
     async (passed: boolean) => {
@@ -259,33 +294,46 @@ export const SpeedDrillView: React.FC = () => {
         };
 
         const peg = pegMap.get(currentItem.peg.num) ?? currentItem.peg;
-        const target = settings.targetResponseMs;
-        let rating: RatingLevel = 1;
-        if (passed) {
-          rating = responseMs <= target ? 4 : responseMs <= target * 2 ? 3 : 2;
+        const isSilentPaddingPass = Boolean(currentItem.isPadding && passed);
+        let reviewLogId: string | null = null;
+
+        if (!isSilentPaddingPass) {
+          const target = settings.targetResponseMs;
+          let rating: RatingLevel = 1;
+          if (passed) {
+            rating = responseMs <= target ? 4 : responseMs <= target * 2 ? 3 : 2;
+          }
+
+          const log = await recordReview({
+            num: peg.num,
+            track,
+            direction,
+            rating,
+            responseMs,
+            mode: 'speed',
+            isRetry: Boolean(currentItem.isRetry && !currentItem.isPadding),
+          });
+          reviewLogId = log.id;
         }
 
-        const log = await recordReview({
-          num: peg.num,
-          track,
-          direction,
-          rating,
-          responseMs,
-          mode: 'speed',
-        });
-
         let nextFirstResults = firstAttemptResults;
-        if (!currentItem.isRetry) {
+        if (!currentItem.isRetry && !currentItem.isPadding) {
           nextFirstResults = [...firstAttemptResults, { peg, responseMs, passed }];
           setFirstAttemptResults(nextFirstResults);
         }
 
         let nextDeckLen = deck.length;
         if (!passed) {
-          nextDeckLen = deck.length + 1;
-          setDeck((prev) => [...prev, { peg, isRetry: true }]);
+          const spaced = insertRetryWithSpacing({
+            queue: deck,
+            currentIndex: idx,
+            failedItem: { peg, direction, isRetry: true },
+            paddingPool: poolStats.familiar,
+          });
+          nextDeckLen = spaced.nextQueue.length;
+          setDeck(spaced.nextQueue);
           setRetryCount((n) => n + 1);
-          setRequeueHint(`数字 ${peg.num} 已加入队尾重练`);
+          setRequeueHint(`数字 ${peg.num} 将在稍后间隔重练`);
         } else {
           setRequeueHint(null);
         }
@@ -304,8 +352,8 @@ export const SpeedDrillView: React.FC = () => {
             }).then((res) => setQuestResult(res));
           }
         } else {
-          setUndoStack((prev) => [...prev, { reviewLogId: log.id, ...snapshotBase }]);
-          shownAtRef.current = performance.now();
+          setUndoStack((prev) => [...prev, { reviewLogId, ...snapshotBase }]);
+          resetSpeedTimer();
           setIdx((i) => i + 1);
           setRevealed(false);
         }
@@ -323,8 +371,10 @@ export const SpeedDrillView: React.FC = () => {
       idx,
       pegMap,
       phase,
+      poolStats.familiar,
       recordReview,
       requeueHint,
+      resetSpeedTimer,
       responseMs,
       retryCount,
       revealed,
@@ -338,7 +388,9 @@ export const SpeedDrillView: React.FC = () => {
     submittingRef.current = true;
     try {
       const entry = undoStack[undoStack.length - 1];
-      await undoReview(entry.reviewLogId);
+      if (entry.reviewLogId) {
+        await undoReview(entry.reviewLogId);
+      }
       setUndoStack((prev) => prev.slice(0, -1));
       setDeck(entry.deck);
       setIdx(entry.idx);
@@ -472,6 +524,9 @@ export const SpeedDrillView: React.FC = () => {
               <option value="weak">
                 仅【{TRACK_LABELS[track]}】红/橙慢桩与弱桩（{poolStats.weak.length} 个）
               </option>
+              <option value="stale">
+                仅久未复习/衰减桩（{poolStats.stale.length} 个）
+              </option>
               <option value="all">全部 110 桩</option>
               {PEG_GROUPS.map((g) => {
                 const gCount = poolStats.groupLearned[g.id] ?? 0;
@@ -555,7 +610,9 @@ export const SpeedDrillView: React.FC = () => {
               if (selected.length > 0) {
                 isMistakeRetryRef.current = false;
                 setQuestResult(null);
-                startRound(selected, activeQuest.track, activeQuest.direction ?? 'forward');
+                startRound(selected, activeQuest.track, activeQuest.direction ?? 'forward', {
+                  preserveOrder: Boolean(activeQuest.preserveOrder),
+                });
               }
             }}
           />
@@ -722,6 +779,7 @@ export const SpeedDrillView: React.FC = () => {
               key={`${idx}-${current?.num ?? ''}`}
               running={phase === 'running' && !revealed}
               startedAtRef={shownAtRef}
+              pausedAtRef={pausedAtRef}
               frozenMs={responseMs}
               targetMs={settings.targetResponseMs}
               colorByTarget
@@ -751,7 +809,7 @@ export const SpeedDrillView: React.FC = () => {
             className="shrink-0 h-11 px-3.5 pt-2 flex items-center justify-between gap-2"
           >
             <div className="flex items-center gap-1.5 min-w-0">
-              {currentItem.isRetry && (
+              {currentItem.isRetry && !currentItem.isPadding && (
                 <span className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25">
                   错题重练
                 </span>

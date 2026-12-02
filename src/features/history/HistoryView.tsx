@@ -12,7 +12,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { formatLocalDate } from '../../core/curriculum';
-import { computeMedian, getPegResetTimestamp } from '../../core/fsrsEngine';
+import { computeMedian, computePegMastery, getPegResetTimestamp } from '../../core/fsrsEngine';
 import {
   buildCalendarHeatmap,
   buildDailyHistory,
@@ -21,7 +21,7 @@ import {
   formatDurationShort,
   type DayStudySummary,
 } from '../../core/studyHistory';
-import { usePegStore, useProgressStore, useUiStore } from '../../stores';
+import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
 import type { DrillMode, RatingLevel, Track } from '../../types/peg';
 import { ActivityCalendar } from './ActivityCalendar';
 import { DailyNoteEditor } from './DailyNoteEditor';
@@ -69,12 +69,17 @@ export const HistoryView: React.FC = () => {
   const pegs = usePegStore((s) => s.pegs);
   const pegMap = usePegStore((s) => s.pegMap);
 
+  const cards = useProgressStore((s) => s.cards);
+  const cardLogIndex = useProgressStore((s) => s.cardLogIndex);
   const rawReviewLogs = useProgressStore((s) => s.reviewLogs);
   const rawStudySessions = useProgressStore((s) => s.studySessions);
   const dailyNotes = useProgressStore((s) => s.dailyNotes);
   const pegResetAt = useProgressStore((s) => s.pegResetAt);
   const progressResetAt = useProgressStore((s) => s.progressResetAt);
   const saveDailyStudyNote = useProgressStore((s) => s.saveDailyStudyNote);
+
+  const targetResponseMs = useSyncStore((s) => s.settings.targetResponseMs);
+  const targetRetention = useSyncStore((s) => s.settings.targetRetention);
 
   const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
   const launchTrain = useUiStore((s) => s.launchTrain);
@@ -89,12 +94,12 @@ export const HistoryView: React.FC = () => {
     [todayStr]: true,
   }));
 
-  // Respect global progressResetAt watermark for stats, mistake books, and timeline consistency
+  // Respect global progressResetAt watermark and exclude silent context-only feedback logs
   const reviewLogs = useMemo(
     () =>
-      progressResetAt > 0
-        ? rawReviewLogs.filter((l) => l.ts >= progressResetAt)
-        : rawReviewLogs,
+      rawReviewLogs.filter(
+        (l) => !l.isContextFeedback && (progressResetAt <= 0 || l.ts >= progressResetAt)
+      ),
     [progressResetAt, rawReviewLogs]
   );
 
@@ -123,10 +128,14 @@ export const HistoryView: React.FC = () => {
   const calendarCells = useMemo(() => buildCalendarHeatmap(dayMap, 91), [dayMap]);
 
   const overallStats = useMemo(() => {
+    const primaryLogs = reviewLogs.filter((l) => !l.isRetry);
     const totalReviews = reviewLogs.length;
-    const passed = reviewLogs.filter((l) => l.rating >= 2).length;
-    const accuracy = totalReviews > 0 ? Math.round((passed / totalReviews) * 100) : null;
-    const medianMs = computeMedian(reviewLogs.map((l) => l.responseMs));
+    const passed = primaryLogs.filter((l) => l.rating >= 2).length;
+    const accuracy = primaryLogs.length > 0 ? Math.round((passed / primaryLogs.length) * 100) : null;
+    const validTimes = primaryLogs.filter((l) => l.responseMs <= 15_000).map((l) => l.responseMs);
+    const medianMs = computeMedian(
+      validTimes.length > 0 ? validTimes : reviewLogs.map((l) => l.responseMs)
+    );
     const durationMs = estimateStudyDurationMs(reviewLogs, studySessions);
     return {
       totalReviews,
@@ -137,17 +146,55 @@ export const HistoryView: React.FC = () => {
     };
   }, [reviewLogs, studySessions]);
 
-  // Independent mistake buckets per track (zh / en / both strictly separated, respecting pegResetAt & progressResetAt)
-  const mistakesByTrack = useMemo(() => {
+  // Independent mistake buckets + leech sets per track
+  const { mistakesByTrack, leechesByTrack } = useMemo(() => {
+    const now = Date.now();
     const sets: Record<Track, Set<string>> = {
       zh: new Set<string>(),
       en: new Set<string>(),
       both: new Set<string>(),
     };
+    const leeches: Record<Track, Set<string>> = {
+      zh: new Set<string>(),
+      en: new Set<string>(),
+      both: new Set<string>(),
+    };
     for (const peg of pegs) {
-      if (peg.flaggedWeakTracks.zh) sets.zh.add(peg.num);
-      if (peg.flaggedWeakTracks.en) sets.en.add(peg.num);
-      if (peg.flaggedWeakTracks.both) sets.both.add(peg.num);
+      for (const t of ['zh', 'en', 'both'] as const) {
+        if (peg.flaggedWeakTracks[t]) sets[t].add(peg.num);
+        const fM = computePegMastery(
+          peg.num,
+          t,
+          'forward',
+          cards,
+          rawReviewLogs,
+          targetResponseMs,
+          now,
+          peg.flaggedWeakTracks[t],
+          pegResetAt,
+          cardLogIndex,
+          progressResetAt,
+          targetRetention
+        );
+        const rM = computePegMastery(
+          peg.num,
+          t,
+          'reverse',
+          cards,
+          rawReviewLogs,
+          targetResponseMs,
+          now,
+          peg.flaggedWeakTracks[t],
+          pegResetAt,
+          cardLogIndex,
+          progressResetAt,
+          targetRetention
+        );
+        if (fM.isLeech || rM.isLeech) {
+          leeches[t].add(peg.num);
+          sets[t].add(peg.num);
+        }
+      }
     }
     for (const log of reviewLogs) {
       if (log.rating !== 1) continue;
@@ -156,12 +203,31 @@ export const HistoryView: React.FC = () => {
       if (effectiveReset > 0 && log.ts < effectiveReset) continue;
       sets[log.track].add(log.num);
     }
+    const sortByLeechFirst = (set: Set<string>, leechSet: Set<string>) =>
+      Array.from(set).sort((a, b) => {
+        const aL = leechSet.has(a) ? 0 : 1;
+        const bL = leechSet.has(b) ? 0 : 1;
+        return aL - bL || a.localeCompare(b);
+      });
     return {
-      zh: Array.from(sets.zh).sort(),
-      en: Array.from(sets.en).sort(),
-      both: Array.from(sets.both).sort(),
+      mistakesByTrack: {
+        zh: sortByLeechFirst(sets.zh, leeches.zh),
+        en: sortByLeechFirst(sets.en, leeches.en),
+        both: sortByLeechFirst(sets.both, leeches.both),
+      },
+      leechesByTrack: leeches,
     };
-  }, [pegResetAt, pegs, progressResetAt, reviewLogs]);
+  }, [
+    cardLogIndex,
+    cards,
+    pegResetAt,
+    pegs,
+    progressResetAt,
+    rawReviewLogs,
+    reviewLogs,
+    targetResponseMs,
+    targetRetention,
+  ]);
 
   const filteredDays = useMemo(() => {
     const filteredLogs = reviewLogs.filter((log) => {
@@ -318,6 +384,7 @@ export const HistoryView: React.FC = () => {
       {/* Per-Track Independent Mistake Books */}
       <MistakeBooksPanel
         mistakesByTrack={mistakesByTrack}
+        leechesByTrack={leechesByTrack}
         onEditPeg={setEditingPegNum}
         onDrillTrack={(track, nums) =>
           launchTrain({

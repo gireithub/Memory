@@ -422,4 +422,58 @@ describe('dailyQuests generator', () => {
       false
     );
   });
+
+  it('activates Backlog Protection on >25 due cards and adds automatic confusion-pair stage once learned pairs exist', () => {
+    const now = new Date(2026, 11, 15, 10, 0, 0).getTime();
+    const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01' };
+    const cards: Record<CardKey, StoredCardState> = {};
+
+    // Create 30 due forward cards including mirror & leading-zero pairs (0..9 + 00..19)
+    const learnedNums = [
+      '0', '1', '2', '3', '7', '00', '01', '02', '03', '07',
+      '12', '21', '13', '31', '14', '41', '17', '71', '24', '42',
+      '25', '52', '27', '72', '34', '43', '36', '63', '47', '74',
+    ];
+    for (const num of learnedNums) {
+      const cardKey = makeCardKey(num, 'zh', 'forward');
+      const card = createEmptyCard(new Date(now - 5 * 86_400_000));
+      card.due = new Date(now - 3600_000);
+      card.stability = 4;
+      card.last_review = new Date(now - 5 * 86_400_000);
+      cards[cardKey] = {
+        cardKey,
+        num,
+        track: 'zh',
+        direction: 'forward',
+        card,
+        reps: 2,
+        lapses: 0,
+        recentMs: [1400],
+        firstReviewedAt: now - 10 * 86_400_000,
+        lastReviewedAt: now - 5 * 86_400_000,
+      };
+    }
+
+    const stages = generateDailyQuests({
+      date: '2026-12-15',
+      track: 'zh',
+      pegs,
+      cards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+
+    // Backlog protection throttles new learning stage from 10 down to 5
+    const newStage = stages.find((s) => s.id === 'flashcard-new');
+    expect(newStage?.questionCount).toBe(5);
+    expect(newStage?.isNewLearning).toBe(true);
+
+    // Confusion-pair discrimination stage is automatically generated with preserveOrder: true
+    const confusionStage = stages.find((s) => s.id === 'speed-confusion');
+    expect(confusionStage).toBeDefined();
+    expect(confusionStage?.preserveOrder).toBe(true);
+    expect((confusionStage?.targetNums ?? []).length).toBeGreaterThanOrEqual(6);
+  });
 });

@@ -538,7 +538,12 @@ export function mergeSyncBundles(
   }
 
   // mergedLogs is already filtered >= mergedProgressResetAt, ensuring type & runtime safety
-  const rebuiltCards = replayLogsToCardStates(mergedLogs, mergedPegResetAt);
+  const rebuiltCards = replayLogsToCardStates(
+    mergedLogs,
+    mergedPegResetAt,
+    0,
+    mergedSettings.targetRetention
+  );
 
   const mergedBundle: SyncBundleV2 = {
     version: 2,

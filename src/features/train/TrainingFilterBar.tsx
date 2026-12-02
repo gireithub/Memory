@@ -13,6 +13,7 @@ export interface ScopeCounts {
   unseen: number;
   due: number;
   weak: number;
+  stale: number;
   groupLearned: Record<string, number>;
 }
 
@@ -54,6 +55,8 @@ function getScopeSummaryLabel(scope: string): string {
       return '已学';
     case 'weak':
       return '慢/弱桩';
+    case 'stale':
+      return '久未复习';
     default:
       return scope;
   }
@@ -160,6 +163,9 @@ export const TrainingFilterBar: React.FC<TrainingFilterBarProps> = ({
               <option value="learned">仅已学巩固（已学 {scopeCounts.learned} 个）</option>
               <option value="weak">
                 仅【{TRACK_LABELS[track]}】慢桩/弱桩（{scopeCounts.weak} 个）
+              </option>
+              <option value="stale">
+                仅久未复习/衰减桩（{scopeCounts.stale} 个）
               </option>
               {PEG_GROUPS.map((g) => {
                 const gCount = scopeCounts.groupLearned[g.id] ?? 0;

@@ -263,13 +263,17 @@ describe('fsrsEngine', () => {
     }
 
     // Last 6 ratings for key drop the initial rating=1
-    expect(incremental.get(key)).toEqual({
+    expect(incremental.get(key)).toMatchObject({
       recentRatings: [2, 3, 4, 4, 4, 3],
       lastRating: 3,
+      slowDayCount: 1,
+      contextMissAt: 0,
     });
-    expect(incremental.get(otherKey)).toEqual({
+    expect(incremental.get(otherKey)).toMatchObject({
       recentRatings: [3],
       lastRating: 3,
+      slowDayCount: 0,
+      contextMissAt: 0,
     });
 
     const cards = replayLogsToCardStates(sequence);
@@ -277,5 +281,152 @@ describe('fsrsEngine', () => {
     expect(computePegMastery('42', 'en', 'reverse', cards, [], 1500, nowMs, false, undefined, incremental)).toEqual(
       computePegMastery('42', 'en', 'reverse', cards, sequence, 1500, nowMs, false)
     );
+  });
+
+  it('prevents same-session retries and non-due speed cramming from polluting FSRS or speed stats', () => {
+    const t0 = new Date('2026-12-01T08:00:00Z').getTime();
+    const key = makeCardKey('17', 'zh', 'forward');
+
+    // Initial lapse -> retry 60s later in 600ms (working memory echo)
+    const missLog: ReviewLogEvent = {
+      id: 'm1',
+      cardKey: key,
+      num: '17',
+      track: 'zh',
+      direction: 'forward',
+      rating: 1,
+      responseMs: 3800,
+      mode: 'flashcard',
+      ts: t0,
+    };
+    const retryLog: ReviewLogEvent = {
+      id: 'm2',
+      cardKey: key,
+      num: '17',
+      track: 'zh',
+      direction: 'forward',
+      rating: 4,
+      responseMs: 600,
+      mode: 'flashcard',
+      ts: t0 + 60_000,
+      isRetry: true,
+    };
+
+    const afterMiss = applyReviewToCard(undefined, missLog);
+    const afterRetry = applyReviewToCard(afterMiss, retryLog);
+    expect(afterRetry).toEqual(afterMiss);
+    expect(afterRetry.recentMs).toEqual([3800]);
+    expect(afterRetry.lapses).toBe(1);
+
+    // Same-day non-due speed cramming does not advance FSRS stability/due
+    const key2 = makeCardKey('24', 'zh', 'forward');
+    const easyFlashcard: ReviewLogEvent = {
+      id: 'f1',
+      cardKey: key2,
+      num: '24',
+      track: 'zh',
+      direction: 'forward',
+      rating: 4,
+      responseMs: 1100,
+      mode: 'flashcard',
+      ts: t0,
+    };
+    const sameDaySpeedPass: ReviewLogEvent = {
+      id: 's1',
+      cardKey: key2,
+      num: '24',
+      track: 'zh',
+      direction: 'forward',
+      rating: 4,
+      responseMs: 900,
+      mode: 'speed',
+      ts: t0 + 3600_000, // 1 hour later, card is NOT due
+    };
+    const c1 = applyReviewToCard(undefined, easyFlashcard);
+    const c2 = applyReviewToCard(c1, sameDaySpeedPass);
+    expect(c2.card.due.getTime()).toBe(c1.card.due.getTime());
+    expect(c2.card.stability).toBe(c1.card.stability);
+    expect(c2.recentMs).toEqual([1100, 900]);
+
+    // Same-day 2 reps must NOT falsely qualify as reflex (requires cross-day consolidation)
+    const mSameDay = computePegMastery('24', 'zh', 'forward', { [key2]: c2 }, [easyFlashcard, sameDaySpeedPass], 1500, t0 + 3605_000);
+    expect(mSameDay.status).toBe('familiar');
+  });
+
+  it('transitions long-unreviewed reflex cards to stale based on real-time FSRS retrievability R(t)', () => {
+    const t0 = new Date('2026-10-01T08:00:00Z').getTime();
+    const key = makeCardKey('47', 'zh', 'forward');
+    const logs: ReviewLogEvent[] = [
+      { id: '1', cardKey: key, num: '47', track: 'zh', direction: 'forward', rating: 4, responseMs: 1000, mode: 'flashcard', ts: t0 },
+      { id: '2', cardKey: key, num: '47', track: 'zh', direction: 'forward', rating: 4, responseMs: 950, mode: 'speed', ts: t0 + 86_400_000 },
+    ];
+    const cards = replayLogsToCardStates(logs);
+
+    // 2 days later: still fresh reflex
+    const fresh = computePegMastery('47', 'zh', 'forward', cards, logs, 1500, t0 + 2 * 86_400_000);
+    expect(fresh.status).toBe('reflex');
+    expect(fresh.retrievability).not.toBeNull();
+    expect(fresh.retrievability!).toBeGreaterThan(0.9);
+
+    // 90 days later without review: retrievability decayed -> stale!
+    const decayed = computePegMastery('47', 'zh', 'forward', cards, logs, 1500, t0 + 90 * 86_400_000);
+    expect(decayed.status).toBe('stale');
+    expect(decayed.isDue).toBe(true);
+    expect(decayed.retrievability!).toBeLessThan(0.82);
+  });
+
+  it('filters >15s distraction outliers, detects leeches, and gently pulls due on Digit Practice context miss', () => {
+    const t0 = new Date('2026-12-01T08:00:00Z').getTime();
+    const key = makeCardKey('88', 'zh', 'forward');
+    const logs: ReviewLogEvent[] = [
+      { id: '1', cardKey: key, num: '88', track: 'zh', direction: 'forward', rating: 4, responseMs: 1000, mode: 'flashcard', ts: t0 },
+      // Distraction outlier (45 seconds phone call) -> excluded from recentMs
+      { id: '2', cardKey: key, num: '88', track: 'zh', direction: 'forward', rating: 2, responseMs: 45_000, mode: 'flashcard', ts: t0 + 86_400_000 },
+    ];
+    const cards = replayLogsToCardStates(logs);
+    expect(cards[key].recentMs).toEqual([1000]);
+
+    // Contextual feedback from Digit Practice pulls due date forward WITHOUT resetting stability
+    const matureStability = cards[key].card.stability;
+    const ctxMissTs = t0 + 2 * 86_400_000;
+    const ctxLog: ReviewLogEvent = {
+      id: 'ctx1',
+      cardKey: key,
+      num: '88',
+      track: 'zh',
+      direction: 'forward',
+      rating: 2,
+      responseMs: 3000,
+      mode: 'practice',
+      ts: ctxMissTs,
+      isContextFeedback: true,
+    };
+    const afterCtx = replayLogsToCardStates([...logs, ctxLog]);
+    expect(afterCtx[key].card.stability).toBe(matureStability);
+    expect(afterCtx[key].card.due.getTime()).toBeLessThanOrEqual(ctxMissTs);
+    expect(afterCtx[key].lastContextMissAt).toBe(ctxMissTs);
+
+    // Leech detection at 4 lapses
+    const leechKey = makeCardKey('63', 'zh', 'forward');
+    const leechLogs: ReviewLogEvent[] = [0, 1, 2, 3].map((i) => ({
+      id: `l-${i}`,
+      cardKey: leechKey,
+      num: '63',
+      track: 'zh',
+      direction: 'forward',
+      rating: 1,
+      responseMs: 4000,
+      mode: 'flashcard',
+      ts: t0 + i * 86_400_000,
+    }));
+    const leechCards = replayLogsToCardStates(leechLogs);
+    const leechMetrics = computePegMastery('63', 'zh', 'forward', leechCards, leechLogs, 1500, t0 + 4 * 86_400_000);
+    expect(leechMetrics.isLeech).toBe(true);
+    expect(leechMetrics.status).toBe('weak');
+
+    // Target retention controls interval tightness (higher retention -> shorter due interval)
+    const r88 = applyReviewToCard(undefined, logs[0], 0.88);
+    const r95 = applyReviewToCard(undefined, logs[0], 0.95);
+    expect(r95.card.due.getTime()).toBeLessThan(r88.card.due.getTime());
   });
 });

@@ -17,6 +17,16 @@ import { QuestCompletionCard, QuestInlineBadge } from '../../components/QuestSta
 import type { DirectionSelection } from '../../components/TrackDirectionBar';
 import type { DailyQuestStage } from '../../core/dailyQuests';
 import {
+  applySiblingSoftBurying,
+  buildTwoPhaseNewQueue,
+  insertRetryWithSpacing,
+  prioritizeDueQueue,
+  SIBLING_BURY_WINDOW_MS,
+  spreadSameGroupAdjacent,
+  type PrioritizedDueCandidate,
+  type SessionQueueItem,
+} from '../../core/cognitiveScheduler';
+import {
   computeMedian,
   computePegMastery,
   makeCardKey,
@@ -26,6 +36,7 @@ import {
 import { shuffleArray } from '../../core/shuffle';
 import { speakEnglishWord } from '../../core/tts';
 import { useCardTapZones } from '../../hooks/useCardTapZones';
+import { usePauseableTimer } from '../../hooks/usePauseableTimer';
 import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
 import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
 import type {
@@ -37,16 +48,12 @@ import type {
 } from '../../types/peg';
 import { TrainingFilterBar } from '../train/TrainingFilterBar';
 
-type ScopeMode = 'smart' | 'unseen' | 'learned' | 'weak' | string;
+type ScopeMode = 'smart' | 'unseen' | 'learned' | 'weak' | 'stale' | string;
 
-interface QueueItem {
-  peg: MergedPeg;
-  direction: Direction;
-  isRetry?: boolean;
-}
+type QueueItem = SessionQueueItem;
 
 interface FlashcardUndoEntry {
-  reviewLogId: string;
+  reviewLogId: string | null;
   index: number;
   queue: QueueItem[];
   responseMs: number;
@@ -126,7 +133,13 @@ export const FlashcardView: React.FC = () => {
   const [requeueHint, setRequeueHint] = useState<string | null>(null);
   const [undoStack, setUndoStack] = useState<FlashcardUndoEntry[]>([]);
 
-  const cardShownAtRef = useRef<number>(performance.now());
+  const {
+    startedAtRef: cardShownAtRef,
+    pausedAtRef: cardPausedAtRef,
+    resetTimer: resetCardTimer,
+    readElapsedMs: readCardElapsedMs,
+  } = usePauseableTimer(!revealed && index < queue.length && Boolean(queue[index]));
+
   const handledIntentNonceRef = useRef<number>(0);
   const initialQueueSizeRef = useRef<number>(0);
   const firstAttemptMissedRef = useRef<Set<string>>(new Set());
@@ -136,14 +149,16 @@ export const FlashcardView: React.FC = () => {
 
   const dirForStats: Direction = dirMode === 'reverse' ? 'reverse' : 'forward';
 
-  // O(1) per-peg live counts for current track & direction
-  const scopeCounts = useMemo(() => {
+  // O(1) per-peg live counts + familiar padding pool for current track & direction
+  const { scopeCounts, paddingPool } = useMemo(() => {
     const now = Date.now();
     let learned = 0;
     let unseen = 0;
     let due = 0;
     let weak = 0;
+    let stale = 0;
     const groupLearned: Record<string, number> = {};
+    const familiarPegs: MergedPeg[] = [];
 
     for (const peg of pegs) {
       const m = computePegMastery(
@@ -157,21 +172,30 @@ export const FlashcardView: React.FC = () => {
         peg.flaggedWeakTracks[track],
         pegResetAt,
         cardLogIndex,
-        progressResetAt
+        progressResetAt,
+        settings.targetRetention
       );
       if (m.reps > 0) {
         learned += 1;
         groupLearned[peg.group] = (groupLearned[peg.group] ?? 0) + 1;
         if (m.isDue) due += 1;
+        if (m.status === 'reflex' || m.status === 'familiar') {
+          familiarPegs.push(peg);
+        }
       } else {
         unseen += 1;
       }
       if (m.status === 'weak' || m.status === 'slow') {
         weak += 1;
+      } else if (m.status === 'stale') {
+        stale += 1;
       }
     }
 
-    return { learned, unseen, due, weak, groupLearned };
+    return {
+      scopeCounts: { learned, unseen, due, weak, stale, groupLearned },
+      paddingPool: familiarPegs,
+    };
   }, [
     cardLogIndex,
     cards,
@@ -181,6 +205,7 @@ export const FlashcardView: React.FC = () => {
     progressResetAt,
     reviewLogs,
     settings.targetResponseMs,
+    settings.targetRetention,
     track,
   ]);
 
@@ -218,11 +243,40 @@ export const FlashcardView: React.FC = () => {
             p.flaggedWeakTracks[nextTrack],
             pegResetAt,
             cardLogIndex,
-            progressResetAt
+            progressResetAt,
+            settings.targetRetention
           );
           return m.status === 'weak' || m.status === 'slow';
         });
         return shuffleArray(weakList).map((peg, i) => ({ peg, direction: resolveDir(i) }));
+      }
+
+      if (nextScope === 'stale') {
+        const staleEntries: Array<{ peg: MergedPeg; group: string; r: number }> = [];
+        for (const p of pegs) {
+          const m = computePegMastery(
+            p.num,
+            nextTrack,
+            metricDir,
+            cards,
+            reviewLogs,
+            settings.targetResponseMs,
+            now,
+            p.flaggedWeakTracks[nextTrack],
+            pegResetAt,
+            cardLogIndex,
+            progressResetAt,
+            settings.targetRetention
+          );
+          if (m.status === 'stale') {
+            staleEntries.push({ peg: p, group: p.group, r: m.retrievability ?? 0.5 });
+          }
+        }
+        staleEntries.sort((a, b) => a.r - b.r);
+        return spreadSameGroupAdjacent(staleEntries).map((e, i) => ({
+          peg: e.peg,
+          direction: resolveDir(i),
+        }));
       }
 
       if (nextScope === 'unseen') {
@@ -240,18 +294,24 @@ export const FlashcardView: React.FC = () => {
               peg.flaggedWeakTracks[nextTrack],
               pegResetAt,
               cardLogIndex,
-              progressResetAt
+              progressResetAt,
+              settings.targetRetention
             );
             if (m.reps === 0) {
               unseenList.push({ peg, direction: d });
             }
           }
         }
-        return unseenList.slice(0, settings.dailyNewLimit);
+        return buildTwoPhaseNewQueue(
+          unseenList.slice(0, settings.dailyNewLimit),
+          5,
+          `unseen:${nextTrack}:${nextDir}:${now}`
+        );
       }
 
       if (nextScope === 'learned') {
         const dueLearned: QueueItem[] = [];
+        const staleLearned: QueueItem[] = [];
         const weakLearned: QueueItem[] = [];
         const otherLearned: QueueItem[] = [];
 
@@ -268,11 +328,14 @@ export const FlashcardView: React.FC = () => {
               peg.flaggedWeakTracks[nextTrack],
               pegResetAt,
               cardLogIndex,
-              progressResetAt
+              progressResetAt,
+              settings.targetRetention
             );
             if (m.reps === 0) continue;
             if (m.isDue) {
               dueLearned.push({ peg, direction: d });
+            } else if (m.status === 'stale') {
+              staleLearned.push({ peg, direction: d });
             } else if (m.status === 'weak' || m.status === 'slow') {
               weakLearned.push({ peg, direction: d });
             } else {
@@ -282,6 +345,7 @@ export const FlashcardView: React.FC = () => {
         }
         return [
           ...shuffleArray(dueLearned),
+          ...shuffleArray(staleLearned),
           ...shuffleArray(weakLearned),
           ...shuffleArray(otherLearned),
         ].slice(0, Math.max(20, settings.dailyNewLimit * 2));
@@ -292,11 +356,19 @@ export const FlashcardView: React.FC = () => {
         return groupPegs.map((peg, i) => ({ peg, direction: resolveDir(i) }));
       }
 
-      // Smart mode: Due cards first + up to dailyNewLimit unseen cards (O(1) via cardLogIndex)
-      const dueItems: QueueItem[] = [];
+      // Smart mode: Adaptive cognitive due priority + sibling soft burying + Backlog Protection + 2-phase new learning
+      const dueForwardCandidates: Array<PrioritizedDueCandidate & { peg: MergedPeg }> = [];
+      const dueReverseCandidates: Array<PrioritizedDueCandidate & { peg: MergedPeg }> = [];
+      const recentForwardNums = new Set<string>();
+      const siblingCutoff = now - SIBLING_BURY_WINDOW_MS;
       const newItems: QueueItem[] = [];
 
       for (const peg of pegs) {
+        const fwdState = cards[makeCardKey(peg.num, nextTrack, 'forward')];
+        if (fwdState && fwdState.reps > 0 && (fwdState.lastReviewedAt ?? 0) >= siblingCutoff) {
+          recentForwardNums.add(peg.num);
+        }
+
         for (const d of dirs) {
           const m = computePegMastery(
             peg.num,
@@ -309,18 +381,51 @@ export const FlashcardView: React.FC = () => {
             peg.flaggedWeakTracks[nextTrack],
             pegResetAt,
             cardLogIndex,
-            progressResetAt
+            progressResetAt,
+            settings.targetRetention
           );
           if (m.reps === 0) {
             newItems.push({ peg, direction: d });
           } else if (m.isDue) {
-            dueItems.push({ peg, direction: d });
+            const candidate = { num: peg.num, group: peg.group, direction: d, metrics: m, peg };
+            if (d === 'forward') {
+              dueForwardCandidates.push(candidate);
+              recentForwardNums.add(peg.num);
+            } else {
+              dueReverseCandidates.push(candidate);
+            }
           }
         }
       }
 
-      const selectedNew = newItems.slice(0, settings.dailyNewLimit);
-      return [...shuffleArray(dueItems), ...selectedNew];
+      const reverseFiltered =
+        nextDir === 'mixed'
+          ? applySiblingSoftBurying({
+              reverseDue: dueReverseCandidates,
+              recentForwardNums,
+            }).kept
+          : dueReverseCandidates;
+
+      const duePlan = prioritizeDueQueue({
+        items: [...dueForwardCandidates, ...reverseFiltered],
+        dailyNewLimit: settings.dailyNewLimit,
+        nowMs: now,
+        seedKey: `smart:${nextTrack}:${nextDir}`,
+      });
+
+      const orderedDueItems: QueueItem[] = duePlan.ordered.map((c) => ({
+        peg: c.peg,
+        direction: c.direction,
+      }));
+      const selectedNew =
+        duePlan.recommendedNewLimit > 0
+          ? buildTwoPhaseNewQueue(
+              newItems.slice(0, duePlan.recommendedNewLimit),
+              5,
+              `smart-new:${nextTrack}:${nextDir}`
+            )
+          : [];
+      return [...orderedDueItems, ...selectedNew];
     },
     [
       cardLogIndex,
@@ -332,34 +437,73 @@ export const FlashcardView: React.FC = () => {
       reviewLogs,
       settings.dailyNewLimit,
       settings.targetResponseMs,
+      settings.targetRetention,
     ]
   );
 
-  const resetQueueSession = useCallback((items: QueueItem[]) => {
-    initialQueueSizeRef.current = items.length;
-    firstAttemptMissedRef.current = new Set();
-    firstAttemptTimesRef.current = [];
-    submittingRef.current = false;
-    setQueue(items);
-    setIndex(0);
-    setRevealed(false);
-    setResponseMs(0);
-    setSessionCount(0);
-    setRetryCount(0);
-    setRequeueHint(null);
-    setUndoStack([]);
-    setSessionUniqueNums(Array.from(new Set(items.map((it) => it.peg.num))));
-    cardShownAtRef.current = performance.now();
-  }, []);
+  const resetQueueSession = useCallback(
+    (items: QueueItem[]) => {
+      const firstAttemptCount = items.filter((it) => !it.isRetry && !it.isPadding).length;
+      initialQueueSizeRef.current = firstAttemptCount || items.length;
+      firstAttemptMissedRef.current = new Set();
+      firstAttemptTimesRef.current = [];
+      submittingRef.current = false;
+      setQueue(items);
+      setIndex(0);
+      setRevealed(false);
+      setResponseMs(0);
+      setSessionCount(0);
+      setRetryCount(0);
+      setRequeueHint(null);
+      setUndoStack([]);
+      setSessionUniqueNums(
+        Array.from(new Set(items.filter((it) => !it.isPadding).map((it) => it.peg.num)))
+      );
+      resetCardTimer();
+    },
+    [resetCardTimer]
+  );
 
   const startQuestQueue = useCallback(
     (stage: DailyQuestStage, overrideNums?: string[]) => {
       const nums = overrideNums ?? stage.targetNums ?? [];
       const dir: Direction = stage.direction ?? 'forward';
-      const items: QueueItem[] = nums
+      const baseItems: QueueItem[] = nums
         .map((n) => pegMap.get(n))
         .filter((p): p is MergedPeg => Boolean(p))
         .map((peg) => ({ peg, direction: dir }));
+
+      let items = baseItems;
+      if (!overrideNums && stage.isNewLearning && baseItems.length > 2) {
+        const now = Date.now();
+        const unseenBatch: QueueItem[] = [];
+        const learnedBatch: QueueItem[] = [];
+        for (const it of baseItems) {
+          const m = computePegMastery(
+            it.peg.num,
+            stage.track,
+            dir,
+            cards,
+            reviewLogs,
+            settings.targetResponseMs,
+            now,
+            it.peg.flaggedWeakTracks[stage.track],
+            pegResetAt,
+            cardLogIndex,
+            progressResetAt,
+            settings.targetRetention
+          );
+          if (m.reps === 0) {
+            unseenBatch.push(it);
+          } else {
+            learnedBatch.push(it);
+          }
+        }
+        items = [
+          ...buildTwoPhaseNewQueue(unseenBatch, 5, `quest-new:${stage.track}:${stage.id}`),
+          ...learnedBatch,
+        ];
+      }
 
       isMistakeRetryRef.current = Boolean(overrideNums);
       setActiveQuest(stage);
@@ -370,7 +514,17 @@ export const FlashcardView: React.FC = () => {
       setScope(stage.groupId ?? 'smart');
       resetQueueSession(items);
     },
-    [pegMap, resetQueueSession]
+    [
+      cardLogIndex,
+      cards,
+      pegMap,
+      pegResetAt,
+      progressResetAt,
+      resetQueueSession,
+      reviewLogs,
+      settings.targetResponseMs,
+      settings.targetRetention,
+    ]
   );
 
   // Sync with launch intents from Dashboard / Heatmap / History
@@ -425,12 +579,12 @@ export const FlashcardView: React.FC = () => {
   // Reset card timestamp whenever a new unrevealed card is displayed (zero React state interval!)
   useEffect(() => {
     if (revealed || finished || !currentItem) return;
-    cardShownAtRef.current = performance.now();
-  }, [currentItem, finished, index, revealed]);
+    resetCardTimer();
+  }, [currentItem, finished, index, resetCardTimer, revealed]);
 
   const handleReveal = useCallback(() => {
     if (revealed || finished || !currentItem) return;
-    const elapsed = Math.max(50, Math.round(performance.now() - cardShownAtRef.current));
+    const elapsed = readCardElapsedMs();
     setResponseMs(elapsed);
     setRevealed(true);
     setRequeueHint(null);
@@ -446,6 +600,7 @@ export const FlashcardView: React.FC = () => {
     currentItem,
     finished,
     pegMap,
+    readCardElapsedMs,
     revealed,
     settings.ttsAutoPlay,
     settings.ttsRate,
@@ -475,20 +630,26 @@ export const FlashcardView: React.FC = () => {
           firstAttemptTimes: [...firstAttemptTimesRef.current],
         };
 
-        const rating: RatingLevel = passed ? autoPassRating : 1;
-        const log = await recordReview({
-          num: currentItem.peg.num,
-          track,
-          direction: currentItem.direction,
-          rating,
-          responseMs,
-          mode: 'flashcard',
-        });
+        const isSilentPaddingPass = Boolean(currentItem.isPadding && passed);
+        let reviewLogId: string | null = null;
 
-        setSessionCount((c) => c + 1);
+        if (!isSilentPaddingPass) {
+          const rating: RatingLevel = passed ? autoPassRating : 1;
+          const log = await recordReview({
+            num: currentItem.peg.num,
+            track,
+            direction: currentItem.direction,
+            rating,
+            responseMs,
+            mode: 'flashcard',
+            isRetry: Boolean(currentItem.isRetry && !currentItem.isPadding),
+          });
+          reviewLogId = log.id;
+          setSessionCount((c) => c + 1);
+        }
 
         const itemKey = `${currentItem.peg.num}:${currentItem.direction}`;
-        if (!currentItem.isRetry) {
+        if (!currentItem.isRetry && !currentItem.isPadding) {
           firstAttemptTimesRef.current.push(responseMs);
           if (!passed) {
             firstAttemptMissedRef.current.add(itemKey);
@@ -500,17 +661,23 @@ export const FlashcardView: React.FC = () => {
 
         let nextQueueLen = queue.length;
         if (!passed) {
-          nextQueueLen = queue.length + 1;
-          setQueue((prev) => [...prev, { ...currentItem, isRetry: true }]);
+          const spaced = insertRetryWithSpacing({
+            queue,
+            currentIndex: index,
+            failedItem: currentItem,
+            paddingPool,
+          });
+          nextQueueLen = spaced.nextQueue.length;
+          setQueue(spaced.nextQueue);
           setRetryCount((n) => n + 1);
-          setRequeueHint(`数字 ${currentItem.peg.num} 已加入队尾重练`);
+          setRequeueHint(`数字 ${currentItem.peg.num} 将在稍后间隔重练`);
         } else {
           setRequeueHint(null);
         }
 
         const nextIdx = index + 1;
         if (nextIdx < nextQueueLen) {
-          setUndoStack((prev) => [...prev, { reviewLogId: log.id, ...snapshotBase }]);
+          setUndoStack((prev) => [...prev, { reviewLogId, ...snapshotBase }]);
         } else {
           setUndoStack([]);
         }
@@ -528,7 +695,7 @@ export const FlashcardView: React.FC = () => {
           setQuestResult(completion);
         }
 
-        cardShownAtRef.current = performance.now();
+        resetCardTimer();
         setIndex(nextIdx);
         setRevealed(false);
       } finally {
@@ -541,10 +708,12 @@ export const FlashcardView: React.FC = () => {
       completeDailyQuest,
       currentItem,
       index,
+      paddingPool,
       questMissedNums,
       queue,
       recordReview,
       requeueHint,
+      resetCardTimer,
       responseMs,
       retryCount,
       revealed,
@@ -558,7 +727,9 @@ export const FlashcardView: React.FC = () => {
     submittingRef.current = true;
     try {
       const entry = undoStack[undoStack.length - 1];
-      await undoReview(entry.reviewLogId);
+      if (entry.reviewLogId) {
+        await undoReview(entry.reviewLogId);
+      }
       firstAttemptMissedRef.current = new Set(entry.firstAttemptMissed);
       firstAttemptTimesRef.current = [...entry.firstAttemptTimes];
       setUndoStack((prev) => prev.slice(0, -1));
@@ -623,8 +794,11 @@ export const FlashcardView: React.FC = () => {
     : undefined;
 
   const intervals = useMemo(
-    () => (currentItem && revealed ? previewIntervals(currentCardState) : null),
-    [currentCardState, currentItem, revealed]
+    () =>
+      currentItem && revealed
+        ? previewIntervals(currentCardState, new Date(), settings.targetRetention)
+        : null,
+    [currentCardState, currentItem, revealed, settings.targetRetention]
   );
 
   const isStageActive = !finished && Boolean(livePeg) && Boolean(currentItem);
@@ -740,6 +914,7 @@ export const FlashcardView: React.FC = () => {
                       key={`${index}-${currentItem.peg.num}-${sessionCount}`}
                       running={!revealed && !finished}
                       startedAtRef={cardShownAtRef}
+                      pausedAtRef={cardPausedAtRef}
                       frozenMs={responseMs}
                       targetMs={settings.targetResponseMs}
                       showIcon
@@ -776,6 +951,7 @@ export const FlashcardView: React.FC = () => {
                         key={`${index}-${currentItem.peg.num}-${sessionCount}`}
                         running={!revealed && !finished}
                         startedAtRef={cardShownAtRef}
+                        pausedAtRef={cardPausedAtRef}
                         frozenMs={responseMs}
                         targetMs={settings.targetResponseMs}
                         showIcon
@@ -809,9 +985,9 @@ export const FlashcardView: React.FC = () => {
               className="shrink-0 h-11 px-3.5 pt-2 flex items-center justify-between gap-2"
             >
               <div className="flex items-center gap-1.5 min-w-0">
-                {currentItem.isRetry && (
+                {currentItem.isRetry && !currentItem.isPadding && (
                   <span className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25">
-                    错题重练
+                    巩固复测
                   </span>
                 )}
                 {requeueHint && (

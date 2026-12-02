@@ -1,12 +1,12 @@
 import React, { useMemo, useState } from 'react';
-import { Flame, PencilLine } from 'lucide-react';
+import { Clock, Flame, PencilLine } from 'lucide-react';
 import {
   DirectionSegmentedControl,
   TrackSegmentedControl,
 } from '../../components/TrackDirectionBar';
 import { computePegMastery } from '../../core/fsrsEngine';
 import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
-import type { Direction, MasteryStatus, Track } from '../../types/peg';
+import type { Direction, MasteryStatus, PegMasteryMetrics, Track } from '../../types/peg';
 
 const STATUS_STYLE: Record<MasteryStatus, { label: string; cell: string; dot: string }> = {
   unseen: {
@@ -24,6 +24,11 @@ const STATUS_STYLE: Record<MasteryStatus, { label: string; cell: string; dot: st
     cell: 'bg-orange-50/90 text-orange-900 border-orange-200/90 hover:border-orange-400 dark:bg-orange-950/55 dark:text-orange-200 dark:border-orange-800/80 dark:hover:border-orange-700',
     dot: 'bg-orange-500',
   },
+  stale: {
+    label: '久未复习',
+    cell: 'bg-indigo-50/90 text-indigo-900 border-indigo-200/90 hover:border-indigo-400 dark:bg-indigo-950/55 dark:text-indigo-200 dark:border-indigo-800/80 dark:hover:border-indigo-700',
+    dot: 'bg-indigo-500',
+  },
   familiar: {
     label: '基本熟练',
     cell: 'bg-amber-50/90 text-amber-900 border-amber-200/90 hover:border-amber-400 dark:bg-amber-950/50 dark:text-amber-200 dark:border-amber-800/80 dark:hover:border-amber-700',
@@ -36,6 +41,25 @@ const STATUS_STYLE: Record<MasteryStatus, { label: string; cell: string; dot: st
   },
 };
 
+function formatCellTooltip(
+  num: string,
+  zhWord: string,
+  enWord: string,
+  metrics: PegMasteryMetrics
+): string {
+  const parts = [`${num} ${zhWord} / ${enWord}`];
+  if (metrics.retrievability !== null) {
+    parts.push(`保持率 ${Math.round(metrics.retrievability * 100)}%`);
+  }
+  if (metrics.daysSinceReview !== null && metrics.daysSinceReview >= 1) {
+    parts.push(`${Math.floor(metrics.daysSinceReview)}天前复习`);
+  }
+  if (metrics.isLeech) {
+    parts.push('顽固桩');
+  }
+  return parts.join(' · ');
+}
+
 export const HeatmapView: React.FC = () => {
   const pegs = usePegStore((s) => s.pegs);
   const cards = useProgressStore((s) => s.cards);
@@ -45,22 +69,25 @@ export const HeatmapView: React.FC = () => {
   const progressResetAt = useProgressStore((s) => s.progressResetAt);
   const primaryTrack = useSyncStore((s) => s.settings.primaryTrack);
   const targetResponseMs = useSyncStore((s) => s.settings.targetResponseMs);
+  const targetRetention = useSyncStore((s) => s.settings.targetRetention);
   const launchTrain = useUiStore((s) => s.launchTrain);
   const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
 
   const [track, setTrack] = useState<Track>(primaryTrack);
   const [direction, setDirection] = useState<Direction>('forward');
 
-  const { singles, doubles, counts, weakSlowNums } = useMemo(() => {
+  const { singles, doubles, counts, weakSlowNums, staleNums } = useMemo(() => {
     const now = Date.now();
     const countsMap: Record<MasteryStatus, number> = {
       unseen: 0,
       weak: 0,
       slow: 0,
+      stale: 0,
       familiar: 0,
       reflex: 0,
     };
     const weakNums: string[] = [];
+    const staleList: Array<{ num: string; r: number }> = [];
 
     const enriched = pegs.map((peg) => {
       const m = computePegMastery(
@@ -74,20 +101,26 @@ export const HeatmapView: React.FC = () => {
         peg.flaggedWeakTracks[track],
         pegResetAt,
         cardLogIndex,
-        progressResetAt
+        progressResetAt,
+        targetRetention
       );
       countsMap[m.status] += 1;
       if (m.status === 'weak' || m.status === 'slow') {
         weakNums.push(peg.num);
+      } else if (m.status === 'stale') {
+        staleList.push({ num: peg.num, r: m.retrievability ?? 0.5 });
       }
       return { peg, metrics: m };
     });
+
+    staleList.sort((a, b) => a.r - b.r);
 
     return {
       singles: enriched.filter((e) => e.peg.num.length === 1),
       doubles: enriched.filter((e) => e.peg.num.length === 2),
       counts: countsMap,
       weakSlowNums: weakNums,
+      staleNums: staleList.map((s) => s.num),
     };
   }, [
     cardLogIndex,
@@ -98,6 +131,7 @@ export const HeatmapView: React.FC = () => {
     progressResetAt,
     reviewLogs,
     targetResponseMs,
+    targetRetention,
     track,
   ]);
 
@@ -111,22 +145,40 @@ export const HeatmapView: React.FC = () => {
           </p>
         </div>
 
-        {weakSlowNums.length > 0 && (
-          <button
-            type="button"
-            onClick={() =>
-              launchTrain({
-                subTab: 'speed',
-                track,
-                direction,
-                specificNums: weakSlowNums,
-              })
-            }
-            className="touch-btn inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 text-white text-xs sm:text-sm font-bold hover:bg-rose-700 transition-colors cursor-pointer tabular-nums"
-          >
-            <Flame className="w-4 h-4" /> 轰炸全部红/橙慢桩 ({weakSlowNums.length})
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {staleNums.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                launchTrain({
+                  subTab: 'flashcard',
+                  track,
+                  direction,
+                  specificNums: staleNums,
+                })
+              }
+              className="touch-btn inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 text-white text-xs sm:text-sm font-bold hover:bg-indigo-700 transition-colors cursor-pointer tabular-nums"
+            >
+              <Clock className="w-4 h-4" /> 召回久未复习桩 ({staleNums.length})
+            </button>
+          )}
+          {weakSlowNums.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                launchTrain({
+                  subTab: 'speed',
+                  track,
+                  direction,
+                  specificNums: weakSlowNums,
+                })
+              }
+              className="touch-btn inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 text-white text-xs sm:text-sm font-bold hover:bg-rose-700 transition-colors cursor-pointer tabular-nums"
+            >
+              <Flame className="w-4 h-4" /> 轰炸全部红/橙慢桩 ({weakSlowNums.length})
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Controls & Legend */}
@@ -142,7 +194,7 @@ export const HeatmapView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-xs">
-          {(['reflex', 'familiar', 'slow', 'weak', 'unseen'] as MasteryStatus[]).map((st) => (
+          {(['reflex', 'familiar', 'stale', 'slow', 'weak', 'unseen'] as MasteryStatus[]).map((st) => (
             <span key={st} className="inline-flex items-center gap-1.5">
               <span className={`w-2 h-2 rounded-full ${STATUS_STYLE[st].dot}`} />
               <span className="text-slate-600 dark:text-slate-300">
@@ -163,7 +215,7 @@ export const HeatmapView: React.FC = () => {
               key={peg.num}
               type="button"
               onClick={() => setEditingPegNum(peg.num)}
-              title={`${peg.num} ${peg.zhWord} / ${peg.enWord}`}
+              title={formatCellTooltip(peg.num, peg.zhWord, peg.enWord, metrics)}
               className={`touch-btn rounded-xl border p-1.5 sm:p-2 text-center transition-colors cursor-pointer ${
                 STATUS_STYLE[metrics.status].cell
               }`}
@@ -198,7 +250,7 @@ export const HeatmapView: React.FC = () => {
               key={peg.num}
               type="button"
               onClick={() => setEditingPegNum(peg.num)}
-              title={`${peg.num} ${peg.zhWord} / ${peg.enWord} (${peg.enCode})`}
+              title={formatCellTooltip(peg.num, peg.zhWord, `${peg.enWord} (${peg.enCode})`, metrics)}
               className={`touch-btn rounded-xl border p-1.5 sm:p-2 text-center transition-colors cursor-pointer ${
                 STATUS_STYLE[metrics.status].cell
               }`}

@@ -485,7 +485,9 @@ export function coreBundlesEqual(a: SyncBundleV2, b: SyncBundleV2): boolean {
       la.rating !== lb.rating ||
       la.cardKey !== lb.cardKey ||
       la.responseMs !== lb.responseMs ||
-      la.mode !== lb.mode
+      la.mode !== lb.mode ||
+      Boolean(la.isRetry) !== Boolean(lb.isRetry) ||
+      Boolean(la.isContextFeedback) !== Boolean(lb.isContextFeedback)
     ) {
       return false;
     }

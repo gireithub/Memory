@@ -33,6 +33,7 @@ export const DigitPracticeView: React.FC = () => {
   const cards = useProgressStore((s) => s.cards);
   const pegResetAt = useProgressStore((s) => s.pegResetAt);
   const progressResetAt = useProgressStore((s) => s.progressResetAt);
+  const recordReview = useProgressStore((s) => s.recordReview);
   const recordStudySession = useProgressStore((s) => s.recordStudySession);
   const completeDailyQuest = useProgressStore((s) => s.completeDailyQuest);
 
@@ -177,6 +178,25 @@ export const DigitPracticeView: React.FC = () => {
           correctItems: correctCount,
           detail: activeQuest?.practiceRangeLabel ? sourceLabel : `${sourceLabel} ${digits.length} 位`,
         });
+
+        // Gentle contextual feedback: boost review priority for missed chunks without resetting mature stability
+        const missedNums = new Set<string>();
+        for (let i = 0; i < chunks.length; i += 1) {
+          const ch = chunks[i];
+          if (!next[i] && ch.peg && !missedNums.has(ch.peg.num)) {
+            missedNums.add(ch.peg.num);
+            void recordReview({
+              num: ch.peg.num,
+              track,
+              direction: 'forward',
+              rating: 2,
+              responseMs: settings.targetResponseMs * 2,
+              mode: 'practice',
+              isContextFeedback: true,
+            });
+          }
+        }
+
         if (activeQuest) {
           void completeDailyQuest(activeQuest, {
             totalItems: chunks.length,
@@ -190,14 +210,16 @@ export const DigitPracticeView: React.FC = () => {
     [
       activeQuest,
       chunkRevealed,
-      chunks.length,
+      chunks,
       completeDailyQuest,
       digits.length,
       memorizeStartedAt,
       phase,
       recallIdx,
       recallMarks,
+      recordReview,
       recordStudySession,
+      settings.targetResponseMs,
       source,
       track,
     ]

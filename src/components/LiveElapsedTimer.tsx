@@ -4,6 +4,7 @@ import { Clock } from 'lucide-react';
 export interface LiveElapsedTimerProps {
   running: boolean;
   startedAtRef: React.RefObject<number>;
+  pausedAtRef?: React.RefObject<number | null>;
   frozenMs?: number;
   targetMs?: number;
   className?: string;
@@ -14,11 +15,19 @@ export interface LiveElapsedTimerProps {
 const THROTTLE_MS = 60;
 const EPOCH_THRESHOLD = 1_000_000_000_000;
 
-function readElapsedMs(startedAt: number | null | undefined): number {
+function readElapsedMs(
+  startedAt: number | null | undefined,
+  pausedAt?: number | null
+): number {
   if (typeof startedAt !== 'number' || !Number.isFinite(startedAt) || startedAt <= 0) {
     return 0;
   }
-  const now = startedAt > EPOCH_THRESHOLD ? Date.now() : performance.now();
+  const now =
+    typeof pausedAt === 'number' && Number.isFinite(pausedAt)
+      ? pausedAt
+      : startedAt > EPOCH_THRESHOLD
+        ? Date.now()
+        : performance.now();
   return Math.max(0, Math.round(now - startedAt));
 }
 
@@ -31,6 +40,7 @@ export const LiveElapsedTimer: React.FC<LiveElapsedTimerProps> = React.memo(
   ({
     running,
     startedAtRef,
+    pausedAtRef,
     frozenMs = 0,
     targetMs,
     className = '',
@@ -38,7 +48,7 @@ export const LiveElapsedTimer: React.FC<LiveElapsedTimerProps> = React.memo(
     colorByTarget = false,
   }) => {
     const [liveMs, setLiveMs] = useState<number>(() =>
-      running ? readElapsedMs(startedAtRef.current) : frozenMs
+      running ? readElapsedMs(startedAtRef.current, pausedAtRef?.current) : frozenMs
     );
 
     useEffect(() => {
@@ -47,7 +57,7 @@ export const LiveElapsedTimer: React.FC<LiveElapsedTimerProps> = React.memo(
         return;
       }
 
-      setLiveMs(readElapsedMs(startedAtRef.current));
+      setLiveMs(readElapsedMs(startedAtRef.current, pausedAtRef?.current));
 
       let rafId = 0;
       let lastUpdate = performance.now();
@@ -55,7 +65,7 @@ export const LiveElapsedTimer: React.FC<LiveElapsedTimerProps> = React.memo(
       const tick = (frameNow: number) => {
         if (frameNow - lastUpdate >= THROTTLE_MS) {
           lastUpdate = frameNow;
-          setLiveMs(readElapsedMs(startedAtRef.current));
+          setLiveMs(readElapsedMs(startedAtRef.current, pausedAtRef?.current));
         }
         rafId = window.requestAnimationFrame(tick);
       };
@@ -64,7 +74,7 @@ export const LiveElapsedTimer: React.FC<LiveElapsedTimerProps> = React.memo(
       return () => {
         window.cancelAnimationFrame(rafId);
       };
-    }, [running, startedAtRef]);
+    }, [pausedAtRef, running, startedAtRef]);
 
     const displayMs = running ? liveMs : frozenMs;
 

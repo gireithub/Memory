@@ -1,6 +1,6 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { formatLocalDate } from './curriculum';
-import { normalizeFsrsCard } from './fsrsEngine';
+import { DEFAULT_TARGET_RETENTION, normalizeFsrsCard } from './fsrsEngine';
 import {
   hashDataUrl,
   normalizeIncomingSyncBundle,
@@ -282,6 +282,7 @@ export function createDefaultSettings(): UserSettings {
     primaryTrack: 'zh',
     dailyNewLimit: 10,
     targetResponseMs: 1500,
+    targetRetention: DEFAULT_TARGET_RETENTION,
     planStartDate: formatLocalDate(new Date()),
     ttsAutoPlay: true,
     ttsRate: 0.95,
@@ -454,6 +455,11 @@ export async function saveCardAndLog(cardState: StoredCardState, log: ReviewLogE
   const db = await getDb();
   const tx = db.transaction(['cards', 'reviewLogs'], 'readwrite');
   await Promise.all([tx.objectStore('cards').put(cardState), tx.objectStore('reviewLogs').put(log), tx.done]);
+}
+
+export async function saveReviewLogOnly(log: ReviewLogEvent): Promise<void> {
+  const db = await getDb();
+  await db.put('reviewLogs', log);
 }
 
 export async function revertCardAndLog(
