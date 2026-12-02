@@ -9,12 +9,36 @@ import type { Plugin } from 'vite';
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PROJECT_ROOT = path.resolve(MODULE_DIR, '..');
 const DEFAULT_ICLOUD_ROOT = path.join(os.homedir(), 'Library', 'Mobile Documents', 'com~apple~CloudDocs');
-const DEFAULT_MAX_DAILY_BACKUPS = 30;
-const DEFAULT_MAX_RECENT_BACKUPS = 5;
+const DEFAULT_MAX_RECENT_BACKUPS = 12;
+const DEFAULT_RECENT_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
+const DEFAULT_MAX_DAILY_BACKUPS = 14;
+const DEFAULT_MAX_WEEKLY_BACKUPS = 8;
+const DEFAULT_MAX_MONTHLY_BACKUPS = 12;
+const DEFAULT_MAX_SAFETY_BACKUPS = 10;
+const DEFAULT_MAX_CORRUPTED_BACKUPS = 5;
 const MAX_REQUEST_BYTES = 25 * 1024 * 1024; // 25MB limit for bundles with images
 
 const DUPLICATE_SYNC_REGEX = /^sync\s+\d+\.json$/i;
 const STRAY_IOS_TEXT_REGEX = /^文本(?:\s+\d+)?\.txt$/;
+const BACKUP_STAMP_REGEX = /^sync-(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})-(\d{3})(?:-([a-z-]+))?\.json$/;
+
+export type MacBackupKind = 'safety' | 'recent' | 'daily' | 'weekly' | 'monthly';
+export type MacSafetyReason =
+  | 'manual'
+  | 'pre-restore'
+  | 'pre-reset'
+  | 'pre-import'
+  | 'data-drop'
+  | 'duplicate-absorb';
+
+const VALID_SAFETY_REASONS = new Set<string>([
+  'manual',
+  'pre-restore',
+  'pre-reset',
+  'pre-import',
+  'data-drop',
+  'duplicate-absorb',
+]);
 
 export interface LocalBridgeOptions {
   projectRoot?: string;
@@ -22,8 +46,13 @@ export interface LocalBridgeOptions {
   icloudRoot?: string;
   pegsMdPath?: string;
   defaultSyncPath?: string;
-  maxDailyBackups?: number;
   maxRecentBackups?: number;
+  recentIntervalMs?: number;
+  maxDailyBackups?: number;
+  maxWeeklyBackups?: number;
+  maxMonthlyBackups?: number;
+  maxSafetyBackups?: number;
+  maxCorruptedBackups?: number;
 }
 
 export interface ValidSyncBundle {
@@ -60,7 +89,8 @@ export interface ValidSyncMediaBundle {
 
 export interface BackupMetadata {
   id: string;
-  kind: 'daily' | 'recent';
+  kind: MacBackupKind;
+  reason?: MacSafetyReason;
   filename: string;
   savedAt: number;
   sizeBytes: number;
@@ -150,6 +180,23 @@ function formatLocalDatePart(ts: number): string {
   return `${y}-${m}-${day}`;
 }
 
+export function formatLocalIsoWeekPart(ts: number): string {
+  const d = new Date(ts);
+  const localDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const dayNum = localDate.getDay() || 7; // Mon=1 .. Sun=7
+  localDate.setDate(localDate.getDate() + 4 - dayNum);
+  const yearStart = new Date(localDate.getFullYear(), 0, 1);
+  const weekNo = Math.ceil(((localDate.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${localDate.getFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+export function formatLocalMonthPart(ts: number): string {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
 function formatLocalStampForFile(ts: number): string {
   const d = new Date(ts);
   const date = formatLocalDatePart(ts);
@@ -158,6 +205,70 @@ function formatLocalStampForFile(ts: number): string {
   const ss = String(d.getSeconds()).padStart(2, '0');
   const ms = String(d.getMilliseconds()).padStart(3, '0');
   return `${date}_${hh}-${mm}-${ss}-${ms}`;
+}
+
+function parseBackupFilenameStamp(filename: string): number | null {
+  const match = BACKUP_STAMP_REGEX.exec(filename);
+  if (!match) return null;
+  const [, y, m, d, hh, mm, ss, ms] = match;
+  const parsed = new Date(
+    Number(y),
+    Number(m) - 1,
+    Number(d),
+    Number(hh),
+    Number(mm),
+    Number(ss),
+    Number(ms)
+  ).getTime();
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseSafetyReasonFromFilename(filename: string): MacSafetyReason | undefined {
+  const match = BACKUP_STAMP_REGEX.exec(filename);
+  const raw = match?.[8];
+  if (raw && VALID_SAFETY_REASONS.has(raw)) {
+    return raw as MacSafetyReason;
+  }
+  return undefined;
+}
+
+export function areBundlesSemanticallyEqual(a: ValidSyncBundle, b: ValidSyncBundle): boolean {
+  return (
+    JSON.stringify({ ...a, exportedAt: 0 }) === JSON.stringify({ ...b, exportedAt: 0 })
+  );
+}
+
+export function detectBundleRegression(
+  prev: ValidSyncBundle,
+  next: ValidSyncBundle
+): 'pre-reset' | 'data-drop' | null {
+  const prevReset = typeof prev.progressResetAt === 'number' ? prev.progressResetAt : 0;
+  const nextReset = typeof next.progressResetAt === 'number' ? next.progressResetAt : 0;
+  if (nextReset > prevReset) {
+    return 'pre-reset';
+  }
+  if (next.reviewLogs.length < prev.reviewLogs.length) {
+    return 'data-drop';
+  }
+  const prevSessions = Array.isArray(prev.studySessions) ? prev.studySessions.length : 0;
+  const nextSessions = Array.isArray(next.studySessions) ? next.studySessions.length : 0;
+  if (nextSessions < prevSessions) {
+    return 'data-drop';
+  }
+  const prevNotes = isPlainObject(prev.dailyNotes) ? Object.keys(prev.dailyNotes).length : 0;
+  const nextNotes = isPlainObject(next.dailyNotes) ? Object.keys(next.dailyNotes).length : 0;
+  if (nextNotes < prevNotes) {
+    return 'data-drop';
+  }
+  if (Object.keys(next.overrides).length < Object.keys(prev.overrides).length) {
+    return 'data-drop';
+  }
+  const prevHasMd = Boolean(typeof prev.pegsMarkdown === 'string' && prev.pegsMarkdown.trim());
+  const nextHasMd = Boolean(typeof next.pegsMarkdown === 'string' && next.pegsMarkdown.trim());
+  if (prevHasMd && !nextHasMd) {
+    return 'data-drop';
+  }
+  return null;
 }
 
 async function statOrNull(filePath: string): Promise<Stats | null> {
@@ -188,10 +299,14 @@ async function atomicWriteFile(filePath: string, content: string): Promise<void>
   }
 }
 
-async function pruneDirectory(dirPath: string, maxKeep: number): Promise<void> {
+async function pruneDirectory(
+  dirPath: string,
+  maxKeep: number,
+  predicate: (filename: string) => boolean = (f) => f.endsWith('.json')
+): Promise<void> {
   const entries = await readdirOrEmpty(dirPath);
   const files = entries
-    .filter((f) => f.endsWith('.json'))
+    .filter(predicate)
     .sort()
     .reverse();
 
@@ -266,10 +381,18 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
   const icloudRoot = path.resolve(options.icloudRoot ?? DEFAULT_ICLOUD_ROOT);
   const defaultSyncPath = path.resolve(options.defaultSyncPath ?? path.join(projectRoot, 'sync.json'));
   const backupsRoot = path.resolve(options.backupsRoot ?? path.join(projectRoot, 'backups'));
-  const dailyBackupsDir = path.join(backupsRoot, 'daily');
+  const safetyBackupsDir = path.join(backupsRoot, 'safety');
   const recentBackupsDir = path.join(backupsRoot, 'recent');
-  const maxDailyBackups = options.maxDailyBackups ?? DEFAULT_MAX_DAILY_BACKUPS;
+  const dailyBackupsDir = path.join(backupsRoot, 'daily');
+  const weeklyBackupsDir = path.join(backupsRoot, 'weekly');
+  const monthlyBackupsDir = path.join(backupsRoot, 'monthly');
   const maxRecentBackups = options.maxRecentBackups ?? DEFAULT_MAX_RECENT_BACKUPS;
+  const recentIntervalMs = options.recentIntervalMs ?? DEFAULT_RECENT_INTERVAL_MS;
+  const maxDailyBackups = options.maxDailyBackups ?? DEFAULT_MAX_DAILY_BACKUPS;
+  const maxWeeklyBackups = options.maxWeeklyBackups ?? DEFAULT_MAX_WEEKLY_BACKUPS;
+  const maxMonthlyBackups = options.maxMonthlyBackups ?? DEFAULT_MAX_MONTHLY_BACKUPS;
+  const maxSafetyBackups = options.maxSafetyBackups ?? DEFAULT_MAX_SAFETY_BACKUPS;
+  const maxCorruptedBackups = options.maxCorruptedBackups ?? DEFAULT_MAX_CORRUPTED_BACKUPS;
 
   const allowedRoots = [projectRoot, icloudRoot];
 
@@ -311,55 +434,167 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
     return resolved;
   }
 
+  function parseValidSyncContent(rawContent: string): ValidSyncBundle | null {
+    try {
+      const parsed: unknown = JSON.parse(rawContent);
+      return isValidSyncBundleObject(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function buildBackupMetaFromParsed(
+    kind: MacBackupKind,
+    filename: string,
+    parsed: ValidSyncBundle,
+    stat: Stats
+  ): BackupMetadata {
+    const reason = kind === 'safety' ? parseSafetyReasonFromFilename(filename) : undefined;
+    return {
+      id: `${kind}/${filename}`,
+      kind,
+      ...(reason ? { reason } : {}),
+      filename,
+      savedAt:
+        typeof parsed.exportedAt === 'number' && parsed.exportedAt > 0
+          ? parsed.exportedAt
+          : stat.mtimeMs,
+      sizeBytes: stat.size,
+      reviewLogsCount: parsed.reviewLogs.length,
+      overridesCount: Object.keys(parsed.overrides).length,
+      sessionsCount: Array.isArray(parsed.studySessions) ? parsed.studySessions.length : 0,
+      dailyNotesCount: isPlainObject(parsed.dailyNotes)
+        ? Object.keys(parsed.dailyNotes).length
+        : 0,
+      hasPegsMarkdown: Boolean(
+        typeof parsed.pegsMarkdown === 'string' && parsed.pegsMarkdown.trim()
+      ),
+      version: parsed.version,
+    };
+  }
+
+  async function archivePeriodicSnapshots(
+    rawContent: string,
+    timestampMs: number
+  ): Promise<void> {
+    const parsed = parseValidSyncContent(rawContent);
+    if (!parsed) return;
+
+    // Daily (14 days) + Weekly (8 ISO weeks) + Monthly (12 months)
+    await Promise.all([
+      (async () => {
+        await fs.mkdir(dailyBackupsDir, { recursive: true });
+        const dailyFile = path.join(dailyBackupsDir, `sync-${formatLocalDatePart(timestampMs)}.json`);
+        await atomicWriteFile(dailyFile, rawContent);
+        await pruneDirectory(dailyBackupsDir, maxDailyBackups);
+      })(),
+      (async () => {
+        await fs.mkdir(weeklyBackupsDir, { recursive: true });
+        const weeklyFile = path.join(
+          weeklyBackupsDir,
+          `sync-${formatLocalIsoWeekPart(timestampMs)}.json`
+        );
+        await atomicWriteFile(weeklyFile, rawContent);
+        await pruneDirectory(weeklyBackupsDir, maxWeeklyBackups);
+      })(),
+      (async () => {
+        await fs.mkdir(monthlyBackupsDir, { recursive: true });
+        const monthlyFile = path.join(
+          monthlyBackupsDir,
+          `sync-${formatLocalMonthPart(timestampMs)}.json`
+        );
+        await atomicWriteFile(monthlyFile, rawContent);
+        await pruneDirectory(monthlyBackupsDir, maxMonthlyBackups);
+      })(),
+    ]);
+  }
+
+  async function archiveRecentSnapshot(
+    rawContent: string,
+    timestampMs: number
+  ): Promise<boolean> {
+    const parsed = parseValidSyncContent(rawContent);
+    if (!parsed) return false;
+
+    await fs.mkdir(recentBackupsDir, { recursive: true });
+    const existingRecent = (await readdirOrEmpty(recentBackupsDir))
+      .filter((f) => f.endsWith('.json'))
+      .sort()
+      .reverse();
+
+    if (existingRecent.length > 0) {
+      const newestName = existingRecent[0];
+      const newestPath = path.join(recentBackupsDir, newestName);
+      const newestStat = await statOrNull(newestPath);
+      const newestStamp = parseBackupFilenameStamp(newestName) ?? newestStat?.mtimeMs ?? 0;
+
+      // Time-based throttle: at most 1 recent snapshot per recentIntervalMs (default 10 min)
+      if (recentIntervalMs > 0 && newestStamp > 0 && timestampMs - newestStamp < recentIntervalMs) {
+        return false;
+      }
+
+      // Semantic deduplication: ignore writes where only exportedAt changed
+      try {
+        const newestRaw = await fs.readFile(newestPath, 'utf8');
+        if (newestRaw === rawContent) return false;
+        const newestParsed = parseValidSyncContent(newestRaw);
+        if (newestParsed && areBundlesSemanticallyEqual(newestParsed, parsed)) {
+          return false;
+        }
+      } catch {
+        // Ignore read error
+      }
+    }
+
+    const recentFile = path.join(
+      recentBackupsDir,
+      `sync-${formatLocalStampForFile(timestampMs)}.json`
+    );
+    await atomicWriteFile(recentFile, rawContent);
+    await pruneDirectory(recentBackupsDir, maxRecentBackups);
+    return true;
+  }
+
+  async function archiveSafetySnapshot(
+    rawContent: string,
+    timestampMs: number,
+    reason: MacSafetyReason
+  ): Promise<BackupMetadata | null> {
+    const parsed = parseValidSyncContent(rawContent);
+    if (!parsed) return null;
+
+    await fs.mkdir(safetyBackupsDir, { recursive: true });
+    const filename = `sync-${formatLocalStampForFile(timestampMs)}-${reason}.json`;
+    const safetyFile = path.join(safetyBackupsDir, filename);
+    await atomicWriteFile(safetyFile, rawContent);
+    await pruneDirectory(safetyBackupsDir, maxSafetyBackups);
+
+    const stat = await statOrNull(safetyFile);
+    if (!stat) return null;
+    const meta = buildBackupMetaFromParsed('safety', filename, parsed, stat);
+    backupMetaCache.set(safetyFile, { mtimeMs: stat.mtimeMs, size: stat.size, meta });
+    return meta;
+  }
+
   async function archiveValidSyncContent(
     rawContent: string,
     timestampMs: number,
     writeRecent: boolean
   ): Promise<void> {
-    try {
-      const parsed: unknown = JSON.parse(rawContent);
-      if (!isValidSyncBundleObject(parsed)) return;
-    } catch {
-      return;
-    }
-
-    // 1. Daily snapshot (keep latest good snapshot per local date, up to maxDailyBackups)
-    await fs.mkdir(dailyBackupsDir, { recursive: true });
-    const dailyFile = path.join(dailyBackupsDir, `sync-${formatLocalDatePart(timestampMs)}.json`);
-    await atomicWriteFile(dailyFile, rawContent);
-    await pruneDirectory(dailyBackupsDir, maxDailyBackups);
-
-    // 2. Rolling recent snapshots (up to maxRecentBackups, skip if byte-identical to newest recent backup)
+    if (!parseValidSyncContent(rawContent)) return;
+    await archivePeriodicSnapshots(rawContent, timestampMs);
     if (writeRecent) {
-      await fs.mkdir(recentBackupsDir, { recursive: true });
-      const existingRecent = (await readdirOrEmpty(recentBackupsDir))
-        .filter((f) => f.endsWith('.json'))
-        .sort()
-        .reverse();
-      let isDuplicate = false;
-      if (existingRecent.length > 0) {
-        try {
-          const newestRaw = await fs.readFile(path.join(recentBackupsDir, existingRecent[0]), 'utf8');
-          if (newestRaw === rawContent) isDuplicate = true;
-        } catch {
-          // Ignore read error
-        }
-      }
-      if (!isDuplicate) {
-        const recentFile = path.join(
-          recentBackupsDir,
-          `sync-${formatLocalStampForFile(timestampMs)}.json`
-        );
-        await atomicWriteFile(recentFile, rawContent);
-        await pruneDirectory(recentBackupsDir, maxRecentBackups);
-      }
+      await archiveRecentSnapshot(rawContent, timestampMs);
     }
   }
 
   async function listBackupSnapshots(): Promise<BackupMetadata[]> {
-    const groups: Array<{ kind: 'daily' | 'recent'; dir: string }> = [
+    const groups: Array<{ kind: MacBackupKind; dir: string }> = [
+      { kind: 'safety', dir: safetyBackupsDir },
       { kind: 'recent', dir: recentBackupsDir },
       { kind: 'daily', dir: dailyBackupsDir },
+      { kind: 'weekly', dir: weeklyBackupsDir },
+      { kind: 'monthly', dir: monthlyBackupsDir },
     ];
 
     const seenPaths = new Set<string>();
@@ -381,32 +616,13 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
             }
 
             const raw = await fs.readFile(fullPath, 'utf8');
-            const parsed: unknown = JSON.parse(raw);
-            if (!isValidSyncBundleObject(parsed)) {
+            const parsed = parseValidSyncContent(raw);
+            if (!parsed) {
               backupMetaCache.delete(fullPath);
               return null;
             }
 
-            const meta: BackupMetadata = {
-              id: `${kind}/${filename}`,
-              kind,
-              filename,
-              savedAt:
-                typeof parsed.exportedAt === 'number' && parsed.exportedAt > 0
-                  ? parsed.exportedAt
-                  : stat.mtimeMs,
-              sizeBytes: stat.size,
-              reviewLogsCount: parsed.reviewLogs.length,
-              overridesCount: Object.keys(parsed.overrides).length,
-              sessionsCount: Array.isArray(parsed.studySessions) ? parsed.studySessions.length : 0,
-              dailyNotesCount: isPlainObject(parsed.dailyNotes)
-                ? Object.keys(parsed.dailyNotes).length
-                : 0,
-              hasPegsMarkdown: Boolean(
-                typeof parsed.pegsMarkdown === 'string' && parsed.pegsMarkdown.trim()
-              ),
-              version: parsed.version,
-            };
+            const meta = buildBackupMetaFromParsed(kind, filename, parsed, stat);
 
             backupMetaCache.set(fullPath, {
               mtimeMs: stat.mtimeMs,
@@ -488,7 +704,7 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
         if (!stat || !stat.isFile()) continue;
         try {
           const raw = await fs.readFile(full, 'utf8');
-          await archiveValidSyncContent(raw, stat.mtimeMs, true);
+          await archiveSafetySnapshot(raw, stat.mtimeMs, 'duplicate-absorb');
           await fs.unlink(full);
         } catch {
           // Ignore cleanup errors
@@ -673,12 +889,19 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
           return;
         }
 
-        // Archive previous healthy sync.json before overwriting
+        // Archive previous healthy sync.json before overwriting (with regression safety guard)
         const prevStat = await statOrNull(resolved);
         if (prevStat && prevStat.isFile()) {
           try {
             const prevRaw = await fs.readFile(resolved, 'utf8');
-            await archiveValidSyncContent(prevRaw, prevStat.mtimeMs, true);
+            const prevParsed = parseValidSyncContent(prevRaw);
+            if (prevParsed) {
+              const regressionReason = detectBundleRegression(prevParsed, body.bundle);
+              if (regressionReason) {
+                await archiveSafetySnapshot(prevRaw, Date.now(), regressionReason);
+              }
+              await archiveValidSyncContent(prevRaw, prevStat.mtimeMs, true);
+            }
           } catch {
             // Previous file unreadable; proceed safely with new valid bundle
           }
@@ -691,7 +914,7 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
         // Archive & clean absorbed iOS duplicate sync files (e.g. "sync 2.json")
         await cleanupAbsorbedSyncDuplicates(resolved, body.absorbedDuplicates);
 
-        // Ensure today's daily snapshot reflects latest healthy write
+        // Ensure today's daily / weekly / monthly snapshots reflect latest healthy write
         await archiveValidSyncContent(serialized, stat.mtimeMs, false);
 
         sendJson(res, 200, { ok: true, savedPath: resolved, mtimeMs: stat.mtimeMs });
@@ -773,7 +996,51 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
 
       if (pathname === '/backups' && req.method === 'GET') {
         const backups = await listBackupSnapshots();
-        sendJson(res, 200, { backups, backupsDir: backupsRoot });
+        const totalSizeBytes = backups.reduce((acc, b) => acc + b.sizeBytes, 0);
+        sendJson(res, 200, {
+          backups,
+          backupsDir: backupsRoot,
+          stats: {
+            totalCount: backups.length,
+            totalSizeBytes,
+          },
+        });
+        return;
+      }
+
+      if (pathname === '/backups/manual' && req.method === 'POST') {
+        const body = (await readJsonBody(req)) as { syncPath?: string; bundle?: unknown };
+        if (!isPlainObject(body)) {
+          sendJson(res, 400, { error: '请求参数无效' });
+          return;
+        }
+
+        let rawToArchive: string | null = null;
+        if (body.bundle !== undefined) {
+          if (!isValidSyncBundleObject(body.bundle)) {
+            sendJson(res, 400, { error: '同步包数据校验失败，无法创建手动备份' });
+            return;
+          }
+          rawToArchive = JSON.stringify(body.bundle, null, 2);
+        } else {
+          const resolvedSync = resolveAllowedSyncPath(body.syncPath);
+          const stat = await statOrNull(resolvedSync);
+          if (!stat || !stat.isFile()) {
+            sendJson(res, 404, { error: '当前没有可备份的 sync.json 文件' });
+            return;
+          }
+          const diskRaw = await fs.readFile(resolvedSync, 'utf8');
+          if (!parseValidSyncContent(diskRaw)) {
+            sendJson(res, 400, { error: '当前 sync.json 内容损坏，无法创建手动备份' });
+            return;
+          }
+          rawToArchive = diskRaw;
+        }
+
+        const now = Date.now();
+        const meta = await archiveSafetySnapshot(rawToArchive, now, 'manual');
+        await archivePeriodicSnapshots(rawToArchive, now);
+        sendJson(res, 200, { ok: true, backup: meta });
         return;
       }
 
@@ -807,7 +1074,7 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
               const prevParsed: unknown = JSON.parse(prevRaw);
               if (isValidSyncBundleObject(prevParsed)) {
                 prevValid = true;
-                await archiveValidSyncContent(prevRaw, Date.now(), true);
+                await archiveSafetySnapshot(prevRaw, Date.now(), 'pre-restore');
               }
             } catch {
               prevValid = false;
@@ -816,6 +1083,11 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
               await atomicWriteFile(
                 path.join(backupsRoot, `corrupted-${formatLocalStampForFile(prevStat.mtimeMs)}.json`),
                 prevRaw
+              );
+              await pruneDirectory(
+                backupsRoot,
+                maxCorruptedBackups,
+                (f) => f.startsWith('corrupted-') && f.endsWith('.json')
               );
             }
           } catch {

@@ -28,7 +28,7 @@ export const QuestActiveBanner: React.FC<{
   stage: DailyQuestStage;
   onBack: () => void;
 }> = ({ stage, onBack }) => (
-  <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+  <div className="shrink-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
     <div className="flex items-center gap-2.5 min-w-0">
       <span className="px-2 py-0.5 rounded-md bg-indigo-600 text-white font-mono text-[11px] font-semibold tabular-nums shrink-0">
         第 {stage.order} 关

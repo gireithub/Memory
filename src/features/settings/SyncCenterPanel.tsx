@@ -396,6 +396,12 @@ export const SyncCenterPanel: React.FC = () => {
           <p>
             2. Mac 与 iPhone 跨端同步推荐开启上方私有 Gist 自动云同步；手动导入 iPhone 时选择「导出完整包（含配图）」即可单文件迁移全部进度与配图。
           </p>
+          <p>
+            3. 私有 Gist 仅同步最新合并态与配图，不同步本机历史快照；iPhone 端请通过「添加到主屏幕」以 PWA 使用以防浏览器清缓存，若需长期多层归档建议 Mac 端同时绑定同一 Gist（拉取后自动归档至 Mac <code className="font-mono">backups/</code>）。
+          </p>
+          <p>
+            4. 开启 Gist 自动云同步时，执行下方「恢复到此版本」会同步把回滚结果覆盖写入云端 Gist，避免下次同步时旧进度或重置标记回流。
+          </p>
         </div>
       </div>
     </div>

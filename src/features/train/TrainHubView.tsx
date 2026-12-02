@@ -49,10 +49,16 @@ export const TrainHubView: React.FC = () => {
   const activeMeta = SUB_TABS.find((t) => t.id === subTab) ?? SUB_TABS[1];
 
   return (
-    <div className="space-y-2.5 sm:space-y-3.5">
+    <div
+      className={
+        mobileTrainingActive
+          ? 'flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3'
+          : 'space-y-2.5 sm:space-y-3.5'
+      }
+    >
       {/* Mobile Focus Header (replaces hidden bottom tab bar during active drills) */}
       {mobileTrainingActive && (
-        <div className="md:hidden flex items-center justify-between gap-2">
+        <div className="md:hidden shrink-0 flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={() => setActiveTab('dashboard')}
@@ -77,7 +83,7 @@ export const TrainHubView: React.FC = () => {
       <div
         role="tablist"
         aria-label="训练阶段切换"
-        className="grid grid-cols-4 gap-1 rounded-2xl bg-slate-100/90 dark:bg-[#0b1120] border border-slate-200/80 dark:border-slate-800 p-1"
+        className="shrink-0 grid grid-cols-4 gap-1 rounded-2xl bg-slate-100/90 dark:bg-[#0b1120] border border-slate-200/80 dark:border-slate-800 p-1"
       >
         {SUB_TABS.map((tab) => {
           const Icon = tab.icon;

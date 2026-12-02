@@ -244,9 +244,17 @@ const AppShell: React.FC = () => {
     return (
       <>
         {warmupOnly ? (
-          <div className="min-h-dvh bg-slate-50 dark:bg-[#0b1120] text-slate-900 dark:text-slate-100 safe-top safe-bottom">
-            <div className="max-w-3xl mx-auto px-4 py-5 space-y-4">
-              <div className="flex items-center justify-between gap-2">
+          <div
+            className={`${
+              mobileTrainingActive ? 'h-dvh overflow-hidden flex flex-col' : 'min-h-dvh'
+            } bg-slate-50 dark:bg-[#0b1120] text-slate-900 dark:text-slate-100 safe-top safe-bottom`}
+          >
+            <div
+              className={`max-w-3xl mx-auto w-full px-4 py-4 sm:py-5 ${
+                mobileTrainingActive ? 'flex-1 min-h-0 flex flex-col gap-3' : 'space-y-4'
+              }`}
+            >
+              <div className="shrink-0 flex items-center justify-between gap-2">
                 <button
                   type="button"
                   onClick={() => setWarmupOnly(false)}
@@ -274,10 +282,15 @@ const AppShell: React.FC = () => {
     );
   }
 
-  const hideMobileNav = mobileTrainingActive && activeTab === 'train';
+  const trainingStageLocked = mobileTrainingActive && activeTab === 'train';
+  const hideMobileNav = trainingStageLocked;
 
   return (
-    <div className="min-h-dvh flex flex-col md:flex-row bg-slate-50 dark:bg-[#0b1120] text-slate-900 dark:text-slate-100">
+    <div
+      className={`${
+        trainingStageLocked ? 'h-dvh overflow-hidden' : 'min-h-dvh'
+      } flex flex-col md:flex-row bg-slate-50 dark:bg-[#0b1120] text-slate-900 dark:text-slate-100`}
+    >
       {/* Desktop Sidebar */}
       <aside className="hidden md:flex md:flex-col md:w-60 md:fixed md:inset-y-0 border-r border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#111827] px-4 py-6">
         <div className="flex items-center gap-3 px-2 mb-7">
@@ -340,16 +353,20 @@ const AppShell: React.FC = () => {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 md:pl-60 safe-top">
+      <main
+        className={`flex-1 md:pl-60 safe-top ${
+          trainingStageLocked ? 'min-h-0 flex flex-col overflow-hidden' : ''
+        }`}
+      >
         <div
-          className={`max-w-4xl mx-auto px-4 pt-4 md:py-8 ${
-            hideMobileNav
-              ? 'pb-4'
-              : 'pb-[calc(6rem+env(safe-area-inset-bottom,0px))]'
+          className={`max-w-4xl mx-auto w-full px-4 pt-4 ${
+            trainingStageLocked
+              ? 'flex-1 min-h-0 flex flex-col pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:py-6'
+              : 'md:py-8 pb-[calc(6rem+env(safe-area-inset-bottom,0px))]'
           }`}
         >
           {pwaState.needRefresh && (
-            <div className="mb-4 rounded-xl bg-indigo-600 border border-indigo-500 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="shrink-0 mb-3 md:mb-4 rounded-xl bg-indigo-600 border border-indigo-500 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold">
                 <Sparkles className="w-4 h-4 shrink-0" />
                 <span>发现新版本已发布，点击立即刷新生效</span>
@@ -367,7 +384,7 @@ const AppShell: React.FC = () => {
           )}
 
           {corruptedSyncInfo && (
-            <div className="mb-4 rounded-xl bg-rose-600 border border-rose-500 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="shrink-0 mb-3 md:mb-4 rounded-xl bg-rose-600 border border-rose-500 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
                 <span>检测到 sync.json 损坏（{corruptedSyncInfo.error}）</span>

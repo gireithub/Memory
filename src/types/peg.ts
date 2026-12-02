@@ -199,10 +199,27 @@ export interface MergeSummary {
   sourceExportedAt?: number;
 }
 
+export type BackupTierKind =
+  | 'safety'
+  | 'recent'
+  | 'daily'
+  | 'weekly'
+  | 'monthly'
+  | 'pre-restore';
+
+export type BackupSafetyReason =
+  | 'manual'
+  | 'pre-restore'
+  | 'pre-reset'
+  | 'pre-import'
+  | 'data-drop'
+  | 'duplicate-absorb';
+
 export interface BackupSnapshotMeta {
   id: string;
   source: 'mac-file' | 'browser-local';
-  kind: 'daily' | 'recent' | 'pre-restore';
+  kind: BackupTierKind;
+  reason?: BackupSafetyReason;
   filename: string;
   savedAt: number;
   sizeBytes?: number;
@@ -215,7 +232,8 @@ export interface BackupSnapshotMeta {
 
 export interface SnapshotMetaRecord {
   id: string;
-  kind: 'daily' | 'pre-restore';
+  kind: BackupTierKind;
+  reason?: BackupSafetyReason;
   savedAt: number;
   reviewLogsCount: number;
   overridesCount: number;
@@ -231,7 +249,8 @@ export interface SnapshotPayloadRecord {
 
 export interface LocalSnapshotRecord {
   id: string;
-  kind: 'daily' | 'pre-restore';
+  kind: BackupTierKind;
+  reason?: BackupSafetyReason;
   savedAt: number;
   bundle: AnySyncBundle;
 }

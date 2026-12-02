@@ -78,6 +78,7 @@ export interface SyncStoreState {
   updateGistConfig: (patch: Partial<GistSyncConfig>) => Promise<void>;
   refreshLocalBridge: (syncPath?: string) => Promise<LocalBridgeStatus>;
   refreshBackups: () => Promise<void>;
+  createManualBackup: () => Promise<void>;
   restoreFromBackup: (source: 'mac-file' | 'browser-local', id: string) => Promise<void>;
   importSyncFile: (file: File) => Promise<MergeSummary>;
   exportSyncFile: (options?: { includeMedia?: boolean }) => Promise<void>;
@@ -212,6 +213,10 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
         : get().localSnapshots;
 
     set({ macBackups, localSnapshots });
+  },
+
+  createManualBackup: async () => {
+    await syncCoordinator.createManualBackup();
   },
 
   restoreFromBackup: async (source, id) => {

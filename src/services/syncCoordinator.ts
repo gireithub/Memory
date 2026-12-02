@@ -15,10 +15,12 @@ import {
   saveGistEtag,
   saveGistSyncConfig,
   saveLastSyncedAt,
+  saveLocalGfsSnapshots,
   saveLocalSnapshot,
 } from '../core/storage';
 import {
   buildSyncBundle,
+  createMacManualBackup,
   mergeSyncBundles,
   pullFromMacICloud,
   pullMacMedia,
@@ -47,6 +49,7 @@ import {
 import { useUiStore } from '../stores/useUiStore';
 import type {
   AnySyncBundle,
+  BackupSafetyReason,
   CardKey,
   CorePegOverride,
   DailyQuestCompletion,
@@ -108,6 +111,7 @@ export interface SyncCoordinatorDeps {
   saveGistSyncConfig: typeof saveGistSyncConfig;
   saveGistEtag: typeof saveGistEtag;
   saveLocalSnapshot: typeof saveLocalSnapshot;
+  saveLocalGfsSnapshots?: typeof saveLocalGfsSnapshots;
   getLocalSnapshotPayload: typeof getLocalSnapshotPayload;
   loadAllLocalData: typeof loadAllLocalData;
   pullFromMacICloud: typeof pullFromMacICloud;
@@ -116,6 +120,7 @@ export interface SyncCoordinatorDeps {
   pushMacMedia: typeof pushMacMedia;
   sendMacKeepaliveFlush: typeof sendMacKeepaliveFlush;
   restoreMacBackupFile: typeof restoreMacBackupFile;
+  createMacManualBackup?: typeof createMacManualBackup;
   pullFromGitHubGist: typeof pullFromGitHubGist;
   pushToGitHubGist: typeof pushToGitHubGist;
   fetchGistMediaFile: typeof fetchGistMediaFile;
@@ -147,7 +152,8 @@ export interface SyncCoordinator {
   retryMacAutoSave: () => Promise<void>;
   flushOnPageHide: () => boolean;
   saveTodayLocalSnapshot: () => Promise<void>;
-  savePreRestoreSnapshot: () => Promise<void>;
+  savePreRestoreSnapshot: (reason?: BackupSafetyReason) => Promise<void>;
+  createManualBackup: () => Promise<void>;
   restoreFromBackup: (source: 'mac-file' | 'browser-local', id: string) => Promise<void>;
   importSyncFile: (file: File) => Promise<MergeSummary>;
   setLastKnownSyncMtime: (mtime: number | null) => void;
@@ -273,6 +279,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     saveGistSyncConfig,
     saveGistEtag,
     saveLocalSnapshot,
+    saveLocalGfsSnapshots,
     getLocalSnapshotPayload,
     loadAllLocalData,
     pullFromMacICloud,
@@ -281,6 +288,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     pushMacMedia,
     sendMacKeepaliveFlush,
     restoreMacBackupFile,
+    createMacManualBackup,
     pullFromGitHubGist,
     pushToGitHubGist,
     fetchGistMediaFile,
@@ -379,25 +387,64 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     if (!hasMeaningfulData) return;
 
     const now = Date.now();
-    const id = `daily-${formatLocalDate(new Date(now))}`;
+    const bundle = buildCoreBundleFromSnapshot(snap);
+    if (deps.saveLocalGfsSnapshots) {
+      await deps.saveLocalGfsSnapshots(bundle, now);
+    } else {
+      const id = `daily-${formatLocalDate(new Date(now))}`;
+      await deps.saveLocalSnapshot({
+        id,
+        kind: 'daily',
+        savedAt: now,
+        bundle,
+      });
+    }
+  }
+
+  async function savePreRestoreSnapshot(
+    reason: BackupSafetyReason = 'pre-restore'
+  ): Promise<void> {
+    const snap = deps.getSnapshot();
+    const now = Date.now();
     const bundle = buildCoreBundleFromSnapshot(snap);
     await deps.saveLocalSnapshot({
-      id,
-      kind: 'daily',
+      id: `safety-${now}-${reason}`,
+      kind: 'safety',
+      reason,
       savedAt: now,
       bundle,
     });
   }
 
-  async function savePreRestoreSnapshot(): Promise<void> {
-    const snap = deps.getSnapshot();
-    const now = Date.now();
-    const bundle = buildCoreBundleFromSnapshot(snap);
-    await deps.saveLocalSnapshot({
-      id: `pre-restore-${now}`,
-      kind: 'pre-restore',
-      savedAt: now,
-      bundle,
+  async function createManualBackup(): Promise<void> {
+    await enqueue(async () => {
+      const snap = deps.getSnapshot();
+      const now = Date.now();
+      const bundle = buildCoreBundleFromSnapshot(snap);
+
+      // 1. Always write a local IndexedDB safety snapshot
+      await deps.saveLocalSnapshot({
+        id: `safety-${now}-manual`,
+        kind: 'safety',
+        reason: 'manual',
+        savedAt: now,
+        bundle,
+      });
+
+      // 2. If Mac local bridge is connected, also archive into Mac backups/safety/
+      let savedOnMac = false;
+      if (snap.localBridge.available && !snap.localBridge.pathError && deps.createMacManualBackup) {
+        await deps.createMacManualBackup(bundle, snap.settings.icloudSyncPath);
+        savedOnMac = true;
+      }
+
+      await deps.refreshBackups();
+      deps.toast(
+        savedOnMac
+          ? '已创建安全快照（已存入 Mac backups/safety/ 与本机备份）'
+          : '已创建本机安全快照（已存入 IndexedDB 安全保险箱）',
+        'success'
+      );
     });
   }
 
@@ -1095,6 +1142,21 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     const restoredNotes = bundle.dailyNotes ?? {};
     const restoredQuests = bundle.dailyQuests ?? {};
 
+    const restoredCoreBundle = buildSyncBundle({
+      deviceId: snap.deviceId,
+      reviewLogs: bundle.reviewLogs,
+      overrides: migratedOv,
+      mediaIndex: nextMediaIndex,
+      settings: restoredSettings,
+      pegsMarkdown: restoredMd || undefined,
+      pegsMarkdownUpdatedAt: restoredMdTs || undefined,
+      studySessions: restoredSessions,
+      dailyNotes: restoredNotes,
+      dailyQuests: restoredQuests,
+      pegResetAt: restoredResets,
+      progressResetAt: restoredProgressResetAt || undefined,
+    });
+
     await deps.persistMergedState({
       cards: rebuiltCards,
       reviewLogs: bundle.reviewLogs,
@@ -1135,13 +1197,65 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     deps.setLastSyncedAt(now);
     deps.setCorruptedSyncInfo(null);
     deps.setAutoSaveState({ status: 'saved', lastSavedAt: now, errorMessage: null });
+    localDirtyForMac = false;
+
+    // When Gist auto-sync is enabled, directly overwrite remote Gist with the restored state
+    // (without pulling/merging) so newer remote logs or progressResetAt cannot resurrect on next sync.
+    let gistOverwriteStatus: 'skipped' | 'synced' | 'failed' = 'skipped';
+    let gistOverwriteError = '';
+    if (canSyncGistAuto(snap)) {
+      deps.setGistSyncState({ status: 'syncing', errorMessage: null });
+      try {
+        const pushed = await deps.pushToGitHubGist(
+          snap.gistConfig,
+          restoredCoreBundle,
+          hasExtractedMedia
+            ? { mediaBundle: createSyncMediaBundle(nextMediaAssets, now) }
+            : undefined
+        );
+        if (pushed.gistId && pushed.gistId !== snap.gistConfig.gistId) {
+          const updatedConfig = { ...snap.gistConfig, gistId: pushed.gistId };
+          deps.setGistConfig(updatedConfig);
+          await deps.saveGistSyncConfig(updatedConfig);
+        }
+        if (pushed.etag) {
+          deps.setGistEtag(pushed.etag);
+          await deps.saveGistEtag(pushed.etag);
+        } else {
+          deps.setGistEtag(null);
+          await deps.saveGistEtag(null);
+        }
+        localDirtyForGist = false;
+        localMediaDirtyForGist = false;
+        deps.setGistSyncState({ status: 'synced', lastSyncedAt: now, errorMessage: null });
+        gistOverwriteStatus = 'synced';
+      } catch (err) {
+        gistOverwriteError = err instanceof Error ? err.message : '覆盖云端 Gist 失败';
+        localDirtyForGist = true;
+        deps.setGistSyncState({ status: 'error', errorMessage: gistOverwriteError });
+        gistOverwriteStatus = 'failed';
+      }
+    }
+
     broadcastStateUpdated();
 
     await deps.refreshBackups();
-    deps.toast(
-      `已成功恢复到备份版本（${label}），共恢复 ${bundle.reviewLogs.length} 条复习记录`,
-      'success'
-    );
+    if (gistOverwriteStatus === 'synced') {
+      deps.toast(
+        `已成功恢复到备份版本（${label}），共恢复 ${bundle.reviewLogs.length} 条复习记录，并已同步覆盖云端 Gist`,
+        'success'
+      );
+    } else if (gistOverwriteStatus === 'failed') {
+      deps.toast(
+        `已恢复本机备份（${label}），但覆盖云端 Gist 失败（${gistOverwriteError}）；联网后请重新恢复或核对云端`,
+        'error'
+      );
+    } else {
+      deps.toast(
+        `已成功恢复到备份版本（${label}），共恢复 ${bundle.reviewLogs.length} 条复习记录`,
+        'success'
+      );
+    }
   }
 
   async function restoreFromBackup(
@@ -1183,7 +1297,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     }
 
     return enqueue(async () => {
-      await savePreRestoreSnapshot();
+      await savePreRestoreSnapshot('pre-import');
 
       const snap = deps.getSnapshot();
       const localBundle = buildCoreBundleFromSnapshot(snap);
@@ -1317,6 +1431,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     flushOnPageHide,
     saveTodayLocalSnapshot,
     savePreRestoreSnapshot,
+    createManualBackup,
     restoreFromBackup,
     importSyncFile,
     setLastKnownSyncMtime: (mtime) => {

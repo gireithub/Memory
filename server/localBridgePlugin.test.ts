@@ -6,10 +6,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  areBundlesSemanticallyEqual,
   createLocalBridgeMiddleware,
   deriveMediaSyncPath,
+  detectBundleRegression,
+  formatLocalIsoWeekPart,
+  formatLocalMonthPart,
   isValidSyncBundleObject,
   isValidSyncMediaBundleObject,
+  type LocalBridgeOptions,
 } from './localBridgePlugin';
 
 interface HttpJsonResponse {
@@ -98,7 +103,7 @@ function createSocketPair(): { clientSocket: Socket; serverSocket: Socket } {
   };
 }
 
-async function createHarness(): Promise<TestHarness> {
+async function createHarness(options: Partial<LocalBridgeOptions> = {}): Promise<TestHarness> {
   const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'memory-bridge-test-'));
   const projectRoot = path.join(tempRoot, 'project');
   const icloudRoot = path.join(tempRoot, 'icloud');
@@ -110,6 +115,7 @@ async function createHarness(): Promise<TestHarness> {
     projectRoot,
     icloudRoot,
     backupsRoot,
+    ...options,
   });
 
   const server = http.createServer((req, res) => {
@@ -285,6 +291,32 @@ describe('localBridgePlugin pure helpers', () => {
         assets: { '00': { hash: 123, dataUrl: 'x', updatedAt: 1 } },
       })
     ).toBe(false);
+  });
+
+  it('formats ISO week and month keys accurately across year boundaries', () => {
+    expect(formatLocalIsoWeekPart(new Date(2026, 11, 2, 12, 0, 0).getTime())).toBe('2026-W49');
+    expect(formatLocalIsoWeekPart(new Date(2026, 11, 31, 12, 0, 0).getTime())).toBe('2026-W53');
+    expect(formatLocalIsoWeekPart(new Date(2027, 0, 1, 12, 0, 0).getTime())).toBe('2026-W53');
+    expect(formatLocalIsoWeekPart(new Date(2027, 0, 4, 12, 0, 0).getTime())).toBe('2027-W01');
+    expect(formatLocalMonthPart(new Date(2026, 11, 2, 12, 0, 0).getTime())).toBe('2026-12');
+  });
+
+  it('compares bundles semantically ignoring exportedAt and detects regressions', () => {
+    const base = makeV2Bundle({ exportedAt: 1000 });
+    const sameContent = makeV2Bundle({ exportedAt: 9999 });
+    expect(areBundlesSemanticallyEqual(base, sameContent)).toBe(true);
+
+    const grown = makeV2Bundle({
+      reviewLogs: [...base.reviewLogs, { id: 'log-3', ts: 1700000090000 }],
+    });
+    expect(areBundlesSemanticallyEqual(base, grown)).toBe(false);
+    expect(detectBundleRegression(base, grown)).toBeNull();
+
+    const reset = makeV2Bundle({ progressResetAt: base.progressResetAt + 5000, reviewLogs: [] });
+    expect(detectBundleRegression(base, reset)).toBe('pre-reset');
+
+    const droppedLogs = makeV2Bundle({ reviewLogs: base.reviewLogs.slice(0, 1) });
+    expect(detectBundleRegression(base, droppedLogs)).toBe('data-drop');
   });
 });
 
@@ -580,5 +612,93 @@ describe('localBridgePlugin HTTP integration', () => {
       id: 'recent/nonexistent.json',
     });
     expect(missingRestore.status).toBe(404);
+  });
+
+  it('enforces GFS tiers, 10-min recent throttling, safety vault on regressions, manual backup, and corrupted pruning', async () => {
+    const gfsHarness = await createHarness({
+      recentIntervalMs: 10 * 60 * 1000,
+      maxRecentBackups: 2,
+      maxSafetyBackups: 3,
+      maxCorruptedBackups: 2,
+    });
+
+    try {
+      const b1 = makeV2Bundle({ exportedAt: 1700000100000 });
+      const b2 = makeV2Bundle({
+        exportedAt: 1700000105000,
+        reviewLogs: [...b1.reviewLogs, { id: 'log-3', ts: 1700000105000 }],
+      });
+      const b3 = makeV2Bundle({
+        exportedAt: 1700000110000,
+        reviewLogs: [...b2.reviewLogs, { id: 'log-4', ts: 1700000110000 }],
+      });
+
+      // Rapid back-to-back writes within 10 min should produce only 1 recent file + daily/weekly/monthly
+      await gfsHarness.request('POST', '/api/local/icloud-sync', { bundle: b1 });
+      await gfsHarness.request('POST', '/api/local/icloud-sync', { bundle: b2 });
+      await gfsHarness.request('POST', '/api/local/icloud-sync', { bundle: b3 });
+
+      const recentFiles = await fs.readdir(path.join(gfsHarness.backupsRoot, 'recent'));
+      const dailyFiles = await fs.readdir(path.join(gfsHarness.backupsRoot, 'daily'));
+      const weeklyFiles = await fs.readdir(path.join(gfsHarness.backupsRoot, 'weekly'));
+      const monthlyFiles = await fs.readdir(path.join(gfsHarness.backupsRoot, 'monthly'));
+
+      expect(recentFiles).toHaveLength(1);
+      expect(dailyFiles).toHaveLength(1);
+      expect(weeklyFiles).toHaveLength(1);
+      expect(monthlyFiles).toHaveLength(1);
+
+      // Regression write (progressResetAt increases, reviewLogs cleared) triggers safety/ pre-reset archive immediately
+      const resetBundle = makeV2Bundle({
+        exportedAt: 1700000120000,
+        reviewLogs: [],
+        progressResetAt: b3.progressResetAt + 10000,
+      });
+      await gfsHarness.request('POST', '/api/local/icloud-sync', { bundle: resetBundle });
+
+      const safetyAfterReset = await fs.readdir(path.join(gfsHarness.backupsRoot, 'safety'));
+      expect(safetyAfterReset.some((f) => f.includes('-pre-reset.json'))).toBe(true);
+
+      // Manual backup endpoint creates a safety/ manual snapshot
+      const manualRes = await gfsHarness.request('POST', '/api/local/backups/manual', {
+        bundle: b3,
+      });
+      expect(manualRes.status).toBe(200);
+      expect(manualRes.json.ok).toBe(true);
+      expect(manualRes.json.backup.kind).toBe('safety');
+      expect(manualRes.json.backup.reason).toBe('manual');
+
+      // Listing returns all tiers + stats
+      const listRes = await gfsHarness.request('GET', '/api/local/backups');
+      expect(listRes.status).toBe(200);
+      expect(listRes.json.stats.totalCount).toBe(listRes.json.backups.length);
+      expect(listRes.json.stats.totalSizeBytes).toBeGreaterThan(0);
+      const kinds = new Set(listRes.json.backups.map((b: { kind: string }) => b.kind));
+      expect(kinds.has('safety')).toBe(true);
+      expect(kinds.has('recent')).toBe(true);
+      expect(kinds.has('daily')).toBe(true);
+      expect(kinds.has('weekly')).toBe(true);
+      expect(kinds.has('monthly')).toBe(true);
+
+      // Corrupted files are pruned to maxCorruptedBackups (2) on repeated corrupted restores
+      const manualBackupId = manualRes.json.backup.id as string;
+      for (let i = 0; i < 3; i += 1) {
+        const syncPath = path.join(gfsHarness.projectRoot, 'sync.json');
+        await fs.writeFile(syncPath, `{broken-${i}`, 'utf8');
+        const t = new Date(Date.now() + (i + 1) * 5000);
+        await fs.utimes(syncPath, t, t);
+        const r = await gfsHarness.request('POST', '/api/local/backups/restore', {
+          id: manualBackupId,
+        });
+        expect(r.status).toBe(200);
+      }
+      const rootEntries = await fs.readdir(gfsHarness.backupsRoot);
+      const corruptedFiles = rootEntries.filter(
+        (f) => f.startsWith('corrupted-') && f.endsWith('.json')
+      );
+      expect(corruptedFiles).toHaveLength(2);
+    } finally {
+      await gfsHarness.close();
+    }
   });
 });

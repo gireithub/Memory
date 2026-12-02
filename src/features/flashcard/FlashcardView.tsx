@@ -550,8 +550,16 @@ export const FlashcardView: React.FC = () => {
     [currentCardState, currentItem, revealed]
   );
 
+  const isStageActive = !finished && Boolean(livePeg) && Boolean(currentItem);
+
   return (
-    <div className="space-y-2.5 sm:space-y-3">
+    <div
+      className={
+        isStageActive
+          ? 'flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3'
+          : 'space-y-2.5 sm:space-y-3'
+      }
+    >
       {activeQuest && (
         <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
       )}
@@ -635,9 +643,9 @@ export const FlashcardView: React.FC = () => {
           </div>
         )
       ) : (
-        <div className="min-h-[calc(100dvh-10.5rem)] md:min-h-0 flex flex-col gap-3">
+        <div className="flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3">
           {/* Progress & leaf timer bar */}
-          <div className="space-y-1.5">
+          <div className="shrink-0 space-y-1.5">
             <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-0.5">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
@@ -676,27 +684,27 @@ export const FlashcardView: React.FC = () => {
             </div>
           </div>
 
-          {requeueHint && (
-            <div className="text-center text-xs font-semibold text-rose-600 dark:text-rose-400">
-              ↩ {requeueHint}
-            </div>
-          )}
+          {/* Full-height Main Card — stable frame + anchored upper prompt + lower reveal */}
+          <div
+            onClick={() => !revealed && handleReveal()}
+            className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none"
+          >
+            {/* Fixed-height card top bar (retry badge, requeue hint, utility buttons) */}
+            <div className="shrink-0 h-11 px-3.5 pt-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {currentItem.isRetry && (
+                  <span className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25">
+                    错题重练
+                  </span>
+                )}
+                {requeueHint && (
+                  <span className="truncate px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20">
+                    ↩ {requeueHint}
+                  </span>
+                )}
+              </div>
 
-          {/* Centered Main Card */}
-          <div className="flex-1 flex flex-col justify-center">
-            <div
-              onClick={() => !revealed && handleReveal()}
-              className="relative min-h-[260px] sm:min-h-[340px] rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none"
-            >
-              {/* Top-left retry badge */}
-              {currentItem.isRetry && (
-                <span className="absolute top-3.5 left-3.5 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25">
-                  错题重练
-                </span>
-              )}
-
-              {/* Top-right utility buttons */}
-              <div className="absolute top-3 right-3 flex items-center gap-1.5">
+              <div className="shrink-0 flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={(e) => {
@@ -734,56 +742,63 @@ export const FlashcardView: React.FC = () => {
                   <kbd className="desktop-kbd">N</kbd>
                 </button>
               </div>
+            </div>
 
-              {/* Front prompt */}
-              <PegFrontFace
-                peg={livePeg}
-                track={track}
-                direction={currentItem.direction}
-                revealed={revealed}
-                ttsRate={settings.ttsRate}
-                ttsVoiceName={settings.ttsVoiceName}
-              />
+            {/* Scrollable interior */}
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-6 pb-5 flex flex-col items-center text-center">
+              {/* Upper prompt zone (stays anchored before & after reveal) */}
+              <div className="w-full pt-4 sm:pt-7 pb-2 shrink-0 flex flex-col items-center">
+                <PegFrontFace
+                  peg={livePeg}
+                  track={track}
+                  direction={currentItem.direction}
+                  revealed={revealed}
+                  ttsRate={settings.ttsRate}
+                  ttsVoiceName={settings.ttsVoiceName}
+                />
+              </div>
 
-              {/* Back Reveal */}
-              {revealed ? (
-                <>
-                  <PegRevealFace
-                    peg={livePeg}
-                    track={track}
-                    direction={currentItem.direction}
-                    ttsRate={settings.ttsRate}
-                    ttsVoiceName={settings.ttsVoiceName}
-                  />
+              {/* Lower reveal zone */}
+              <div className="w-full flex-1 flex flex-col items-center justify-start">
+                {revealed ? (
+                  <>
+                    <PegRevealFace
+                      peg={livePeg}
+                      track={track}
+                      direction={currentItem.direction}
+                      ttsRate={settings.ttsRate}
+                      ttsVoiceName={settings.ttsVoiceName}
+                    />
 
-                  {/* Response time auto-proficiency pill */}
-                  <div className="mt-3.5 flex items-center justify-center gap-2 text-xs">
-                    <span
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-mono font-semibold tabular-nums ${AUTO_RATING_META[autoPassRating].badgeCls}`}
-                    >
-                      <Sparkles className="w-3 h-3" />
-                      耗时 {(responseMs / 1000).toFixed(2)}s · 自动判定：
-                      {AUTO_RATING_META[autoPassRating].label}
-                    </span>
+                    {/* Response time auto-proficiency pill */}
+                    <div className="mt-3.5 flex items-center justify-center gap-2 text-xs">
+                      <span
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-mono font-semibold tabular-nums ${AUTO_RATING_META[autoPassRating].badgeCls}`}
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        耗时 {(responseMs / 1000).toFixed(2)}s · 自动判定：
+                        {AUTO_RATING_META[autoPassRating].label}
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="mt-8 inline-flex items-center gap-1.5 text-xs text-slate-400 dark:text-slate-500">
+                    <Eye className="w-4 h-4" />
+                    <span>点击卡片翻面核对</span>
+                    <kbd className="desktop-kbd ml-1">Space</kbd>
                   </div>
-                </>
-              ) : (
-                <div className="mt-8 inline-flex items-center gap-1.5 text-xs text-slate-400 dark:text-slate-500">
-                  <Eye className="w-4 h-4" />
-                  <span>点击卡片翻面核对</span>
-                  <kbd className="desktop-kbd ml-1">Space</kbd>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </div>
 
-          {/* Bottom thumb-zone controls — unified 2-button 错 / 对 */}
-          <div className="pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:pb-0">
+          {/* Bottom viewport-locked controls — exact identical 68px height before & after reveal */}
+          <div className="shrink-0">
             {!revealed ? (
               <button
                 type="button"
                 onClick={handleReveal}
-                className="touch-btn w-full py-4 rounded-2xl bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                className="touch-btn w-full h-[68px] px-4 rounded-2xl border border-indigo-600 bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <span>翻面核对</span>
                 <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
@@ -795,7 +810,7 @@ export const FlashcardView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => void handleJudge(false)}
-                  className="touch-btn flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+                  className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-1.5 text-base">
                     <X className="w-5 h-5" /> 没想起
@@ -808,7 +823,7 @@ export const FlashcardView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => void handleJudge(true)}
-                  className="touch-btn flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-emerald-600 text-white border border-emerald-600 hover:bg-emerald-700 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+                  className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-emerald-600 text-white border border-emerald-600 hover:bg-emerald-700 font-bold active:scale-[0.98] transition-colors cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-1.5 text-base">
                     <Check className="w-5 h-5" /> 想起来了

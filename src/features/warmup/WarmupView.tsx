@@ -290,14 +290,20 @@ export const WarmupView: React.FC = () => {
     return total > 0 ? Math.round((firstPassed / total) * 100) : 100;
   }, [firstMissed, firstPassed]);
 
+  const isStageActive = !finished && Boolean(current);
+
   return (
-    <div className="space-y-3">
+    <div
+      className={
+        isStageActive ? 'flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3' : 'space-y-3'
+      }
+    >
       {activeQuest && (
         <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
       )}
 
       {/* Mode selector + rule table toggle */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
         <div
           role="tablist"
           aria-label="热身子模式"
@@ -341,7 +347,11 @@ export const WarmupView: React.FC = () => {
       </div>
 
       {showTable && (
-        <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-4 overflow-x-auto">
+        <div
+          className={`rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-4 overflow-x-auto ${
+            isStageActive ? 'shrink-0 max-h-[36dvh] overflow-y-auto' : ''
+          }`}
+        >
           <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
             Major System 核心：只看发音不看拼写，元音 a/e/i/o/u 及 w/h/y 全部忽略，双写同音算 1 个。
           </p>
@@ -412,9 +422,9 @@ export const WarmupView: React.FC = () => {
           </div>
         )
       ) : (
-        <div className="min-h-[calc(100dvh-10.5rem)] md:min-h-0 flex flex-col gap-3">
+        <div className="flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3">
           {/* Progress header */}
-          <div className="space-y-1.5">
+          <div className="shrink-0 space-y-1.5">
             <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-0.5 tabular-nums">
               <div className="flex items-center gap-2">
                 <span className="font-semibold text-slate-700 dark:text-slate-200">
@@ -439,126 +449,136 @@ export const WarmupView: React.FC = () => {
             </div>
           </div>
 
-          {requeueHint && (
-            <div className="text-center text-xs font-semibold text-rose-600 dark:text-rose-400">
-              ↩ {requeueHint}
+          {/* Full-height card stage — anchored upper prompt + lower reveal */}
+          <div
+            onClick={() => !revealed && setRevealed(true)}
+            className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none"
+          >
+            {/* Fixed-height card top bar (zero layout shift for retry / requeue badges) */}
+            <div className="shrink-0 h-10 px-3.5 pt-2.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {current.isRetry && (
+                  <span className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25">
+                    错题重练
+                  </span>
+                )}
+                {requeueHint && (
+                  <span className="truncate px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20">
+                    ↩ {requeueHint}
+                  </span>
+                )}
+              </div>
             </div>
-          )}
 
-          {/* Centered card stage */}
-          <div className="flex-1 flex flex-col justify-center">
-            <div
-              onClick={() => !revealed && setRevealed(true)}
-              className="relative min-h-[260px] sm:min-h-[330px] rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none active:scale-[0.995] transition-transform"
-            >
-              {current.isRetry && (
-                <span className="absolute top-3.5 left-3.5 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25">
-                  错题重练
-                </span>
-              )}
+            {/* Scrollable interior */}
+            <div className="flex-1 min-h-0 overflow-y-auto px-6 pb-5 flex flex-col items-center text-center">
+              {/* Upper prompt zone (stays anchored before & after reveal) */}
+              <div className="w-full pt-3 sm:pt-6 pb-2 shrink-0 flex flex-col items-center">
+                <p className="text-xs font-medium text-slate-400 dark:text-slate-500 mb-4">
+                  {current.promptSub}
+                </p>
 
-              <p className="text-xs font-medium text-slate-400 dark:text-slate-500 mb-4">
-                {current.promptSub}
-              </p>
-
-              {/* Front Prompt */}
-              {current.kind === 'digit-to-sound' ? (
-                <div className="font-mono text-7xl sm:text-8xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50 tabular-nums leading-none">
-                  {current.prompt}
-                </div>
-              ) : current.kind === 'sound-to-digit' ? (
-                <div className="inline-flex items-center justify-center min-w-[5.5rem] px-6 py-3 rounded-2xl font-mono text-5xl sm:text-6xl font-extrabold tracking-tight bg-indigo-50/80 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-200 dark:border-indigo-500/35">
-                  {current.prompt}
-                </div>
-              ) : (
-                <div className="flex items-center justify-center gap-3 sm:gap-4">
-                  {(current.promptTokens ?? []).map((tok, tokIdx) => (
-                    <React.Fragment key={`${tok}-${tokIdx}`}>
-                      {tokIdx > 0 && (
-                        <span className="text-2xl font-bold text-slate-300 dark:text-slate-600">
-                          +
-                        </span>
-                      )}
-                      <span className="inline-flex items-center justify-center min-w-[4.5rem] px-5 py-3 rounded-2xl font-mono text-4xl sm:text-5xl font-extrabold tracking-tight bg-indigo-50/80 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-200 dark:border-indigo-500/35">
-                        {tok}
-                      </span>
-                    </React.Fragment>
-                  ))}
-                </div>
-              )}
-
-              {/* Revealed Answer */}
-              {revealed ? (
-                <div className="mt-6 pt-5 border-t border-slate-200/80 dark:border-slate-800 w-full max-w-md space-y-3">
-                  {current.kind === 'digit-to-sound' && current.answerSounds ? (
-                    <SoundPillList
-                      sounds={current.answerSounds}
-                      extraNote={current.answerExtraNote}
-                      size="lg"
-                    />
-                  ) : current.kind === 'sound-to-digit' ? (
-                    <div className="flex flex-col items-center gap-3">
-                      <div className="font-mono text-5xl sm:text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums leading-none">
-                        {current.answer}
-                      </div>
-                      {current.answerSounds && (
-                        <div className="flex flex-col items-center gap-1.5">
-                          <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                            同数字全部辅音
+                {/* Front Prompt */}
+                {current.kind === 'digit-to-sound' ? (
+                  <div className="font-mono text-7xl sm:text-8xl font-extrabold tracking-tight text-slate-900 dark:text-slate-50 tabular-nums leading-none">
+                    {current.prompt}
+                  </div>
+                ) : current.kind === 'sound-to-digit' ? (
+                  <div className="inline-flex items-center justify-center min-w-[5.5rem] px-6 py-3 rounded-2xl font-mono text-5xl sm:text-6xl font-extrabold tracking-tight bg-indigo-50/80 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-200 dark:border-indigo-500/35">
+                    {current.prompt}
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-center gap-3 sm:gap-4">
+                    {(current.promptTokens ?? []).map((tok, tokIdx) => (
+                      <React.Fragment key={`${tok}-${tokIdx}`}>
+                        {tokIdx > 0 && (
+                          <span className="text-2xl font-bold text-slate-300 dark:text-slate-600">
+                            +
                           </span>
-                          <SoundPillList
-                            sounds={current.answerSounds}
-                            extraNote={current.answerExtraNote}
-                            size="sm"
-                            align="center"
-                          />
+                        )}
+                        <span className="inline-flex items-center justify-center min-w-[4.5rem] px-5 py-3 rounded-2xl font-mono text-4xl sm:text-5xl font-extrabold tracking-tight bg-indigo-50/80 text-indigo-700 border border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-200 dark:border-indigo-500/35">
+                          {tok}
+                        </span>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Lower reveal zone */}
+              <div className="w-full flex-1 flex flex-col items-center justify-start">
+                {revealed ? (
+                  <div className="mt-5 pt-5 border-t border-slate-200/80 dark:border-slate-800 w-full max-w-md space-y-3">
+                    {current.kind === 'digit-to-sound' && current.answerSounds ? (
+                      <SoundPillList
+                        sounds={current.answerSounds}
+                        extraNote={current.answerExtraNote}
+                        size="lg"
+                      />
+                    ) : current.kind === 'sound-to-digit' ? (
+                      <div className="flex flex-col items-center gap-3">
+                        <div className="font-mono text-5xl sm:text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums leading-none">
+                          {current.answer}
                         </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="flex flex-col items-center gap-3">
-                      <div className="font-mono text-5xl sm:text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums leading-none">
-                        {current.answer}
-                      </div>
-                      {current.pairBreakdown && (
-                        <div className="flex items-center justify-center gap-2">
-                          {current.pairBreakdown.map((item, i) => (
-                            <span
-                              key={`${item.sound}-${i}`}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 font-mono text-xs font-bold text-slate-700 dark:text-slate-200 tabular-nums"
-                            >
-                              <span className="text-indigo-600 dark:text-indigo-400">
-                                {item.sound}
-                              </span>
-                              <span className="text-slate-400">→</span>
-                              <span>{item.digit}</span>
+                        {current.answerSounds && (
+                          <div className="flex flex-col items-center gap-1.5">
+                            <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                              同数字全部辅音
                             </span>
-                          ))}
+                            <SoundPillList
+                              sounds={current.answerSounds}
+                              extraNote={current.answerExtraNote}
+                              size="sm"
+                              align="center"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex flex-col items-center gap-3">
+                        <div className="font-mono text-5xl sm:text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums leading-none">
+                          {current.answer}
                         </div>
-                      )}
-                    </div>
-                  )}
-                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                    {current.tip}
-                  </p>
-                </div>
-              ) : (
-                <div className="mt-8 inline-flex items-center gap-1.5 text-xs text-slate-400 dark:text-slate-500">
-                  <Eye className="w-4 h-4" />
-                  <span>点击卡片翻面核对</span>
-                  <kbd className="desktop-kbd ml-1">Space</kbd>
-                </div>
-              )}
+                        {current.pairBreakdown && (
+                          <div className="flex items-center justify-center gap-2">
+                            {current.pairBreakdown.map((item, i) => (
+                              <span
+                                key={`${item.sound}-${i}`}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 font-mono text-xs font-bold text-slate-700 dark:text-slate-200 tabular-nums"
+                              >
+                                <span className="text-indigo-600 dark:text-indigo-400">
+                                  {item.sound}
+                                </span>
+                                <span className="text-slate-400">→</span>
+                                <span>{item.digit}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                      {current.tip}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="mt-8 inline-flex items-center gap-1.5 text-xs text-slate-400 dark:text-slate-500">
+                    <Eye className="w-4 h-4" />
+                    <span>点击卡片翻面核对</span>
+                    <kbd className="desktop-kbd ml-1">Space</kbd>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
-          {/* Bottom thumb-zone controls */}
-          <div className="pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:pb-0">
+          {/* Bottom viewport-locked controls — exact identical 68px height before & after reveal */}
+          <div className="shrink-0">
             {!revealed ? (
               <button
                 type="button"
                 onClick={() => setRevealed(true)}
-                className="touch-btn w-full py-4 rounded-2xl bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                className="touch-btn w-full h-[68px] px-4 rounded-2xl border border-indigo-600 bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <span>翻面核对</span>
                 <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
@@ -570,7 +590,7 @@ export const WarmupView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => handleJudge(false)}
-                  className="touch-btn flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+                  className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-1.5 text-base">
                     <X className="w-5 h-5" /> 卡壳
@@ -581,7 +601,7 @@ export const WarmupView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => handleJudge(true)}
-                  className="touch-btn flex flex-col items-center justify-center py-3.5 px-3 rounded-2xl bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
+                  className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-1.5 text-base">
                     <Check className="w-5 h-5" /> 过关

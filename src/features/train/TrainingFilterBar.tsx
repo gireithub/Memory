@@ -63,7 +63,7 @@ export const TrainingFilterBar: React.FC<TrainingFilterBarProps> = ({
   const [open, setOpen] = useState(false);
 
   return (
-    <div className="space-y-2">
+    <div className="shrink-0 space-y-2">
       {/* Compact single-row summary capsule */}
       <div className="flex items-center justify-between gap-2">
         <button

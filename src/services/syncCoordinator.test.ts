@@ -470,4 +470,103 @@ describe('syncCoordinator', () => {
     customCoord.dispose();
     harness.coordinator.dispose();
   });
+
+  it('overwrites remote Gist directly on restoreFromBackup when Gist auto-sync is enabled', async () => {
+    const k00 = makeCardKey('00', 'zh', 'forward');
+    const restoredLog = {
+      id: 'restored-1',
+      cardKey: k00,
+      num: '00',
+      track: 'zh' as const,
+      direction: 'forward' as const,
+      rating: 4 as const,
+      responseMs: 900,
+      mode: 'flashcard' as const,
+      ts: 2000,
+    };
+
+    // Current device had accidentally cleared progress (progressResetAt: 9000, reviewLogs: [])
+    const harness = createTestHarness({
+      reviewLogs: [],
+      progressResetAt: 9000,
+      localBridge: { available: false },
+      gistConfig: { token: 'ghp_test', gistId: 'gist-1', autoSync: true },
+    });
+
+    const snapshotBundle = buildSyncBundle({
+      deviceId: 'iphone-old',
+      reviewLogs: [restoredLog],
+      overrides: {},
+      settings: harness.getState().settings,
+      progressResetAt: 0,
+    });
+
+    harness.mocks.getLocalSnapshotPayload.mockResolvedValue(snapshotBundle);
+    harness.mocks.pushToGitHubGist.mockResolvedValue({
+      gistId: 'gist-1',
+      updatedAt: 10000,
+      etag: '"etag-restored"',
+    });
+
+    await harness.coordinator.restoreFromBackup('browser-local', 'safety-1000-pre-reset');
+
+    // Local state restored
+    expect(harness.getState().reviewLogs.map((l) => l.id)).toEqual(['restored-1']);
+    expect(harness.getState().progressResetAt).toBe(0);
+
+    // Gist overwritten directly WITHOUT pulling/merging the newer remote reset watermark
+    expect(harness.mocks.pullFromGitHubGist).not.toHaveBeenCalled();
+    expect(harness.mocks.pushToGitHubGist).toHaveBeenCalledTimes(1);
+    const pushedBundle = harness.mocks.pushToGitHubGist.mock.calls[0][1];
+    expect(pushedBundle.reviewLogs.map((l: { id: string }) => l.id)).toEqual(['restored-1']);
+    expect(pushedBundle.progressResetAt).toBeUndefined();
+    expect(harness.mocks.saveGistEtag).toHaveBeenCalledWith('"etag-restored"');
+    harness.coordinator.dispose();
+  });
+
+  it('keeps local restore intact if overwriting remote Gist fails offline', async () => {
+    const k00 = makeCardKey('00', 'zh', 'forward');
+    const harness = createTestHarness({
+      reviewLogs: [],
+      progressResetAt: 9000,
+      localBridge: { available: false },
+      gistConfig: { token: 'ghp_test', gistId: 'gist-1', autoSync: true },
+    });
+
+    const snapshotBundle = buildSyncBundle({
+      deviceId: 'iphone-old',
+      reviewLogs: [
+        {
+          id: 'restored-offline',
+          cardKey: k00,
+          num: '00',
+          track: 'zh',
+          direction: 'forward',
+          rating: 3,
+          responseMs: 1100,
+          mode: 'flashcard',
+          ts: 3000,
+        },
+      ],
+      overrides: {},
+      settings: harness.getState().settings,
+    });
+
+    harness.mocks.getLocalSnapshotPayload.mockResolvedValue(snapshotBundle);
+    harness.mocks.pushToGitHubGist.mockRejectedValue(new Error('网络已断开'));
+
+    await expect(
+      harness.coordinator.restoreFromBackup('browser-local', 'safety-2000-manual')
+    ).resolves.toBeUndefined();
+
+    expect(harness.getState().reviewLogs.map((l) => l.id)).toEqual(['restored-offline']);
+    expect(harness.mocks.setGistSyncState).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'error', errorMessage: '网络已断开' })
+    );
+    expect(harness.mocks.toast).toHaveBeenCalledWith(
+      expect.stringContaining('覆盖云端 Gist 失败'),
+      'error'
+    );
+    harness.coordinator.dispose();
+  });
 });

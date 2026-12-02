@@ -438,12 +438,12 @@ export const DigitPracticeView: React.FC = () => {
   if (phase === 'recall') {
     const current = currentRecallChunk;
     return (
-      <div className="min-h-[calc(100dvh-8.5rem)] md:min-h-0 flex flex-col gap-3">
+      <div className="flex-1 min-h-0 flex flex-col gap-2.5 sm:gap-3">
         {activeQuest && (
           <QuestActiveBanner stage={activeQuest} onBack={() => setActiveTab('dashboard')} />
         )}
 
-        <div className="space-y-1.5">
+        <div className="shrink-0 space-y-1.5">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-0.5 tabular-nums">
             <span className="font-semibold text-slate-700 dark:text-slate-200">
               盲测回忆第 {recallIdx + 1} / {chunks.length} 段
@@ -460,8 +460,8 @@ export const DigitPracticeView: React.FC = () => {
           </div>
         </div>
 
-        {/* Already recalled strip */}
-        <div className="flex flex-wrap gap-1.5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 min-h-[50px] tabular-nums">
+        {/* Already recalled strip (bounded height so long strings never push buttons) */}
+        <div className="shrink-0 max-h-[5.25rem] overflow-y-auto flex flex-wrap gap-1.5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 min-h-[50px] tabular-nums">
           {chunks.map((c, i) => {
             if (i < recallIdx) {
               const ok = recallMarks[i];
@@ -499,84 +499,92 @@ export const DigitPracticeView: React.FC = () => {
           })}
         </div>
 
-        <div className="flex-1 flex flex-col justify-center">
-          {current && (
-            <div
-              onClick={() => !chunkRevealed && setChunkRevealed(true)}
-              className="min-h-[240px] sm:min-h-[300px] rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-6 flex flex-col items-center justify-center text-center cursor-pointer select-none"
-            >
-              <p className="text-xs text-slate-400 dark:text-slate-500 mb-2 tabular-nums">
-                沿着你的故事画面，第 #{current.index + 1} 个桩是什么数字？
-              </p>
-              {storyNotes[current.index] && (
-                <span className="mb-3 px-3 py-1 rounded-lg border border-indigo-200/80 dark:border-indigo-800/70 text-xs bg-indigo-50/70 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300">
-                  你的故事线索：{storyNotes[current.index]}
-                </span>
-              )}
-              {chunkRevealed ? (
-                <div className="w-full max-w-md space-y-3">
-                  <div className="font-mono text-6xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums leading-none">
-                    {current.num}
-                  </div>
-                  {current.peg && track === 'zh' && (
-                    <div className="text-xl font-bold text-slate-900 dark:text-slate-100">
-                      {current.peg.zhWord}
-                    </div>
-                  )}
-                  {current.peg && track === 'en' && (
-                    <MajorCodeBadge
-                      peg={current.peg}
-                      ttsRate={settings.ttsRate}
-                      ttsVoiceName={settings.ttsVoiceName}
-                      size="sm"
-                    />
-                  )}
-                  {current.peg && track === 'both' && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/70 bg-amber-50/50 dark:bg-amber-950/25 px-3 py-2">
-                        <div className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                          中文桩
-                        </div>
-                        <div className="text-lg font-bold text-slate-900 dark:text-slate-100">
-                          {current.peg.zhWord}
-                        </div>
-                      </div>
-                      <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-900/70 bg-indigo-50/50 dark:bg-indigo-950/25 px-3 py-2 flex flex-col items-center">
-                        <div className="text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
-                          Major System
-                        </div>
-                        <MajorCodeBadge
-                          peg={current.peg}
-                          ttsRate={settings.ttsRate}
-                          ttsVoiceName={settings.ttsVoiceName}
-                          size="sm"
-                        />
-                      </div>
-                    </div>
-                  )}
+        {current && (
+          <div
+            onClick={() => !chunkRevealed && setChunkRevealed(true)}
+            className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none"
+          >
+            <div className="flex-1 min-h-0 overflow-y-auto px-6 py-6 flex flex-col items-center text-center">
+              {/* Upper prompt & digit slot (identical vertical position before & after reveal) */}
+              <div className="w-full pt-3 sm:pt-6 pb-2 shrink-0 flex flex-col items-center">
+                <p className="text-xs text-slate-400 dark:text-slate-500 mb-2 tabular-nums">
+                  沿着你的故事画面，第 #{current.index + 1} 个桩是什么数字？
+                </p>
+                {storyNotes[current.index] && (
+                  <span className="mb-3 px-3 py-1 rounded-lg border border-indigo-200/80 dark:border-indigo-800/70 text-xs bg-indigo-50/70 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300">
+                    你的故事线索：{storyNotes[current.index]}
+                  </span>
+                )}
+                <div
+                  className={`font-mono text-6xl font-extrabold tabular-nums leading-none ${
+                    chunkRevealed
+                      ? 'text-indigo-600 dark:text-indigo-400'
+                      : 'text-slate-300 dark:text-slate-700'
+                  }`}
+                >
+                  {chunkRevealed ? current.num : '??'}
                 </div>
-              ) : (
-                <div className="space-y-4">
-                  <div className="font-mono text-6xl font-extrabold text-slate-300 dark:text-slate-700 tabular-nums">
-                    ??
+              </div>
+
+              {/* Lower reveal zone */}
+              <div className="w-full flex-1 flex flex-col items-center justify-start">
+                {chunkRevealed ? (
+                  <div className="mt-5 pt-4 border-t border-slate-200/80 dark:border-slate-800 w-full max-w-md space-y-3">
+                    {current.peg && track === 'zh' && (
+                      <div className="text-2xl font-bold text-slate-900 dark:text-slate-100">
+                        {current.peg.zhWord}
+                      </div>
+                    )}
+                    {current.peg && track === 'en' && (
+                      <MajorCodeBadge
+                        peg={current.peg}
+                        ttsRate={settings.ttsRate}
+                        ttsVoiceName={settings.ttsVoiceName}
+                        size="sm"
+                      />
+                    )}
+                    {current.peg && track === 'both' && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/70 bg-amber-50/50 dark:bg-amber-950/25 px-3 py-2">
+                          <div className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                            中文桩
+                          </div>
+                          <div className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                            {current.peg.zhWord}
+                          </div>
+                        </div>
+                        <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-900/70 bg-indigo-50/50 dark:bg-indigo-950/25 px-3 py-2 flex flex-col items-center">
+                          <div className="text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                            Major System
+                          </div>
+                          <MajorCodeBadge
+                            peg={current.peg}
+                            ttsRate={settings.ttsRate}
+                            ttsVoiceName={settings.ttsVoiceName}
+                            size="sm"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div className="inline-flex items-center gap-1.5 text-xs text-slate-400 dark:text-slate-500">
+                ) : (
+                  <div className="mt-8 inline-flex items-center gap-1.5 text-xs text-slate-400 dark:text-slate-500">
                     <Eye className="w-4 h-4" />
                     <span>点击卡片揭晓数字</span>
                     <kbd className="desktop-kbd ml-1">Space</kbd>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
-        <div className="pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:pb-0">
+        <div className="shrink-0">
           {!chunkRevealed ? (
             <button
               type="button"
               onClick={() => setChunkRevealed(true)}
-              className="touch-btn w-full py-4 rounded-2xl bg-indigo-600 text-white font-semibold hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+              className="touch-btn w-full h-[68px] px-4 rounded-2xl border border-indigo-600 bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
             >
               <span>揭晓本段数字核对</span>
               <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
@@ -588,7 +596,7 @@ export const DigitPracticeView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => markRecall(false)}
-                className="touch-btn flex items-center justify-center gap-1.5 py-4 rounded-2xl bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+                className="touch-btn h-[68px] px-3 rounded-2xl flex items-center justify-center gap-1.5 bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" /> 没想起
                 <kbd className="desktop-kbd">1</kbd>
@@ -596,7 +604,7 @@ export const DigitPracticeView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => markRecall(true)}
-                className="touch-btn flex items-center justify-center gap-1.5 py-4 rounded-2xl bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
+                className="touch-btn h-[68px] px-3 rounded-2xl flex items-center justify-center gap-1.5 bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
               >
                 <Check className="w-5 h-5" /> 回忆正确
                 <kbd className="desktop-kbd bg-emerald-500/40 border-emerald-300/40 text-white">

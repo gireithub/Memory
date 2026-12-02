@@ -7,6 +7,9 @@ import {
   stripImageFromOverride,
 } from './syncSchema';
 import type {
+  AnySyncBundle,
+  BackupSafetyReason,
+  BackupTierKind,
   CardKey,
   CorePegOverride,
   DailyQuestCompletion,
@@ -79,20 +82,60 @@ interface MemoryPegDB extends DBSchema {
 
 const DB_NAME = 'memory-peg-trainer-db';
 const DB_VERSION = 4;
-const MAX_LOCAL_DAILY_SNAPSHOTS = 14;
-const MAX_LOCAL_PRERESTORE_SNAPSHOTS = 3;
+export const LOCAL_RECENT_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
+export const MAX_LOCAL_RECENT_SNAPSHOTS = 6;
+export const MAX_LOCAL_DAILY_SNAPSHOTS = 14;
+export const MAX_LOCAL_WEEKLY_SNAPSHOTS = 4;
+export const MAX_LOCAL_MONTHLY_SNAPSHOTS = 6;
+export const MAX_LOCAL_SAFETY_SNAPSHOTS = 5;
 
 let dbPromise: Promise<IDBPDatabase<MemoryPegDB>> | null = null;
 
+export function formatLocalIsoWeek(date: Date): string {
+  const localDate = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const dayNum = localDate.getDay() || 7;
+  localDate.setDate(localDate.getDate() + 4 - dayNum);
+  const yearStart = new Date(localDate.getFullYear(), 0, 1);
+  const weekNo = Math.ceil(((localDate.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${localDate.getFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+export function formatLocalMonth(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+export function selectSnapshotIdsToPrune(allMetas: SnapshotMetaRecord[]): string[] {
+  const toDelete: string[] = [];
+
+  const pruneKind = (filter: (s: SnapshotMetaRecord) => boolean, maxKeep: number) => {
+    const matching = allMetas.filter(filter).sort((a, b) => b.savedAt - a.savedAt);
+    for (const old of matching.slice(maxKeep)) {
+      toDelete.push(old.id);
+    }
+  };
+
+  pruneKind((s) => s.kind === 'recent', MAX_LOCAL_RECENT_SNAPSHOTS);
+  pruneKind((s) => s.kind === 'daily', MAX_LOCAL_DAILY_SNAPSHOTS);
+  pruneKind((s) => s.kind === 'weekly', MAX_LOCAL_WEEKLY_SNAPSHOTS);
+  pruneKind((s) => s.kind === 'monthly', MAX_LOCAL_MONTHLY_SNAPSHOTS);
+  pruneKind((s) => s.kind === 'safety' || s.kind === 'pre-restore', MAX_LOCAL_SAFETY_SNAPSHOTS);
+
+  return toDelete;
+}
+
 function buildSnapshotMeta(
   id: string,
-  kind: 'daily' | 'pre-restore',
+  kind: BackupTierKind,
   savedAt: number,
-  bundle: SyncBundleV2
+  bundle: SyncBundleV2,
+  reason?: BackupSafetyReason
 ): SnapshotMetaRecord {
   return {
     id,
     kind,
+    ...(reason ? { reason } : {}),
     savedAt,
     reviewLogsCount: bundle.reviewLogs.length,
     overridesCount: Object.keys(bundle.overrides).length,
@@ -530,7 +573,7 @@ export async function replaceCardsStore(cards: Record<CardKey, StoredCardState>)
 export async function saveLocalSnapshot(record: LocalSnapshotRecord): Promise<void> {
   const db = await getDb();
   const { core } = normalizeIncomingSyncBundle(record.bundle);
-  const metaRecord = buildSnapshotMeta(record.id, record.kind, record.savedAt, core);
+  const metaRecord = buildSnapshotMeta(record.id, record.kind, record.savedAt, core, record.reason);
   const payloadRecord: SnapshotPayloadRecord = {
     id: record.id,
     bundle: core,
@@ -544,20 +587,57 @@ export async function saveLocalSnapshot(record: LocalSnapshotRecord): Promise<vo
 
   // Prune using ONLY lightweight `snapshotMeta` — never loads snapshot payloads!
   const allMetas = await metaStore.getAll();
-  const toDelete: string[] = [];
+  const toDelete = selectSnapshotIdsToPrune(allMetas);
 
-  const daily = allMetas.filter((s) => s.kind === 'daily').sort((a, b) => b.savedAt - a.savedAt);
-  for (const old of daily.slice(MAX_LOCAL_DAILY_SNAPSHOTS)) {
-    toDelete.push(old.id);
+  if (toDelete.length > 0) {
+    await Promise.all(
+      toDelete.flatMap((id) => [metaStore.delete(id), payloadStore.delete(id)])
+    );
   }
 
-  const preRestore = allMetas
-    .filter((s) => s.kind === 'pre-restore')
-    .sort((a, b) => b.savedAt - a.savedAt);
-  for (const old of preRestore.slice(MAX_LOCAL_PRERESTORE_SNAPSHOTS)) {
-    toDelete.push(old.id);
+  await tx.done;
+}
+
+/**
+ * Saves lightweight GFS tiers (`daily`, `weekly`, `monthly`, plus 10-min throttled `recent`)
+ * inside a single IndexedDB transaction and prunes expired snapshots using metadata only.
+ */
+export async function saveLocalGfsSnapshots(
+  bundle: AnySyncBundle,
+  savedAt: number = Date.now()
+): Promise<void> {
+  const db = await getDb();
+  const { core } = normalizeIncomingSyncBundle(bundle);
+  const date = new Date(savedAt);
+
+  const tx = db.transaction(['snapshotMeta', 'snapshotPayloads'], 'readwrite');
+  const metaStore = tx.objectStore('snapshotMeta');
+  const payloadStore = tx.objectStore('snapshotPayloads');
+
+  const existingMetas = await metaStore.getAll();
+  const newestRecent = existingMetas
+    .filter((s) => s.kind === 'recent')
+    .sort((a, b) => b.savedAt - a.savedAt)[0];
+
+  const entries: Array<{ id: string; kind: BackupTierKind }> = [
+    { id: `daily-${formatLocalDate(date)}`, kind: 'daily' },
+    { id: `weekly-${formatLocalIsoWeek(date)}`, kind: 'weekly' },
+    { id: `monthly-${formatLocalMonth(date)}`, kind: 'monthly' },
+  ];
+
+  if (!newestRecent || savedAt - newestRecent.savedAt >= LOCAL_RECENT_INTERVAL_MS) {
+    entries.push({ id: `recent-${savedAt}`, kind: 'recent' });
   }
 
+  await Promise.all(
+    entries.flatMap(({ id, kind }) => [
+      metaStore.put(buildSnapshotMeta(id, kind, savedAt, core)),
+      payloadStore.put({ id, bundle: core }),
+    ])
+  );
+
+  const allMetas = await metaStore.getAll();
+  const toDelete = selectSnapshotIdsToPrune(allMetas);
   if (toDelete.length > 0) {
     await Promise.all(
       toDelete.flatMap((id) => [metaStore.delete(id), payloadStore.delete(id)])

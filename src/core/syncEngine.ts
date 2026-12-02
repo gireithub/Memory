@@ -153,6 +153,7 @@ export function snapshotRecordToMeta(
       id: rec.id,
       source: 'browser-local',
       kind: rec.kind,
+      ...(rec.reason ? { reason: rec.reason } : {}),
       filename: rec.id,
       savedAt: rec.savedAt,
       reviewLogsCount: b.reviewLogs.length,
@@ -167,6 +168,7 @@ export function snapshotRecordToMeta(
     id: rec.id,
     source: 'browser-local',
     kind: rec.kind,
+    ...(rec.reason ? { reason: rec.reason } : {}),
     filename: rec.id,
     savedAt: rec.savedAt,
     reviewLogsCount: rec.reviewLogsCount,
@@ -725,6 +727,33 @@ export async function fetchMacBackups(): Promise<BackupSnapshotMeta[]> {
   } catch {
     return [];
   }
+}
+
+export async function createMacManualBackup(
+  bundle: SyncBundleV2,
+  syncPath?: string
+): Promise<{ ok: boolean; backup: BackupSnapshotMeta | null }> {
+  const res = await fetchLocalWithTimeout(
+    '/api/local/backups/manual',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ syncPath, bundle }),
+    },
+    DEFAULT_LOCAL_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || '创建 Mac 手动备份失败');
+  }
+  const data = (await res.json()) as {
+    ok: boolean;
+    backup?: Omit<BackupSnapshotMeta, 'source'> | null;
+  };
+  return {
+    ok: data.ok,
+    backup: data.backup ? { ...data.backup, source: 'mac-file' } : null,
+  };
 }
 
 export async function restoreMacBackupFile(

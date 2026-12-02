@@ -301,7 +301,7 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
   },
 
   resetAllProgress: async () => {
-    await syncCoordinator.savePreRestoreSnapshot();
+    await syncCoordinator.savePreRestoreSnapshot('pre-reset');
     const now = Date.now();
     await clearAllProgress(now);
 

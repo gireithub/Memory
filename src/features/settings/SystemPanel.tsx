@@ -95,7 +95,7 @@ export const SystemPanel: React.FC = () => {
           <p className="text-xs text-slate-500 dark:text-slate-400">
             清空 FSRS 调度、复习流水、热身/实战记录与每日闯关，并写入全局重置水位线（
             <code className="font-mono">progressResetAt</code>
-            ）防止其他设备同步时旧记录复活；个人复盘笔记、配图和桩词修改均完整保留，且清空前自动留存一份本机回滚快照。
+            ）防止其他设备同步时旧记录复活；个人复盘笔记、配图和桩词修改均完整保留，且清空前自动留存安全恢复快照。
           </p>
           {progressResetAt > 0 && (
             <p className="text-[11px] text-slate-400 font-mono tabular-nums">
