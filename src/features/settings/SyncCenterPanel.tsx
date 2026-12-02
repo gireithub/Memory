@@ -255,7 +255,7 @@ export const SyncCenterPanel: React.FC = () => {
                 <div className="text-sm font-semibold">Mac 本地自动保存与同步</div>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   核心进度写入 <code className="font-mono">sync.json</code>、配图按需写入同目录{' '}
-                  <code className="font-mono">sync-media.json</code>；改桩词自动回写{' '}
+                  <code className="font-mono">sync-media.json</code>；本机或跨端改词自动回写{' '}
                   <code className="font-mono">数字桩.md</code>
                 </p>
               </div>

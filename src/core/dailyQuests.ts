@@ -46,6 +46,59 @@ export function makeDailyQuestKey(date: string, track: Track, questId: string): 
   return `${date}:${track}:${questId}`;
 }
 
+export function getValidDailyQuestCompletion(
+  dailyQuests: Record<string, DailyQuestCompletion>,
+  date: string,
+  track: Track,
+  questId: string,
+  progressResetAt = 0
+): DailyQuestCompletion | undefined {
+  const done = dailyQuests[makeDailyQuestKey(date, track, questId)];
+  if (!done) return undefined;
+  if (progressResetAt > 0 && done.completedAt < progressResetAt) return undefined;
+  return done;
+}
+
+export function isDailyQuestTrackAllDone(
+  stages: readonly DailyQuestStage[],
+  dailyQuests: Record<string, DailyQuestCompletion>,
+  date: string,
+  track: Track,
+  progressResetAt = 0
+): boolean {
+  if (stages.length === 0) return false;
+  return stages.every((s) =>
+    Boolean(getValidDailyQuestCompletion(dailyQuests, date, track, s.id, progressResetAt))
+  );
+}
+
+/**
+ * Daily quest track progression order, honoring the user's primaryTrack setting:
+ * - primaryTrack === 'zh' -> ['zh', 'en', 'both']
+ * - primaryTrack === 'en' -> ['en', 'zh', 'both']
+ */
+export function getDailyQuestTrackOrder(primaryTrack: 'zh' | 'en'): readonly Track[] {
+  return primaryTrack === 'en' ? ['en', 'zh', 'both'] : ['zh', 'en', 'both'];
+}
+
+/**
+ * Picks the default track to expand on the Daily Quests dashboard:
+ * - Returns the first track in `getDailyQuestTrackOrder(primaryTrack)` not yet all-done today.
+ * - Falls back to `primaryTrack` when all 3 tracks are done (or all 3 are undone).
+ */
+export function resolveDefaultDailyQuestTrack(
+  primaryTrack: 'zh' | 'en',
+  completedByTrack: Record<Track, boolean>
+): Track {
+  const order = getDailyQuestTrackOrder(primaryTrack);
+  for (const track of order) {
+    if (!completedByTrack[track]) {
+      return track;
+    }
+  }
+  return primaryTrack;
+}
+
 export function computeQuestStars(
   accuracy: number,
   medianMs?: number | null,

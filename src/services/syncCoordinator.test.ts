@@ -50,6 +50,15 @@ function createTestHarness(initial?: Partial<CoordinatorSnapshot>) {
     pushMacMedia: vi.fn().mockResolvedValue({ ok: true, savedPath: '/tmp/sync-media.json', mtimeMs: 100 }),
     sendMacKeepaliveFlush: vi.fn().mockResolvedValue(true),
     restoreMacBackupFile: vi.fn(),
+    writePegsMdToProject: vi.fn().mockResolvedValue({
+      ok: true,
+      count: 110,
+      path: '/tmp/数字桩.md',
+      mtimeMs: 9999,
+    }),
+    setDiskMarkdown: vi.fn((md: string | null) => {
+      state = { ...state, diskMarkdown: md };
+    }),
     pullFromGitHubGist: vi.fn().mockResolvedValue({
       exists: true,
       notModified: true,
@@ -568,5 +577,206 @@ describe('syncCoordinator', () => {
       'error'
     );
     harness.coordinator.dispose();
+  });
+
+  it('auto-writes 数字桩.md and absorbs word overrides when Gist pulls iPhone word edits with autoSaveEnabled', async () => {
+    const baseMd = [
+      '# 数字桩总表',
+      '- 0--蛋--sea (大海,/si/,s)',
+      '- 01--轮椅--seed (种子,/sid/,s-d)',
+    ].join('\n');
+
+    const harness = createTestHarness({
+      rawMarkdown: baseMd,
+      diskMarkdown: baseMd,
+      pegsMarkdownUpdatedAt: 1000,
+      localBridge: { available: true, syncFileExists: true, pegsMdExists: true },
+      settings: { ...createDefaultSettings(), autoSaveEnabled: true, updatedAt: 1000 },
+    });
+
+    const iphoneRemote = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [],
+      overrides: {
+        '01': {
+          num: '01',
+          zhWord: '小轮椅',
+          personalNote: '电动轮椅飞驰',
+          flaggedWeakTracks: { zh: true },
+          updatedAt: 5000,
+        },
+      },
+      settings: harness.getState().settings,
+      pegsMarkdown: baseMd,
+      pegsMarkdownUpdatedAt: 1000,
+    });
+
+    harness.mocks.pullFromGitHubGist.mockResolvedValue({
+      exists: true,
+      gistId: 'gist-1',
+      bundle: iphoneRemote,
+      etag: '"etag-iphone-edit"',
+      hasRemoteMedia: false,
+    });
+
+    await harness.coordinator.syncGistNow({ reason: 'focus', silent: true });
+
+    // Wrote updated markdown to project root 数字桩.md
+    expect(harness.mocks.writePegsMdToProject).toHaveBeenCalledTimes(1);
+    const writtenMd = harness.mocks.writePegsMdToProject.mock.calls[0][0] as string;
+    expect(writtenMd).toContain('- 01--小轮椅--seed (种子,/sid/,s-d)');
+
+    // Absorbed word fields out of overrides while preserving personalNote & flaggedWeakTracks
+    expect(harness.getState().rawMarkdown).toContain('- 01--小轮椅--seed');
+    expect(harness.getState().diskMarkdown).toContain('- 01--小轮椅--seed');
+    expect(harness.getState().overrides['01'].zhWord).toBeUndefined();
+    expect(harness.getState().overrides['01'].personalNote).toBe('电动轮椅飞驰');
+    expect(harness.getState().overrides['01'].flaggedWeakTracks).toEqual({ zh: true });
+
+    // Pushed absorbed markdown + cleaned override back to Gist and Mac sync.json
+    expect(harness.mocks.pushToGitHubGist).toHaveBeenCalledTimes(1);
+    const pushedGistBundle = harness.mocks.pushToGitHubGist.mock.calls[0][1];
+    expect(pushedGistBundle.pegsMarkdown).toContain('- 01--小轮椅--seed');
+    expect(pushedGistBundle.overrides['01'].zhWord).toBeUndefined();
+    expect(harness.mocks.pushToMacICloud).toHaveBeenCalled();
+
+    // Notified user with changed peg num
+    expect(harness.mocks.toast).toHaveBeenCalledWith(
+      expect.stringContaining('已自动同步更新 数字桩.md（01）'),
+      'success'
+    );
+    harness.coordinator.dispose();
+  });
+
+  it('does NOT auto-write 数字桩.md when autoSaveEnabled is false, leaving overrides pending for one-click write', async () => {
+    const baseMd = [
+      '- 0--蛋--sea (大海,/si/,s)',
+      '- 01--轮椅--seed (种子,/sid/,s-d)',
+    ].join('\n');
+
+    const harness = createTestHarness({
+      rawMarkdown: baseMd,
+      diskMarkdown: baseMd,
+      pegsMarkdownUpdatedAt: 1000,
+      localBridge: { available: true, syncFileExists: true, pegsMdExists: true },
+      settings: { ...createDefaultSettings(), autoSaveEnabled: false, updatedAt: 1000 },
+    });
+
+    const iphoneRemote = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [],
+      overrides: {
+        '01': { num: '01', zhWord: '小轮椅', updatedAt: 5000 },
+      },
+      settings: { ...createDefaultSettings(), autoSaveEnabled: false, updatedAt: 1000 },
+      pegsMarkdown: baseMd,
+      pegsMarkdownUpdatedAt: 1000,
+    });
+
+    harness.mocks.pullFromGitHubGist.mockResolvedValue({
+      exists: true,
+      gistId: 'gist-1',
+      bundle: iphoneRemote,
+      etag: '"etag-no-autosave"',
+      hasRemoteMedia: false,
+    });
+
+    await harness.coordinator.syncGistNow({ reason: 'focus', silent: true });
+
+    expect(harness.mocks.writePegsMdToProject).not.toHaveBeenCalled();
+    expect(harness.getState().overrides['01'].zhWord).toBe('小轮椅');
+    expect(harness.getState().diskMarkdown).toBe(baseMd);
+    harness.coordinator.dispose();
+  });
+
+  it('auto-writes restored markdown to 数字桩.md on restoreFromBackup when autoSaveEnabled is true', async () => {
+    const currentMd = '- 01--新词--seed (种子,/sid/,s-d)\n';
+    const backupMd = '- 01--旧备份词--seed (种子,/sid/,s-d)\n';
+
+    const harness = createTestHarness({
+      rawMarkdown: currentMd,
+      diskMarkdown: currentMd,
+      pegsMarkdownUpdatedAt: 5000,
+      localBridge: { available: true, syncFileExists: true, pegsMdExists: true },
+      settings: { ...createDefaultSettings(), autoSaveEnabled: true, updatedAt: 5000 },
+      gistConfig: { token: '', gistId: '', autoSync: false },
+    });
+
+    const backupBundle = buildSyncBundle({
+      deviceId: 'mac-old',
+      reviewLogs: [],
+      overrides: {},
+      settings: harness.getState().settings,
+      pegsMarkdown: backupMd,
+      pegsMarkdownUpdatedAt: 2000,
+    });
+
+    harness.mocks.restoreMacBackupFile.mockResolvedValue({
+      ok: true,
+      bundle: backupBundle,
+      mtimeMs: 6000,
+      restoredFrom: 'daily/sync-2026-12-01.json',
+    });
+
+    await harness.coordinator.restoreFromBackup('mac-file', 'daily/sync-2026-12-01.json');
+
+    expect(harness.mocks.writePegsMdToProject).toHaveBeenCalledWith(backupMd);
+    expect(harness.getState().diskMarkdown).toBe(backupMd);
+    expect(harness.getState().rawMarkdown).toBe(backupMd);
+    harness.coordinator.dispose();
+  });
+
+  it('auto-writes 数字桩.md on manual importSyncFile when autoSaveEnabled is true and keeps overrides if write fails', async () => {
+    const baseMd = '- 01--轮椅--seed (种子,/sid/,s-d)\n';
+    const incomingBundle = buildSyncBundle({
+      deviceId: 'iphone-file',
+      reviewLogs: [],
+      overrides: {
+        '01': { num: '01', zhWord: '导入新词', updatedAt: 5000 },
+      },
+      settings: { ...createDefaultSettings(), autoSaveEnabled: true, updatedAt: 1000 },
+      pegsMarkdown: baseMd,
+      pegsMarkdownUpdatedAt: 1000,
+    });
+
+    const mockFile = {
+      text: vi.fn().mockResolvedValue(JSON.stringify(incomingBundle)),
+    } as unknown as File;
+
+    // 1. Success path
+    const okHarness = createTestHarness({
+      rawMarkdown: baseMd,
+      diskMarkdown: baseMd,
+      pegsMarkdownUpdatedAt: 1000,
+      localBridge: { available: true, syncFileExists: true, pegsMdExists: true },
+      settings: { ...createDefaultSettings(), autoSaveEnabled: true, updatedAt: 1000 },
+      gistConfig: { token: '', gistId: '', autoSync: false },
+    });
+
+    await okHarness.coordinator.importSyncFile(mockFile);
+    expect(okHarness.mocks.writePegsMdToProject).toHaveBeenCalledTimes(1);
+    expect(okHarness.mocks.writePegsMdToProject.mock.calls[0][0]).toContain('01--导入新词');
+    expect(okHarness.getState().overrides['01'].zhWord).toBeUndefined();
+    okHarness.coordinator.dispose();
+
+    // 2. Failure fallback path -> keeps override intact without aborting import!
+    const failHarness = createTestHarness({
+      rawMarkdown: baseMd,
+      diskMarkdown: baseMd,
+      pegsMarkdownUpdatedAt: 1000,
+      localBridge: { available: true, syncFileExists: true, pegsMdExists: true },
+      settings: { ...createDefaultSettings(), autoSaveEnabled: true, updatedAt: 1000 },
+      gistConfig: { token: '', gistId: '', autoSync: false },
+    });
+    failHarness.mocks.writePegsMdToProject.mockRejectedValue(new Error('磁盘只读'));
+
+    await failHarness.coordinator.importSyncFile(mockFile);
+    expect(failHarness.getState().overrides['01'].zhWord).toBe('导入新词');
+    expect(failHarness.getState().diskMarkdown).toBe(baseMd);
+    expect(failHarness.mocks.toast).toHaveBeenCalledWith(
+      expect.stringContaining('自动回写 数字桩.md 失败'),
+      'error'
+    );
+    failHarness.coordinator.dispose();
   });
 });

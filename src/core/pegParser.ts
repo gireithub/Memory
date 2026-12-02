@@ -1,4 +1,11 @@
-import type { MergedPeg, PegItem, PegOverride, ReviewLogEvent, Track } from '../types/peg';
+import type {
+  CorePegOverride,
+  MergedPeg,
+  PegItem,
+  PegOverride,
+  ReviewLogEvent,
+  Track,
+} from '../types/peg';
 
 export interface MajorRule {
   digit: string;
@@ -212,6 +219,228 @@ export function migrateLegacyWeakOverrides(
   }
 
   return { overrides: next, changed };
+}
+
+/**
+ * Returns true if any of the 6 fields persisted in `数字桩.md` is set on the override.
+ */
+export function hasMarkdownOverrideFields(ov?: CorePegOverride | PegOverride): boolean {
+  if (!ov) return false;
+  return (
+    ov.zhWord !== undefined ||
+    ov.zhHint !== undefined ||
+    ov.enWord !== undefined ||
+    ov.enMeaning !== undefined ||
+    ov.enKK !== undefined ||
+    ov.enCode !== undefined
+  );
+}
+
+/**
+ * Compares the 6 markdown-backed fields between two PegItems.
+ */
+export function didMarkdownFieldsChange(prev?: PegItem, next?: PegItem): boolean {
+  if (!prev || !next) return false;
+  return (
+    prev.zhWord.trim() !== next.zhWord.trim() ||
+    prev.zhHint.trim() !== next.zhHint.trim() ||
+    prev.enWord.trim() !== next.enWord.trim() ||
+    prev.enMeaning.trim() !== next.enMeaning.trim() ||
+    prev.enKK.trim() !== next.enKK.trim() ||
+    prev.enCode.trim().toLowerCase() !== next.enCode.trim().toLowerCase()
+  );
+}
+
+/**
+ * Detects all peg numbers whose 6 markdown-backed fields differ between `prevPegs` and `nextPegs`.
+ */
+export function detectChangedMarkdownPegNums(
+  prevPegs: readonly PegItem[],
+  nextPegs: readonly PegItem[]
+): string[] {
+  const prevMap = new Map(prevPegs.map((p) => [p.num, p]));
+  const changed: string[] = [];
+
+  for (const next of nextPegs) {
+    const prev = prevMap.get(next.num);
+    if (!prev) continue;
+    if (didMarkdownFieldsChange(prev, next)) {
+      changed.push(next.num);
+    }
+  }
+  return changed;
+}
+
+/**
+ * Formats a list of peg numbers concisely for Toasts and banners.
+ */
+export function formatPegNumList(nums: readonly string[], maxShow = 6): string {
+  if (nums.length === 0) return '';
+  if (nums.length <= maxShow) return nums.join('、');
+  return `${nums.slice(0, maxShow).join('、')} 等 ${nums.length} 个`;
+}
+
+/**
+ * Removes the 6 markdown-backed word fields from an override while preserving
+ * `personalNote`, `flaggedWeakTracks`, and advancing `updatedAt` monotonically
+ * so older pre-absorption overrides from other devices cannot resurrect via LWW.
+ */
+export function stripMarkdownFieldsFromOverride(
+  ov: CorePegOverride,
+  updatedAt: number
+): CorePegOverride {
+  const nextTs = Math.max(updatedAt, (ov.updatedAt ?? 0) + 1);
+  const cleaned: CorePegOverride = {
+    num: ov.num,
+    updatedAt: nextTs,
+  };
+  if (ov.personalNote !== undefined && ov.personalNote !== '') {
+    cleaned.personalNote = ov.personalNote;
+  }
+  if (ov.flaggedWeakTracks !== undefined) {
+    const wt: Partial<Record<Track, boolean>> = {};
+    if (ov.flaggedWeakTracks.zh) wt.zh = true;
+    if (ov.flaggedWeakTracks.en) wt.en = true;
+    if (ov.flaggedWeakTracks.both) wt.both = true;
+    cleaned.flaggedWeakTracks = wt;
+  } else if (ov.flaggedWeak !== undefined) {
+    cleaned.flaggedWeak = ov.flaggedWeak;
+  }
+  return cleaned;
+}
+
+/**
+ * Serializes current merged pegs (base markdown + overrides) into updated markdown text
+ * and absorbs/clears the 6 markdown word fields from `overrides` (preserving personal notes
+ * and per-track weak flags).
+ */
+export function absorbOverridesIntoMarkdown(params: {
+  rawMarkdown: string;
+  overrides: Record<string, CorePegOverride>;
+  now?: number;
+}): {
+  markdown: string;
+  overrides: Record<string, CorePegOverride>;
+  changedNums: string[];
+  absorbedNums: string[];
+  markdownChanged: boolean;
+  overridesChanged: boolean;
+  absorbedAt: number;
+} {
+  const { rawMarkdown, overrides } = params;
+  const now = params.now ?? Date.now();
+  const basePegs = rawMarkdown.trim() ? parsePegsMarkdown(rawMarkdown) : [];
+  if (basePegs.length === 0) {
+    return {
+      markdown: rawMarkdown,
+      overrides: { ...overrides },
+      changedNums: [],
+      absorbedNums: [],
+      markdownChanged: false,
+      overridesChanged: false,
+      absorbedAt: now,
+    };
+  }
+
+  const mergedPegs = mergePegsWithOverrides(basePegs, overrides);
+  const changedNums = detectChangedMarkdownPegNums(basePegs, mergedPegs);
+  const nextMarkdown = serializePegsMarkdown(rawMarkdown, mergedPegs);
+
+  let maxOvTs = 0;
+  for (const ov of Object.values(overrides)) {
+    if (hasMarkdownOverrideFields(ov) && (ov.updatedAt ?? 0) > maxOvTs) {
+      maxOvTs = ov.updatedAt ?? 0;
+    }
+  }
+  const absorbedAt = Math.max(now, maxOvTs + 1);
+
+  const nextOverrides: Record<string, CorePegOverride> = { ...overrides };
+  const absorbedNums: string[] = [];
+
+  for (const [num, ov] of Object.entries(overrides)) {
+    if (hasMarkdownOverrideFields(ov)) {
+      nextOverrides[num] = stripMarkdownFieldsFromOverride(ov, absorbedAt);
+      absorbedNums.push(num);
+    }
+  }
+  absorbedNums.sort((a, b) => a.length - b.length || a.localeCompare(b));
+
+  return {
+    markdown: nextMarkdown,
+    overrides: nextOverrides,
+    changedNums,
+    absorbedNums,
+    markdownChanged: nextMarkdown !== rawMarkdown,
+    overridesChanged: absorbedNums.length > 0,
+    absorbedAt,
+  };
+}
+
+/**
+ * Reconciles an externally edited on-disk `数字桩.md` against local `overrides` using
+ * timestamp precedence (`diskMtimeMs` vs `ov.updatedAt`):
+ * - For pegs edited on disk where `diskMtimeMs >= ov.updatedAt`, clears stale markdown
+ *   override fields so the editor edit takes effect cleanly.
+ * - For pegs where `ov.updatedAt > diskMtimeMs`, keeps the newer override intact so
+ *   auto/one-click write-back can propagate it back to disk.
+ * - Computes `effectiveTrackChanges` comparing effective (base + override) pegs before
+ *   and after reconciliation so FSRS progress resets only when effective words change.
+ */
+export function reconcileDiskMarkdownWithOverrides(params: {
+  prevMarkdown: string;
+  diskMarkdown: string;
+  diskMtimeMs: number;
+  overrides: Record<string, CorePegOverride>;
+  now?: number;
+}): {
+  overrides: Record<string, CorePegOverride>;
+  clearedOverrideNums: string[];
+  diskChangedNums: string[];
+  effectiveTrackChanges: Array<{ num: string; tracks: Track[] }>;
+  overridesChanged: boolean;
+} {
+  const { prevMarkdown, diskMarkdown, diskMtimeMs, overrides } = params;
+  const now = params.now ?? Date.now();
+  const prevBase = prevMarkdown.trim() ? parsePegsMarkdown(prevMarkdown) : [];
+  const diskBase = diskMarkdown.trim() ? parsePegsMarkdown(diskMarkdown) : [];
+
+  const prevEffective = prevBase.length > 0 ? mergePegsWithOverrides(prevBase, overrides) : [];
+  const diskChangedNums =
+    prevBase.length > 0 ? detectChangedMarkdownPegNums(prevBase, diskBase) : [];
+
+  const candidateNums =
+    prevBase.length > 0
+      ? new Set(diskChangedNums)
+      : new Set(
+          Object.entries(overrides)
+            .filter(([, ov]) => hasMarkdownOverrideFields(ov))
+            .map(([num]) => num)
+        );
+
+  const nextOverrides: Record<string, CorePegOverride> = { ...overrides };
+  const clearedOverrideNums: string[] = [];
+
+  for (const num of candidateNums) {
+    const ov = nextOverrides[num];
+    if (!ov || !hasMarkdownOverrideFields(ov)) continue;
+    if (diskMtimeMs >= (ov.updatedAt ?? 0)) {
+      nextOverrides[num] = stripMarkdownFieldsFromOverride(ov, Math.max(now, diskMtimeMs));
+      clearedOverrideNums.push(num);
+    }
+  }
+  clearedOverrideNums.sort((a, b) => a.length - b.length || a.localeCompare(b));
+
+  const nextEffective = mergePegsWithOverrides(diskBase, nextOverrides);
+  const effectiveTrackChanges =
+    prevEffective.length > 0 ? detectChangedPegTracks(prevEffective, nextEffective) : [];
+
+  return {
+    overrides: nextOverrides,
+    clearedOverrideNums,
+    diskChangedNums,
+    effectiveTrackChanges,
+    overridesChanged: clearedOverrideNums.length > 0,
+  };
 }
 
 /**

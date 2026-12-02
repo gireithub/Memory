@@ -7,6 +7,7 @@ import type { DailyQuestStage } from '../../core/dailyQuests';
 import { chunkDigitsToPegs, generateRandomDigits, PI_DIGITS_100 } from '../../core/digitChunker';
 import { getPegResetTimestamp, makeCardKey } from '../../core/fsrsEngine';
 import { speakEnglishWord } from '../../core/tts';
+import { useCardTapZones } from '../../hooks/useCardTapZones';
 import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
 import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
 import type { DailyQuestCompletion, Track } from '../../types/peg';
@@ -215,6 +216,14 @@ export const DigitPracticeView: React.FC = () => {
               voiceName: settings.ttsVoiceName,
             })
         : undefined,
+  });
+
+  const cardTapProps = useCardTapZones({
+    enabled: phase === 'recall' && Boolean(currentRecallChunk),
+    revealed: chunkRevealed,
+    onReveal: () => setChunkRevealed(true),
+    onPass: () => markRecall(true),
+    onFail: () => markRecall(false),
   });
 
   if (phase === 'setup') {
@@ -501,8 +510,8 @@ export const DigitPracticeView: React.FC = () => {
 
         {current && (
           <div
-            onClick={() => !chunkRevealed && setChunkRevealed(true)}
-            className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none"
+            {...cardTapProps}
+            className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none touch-manipulation"
           >
             <div className="flex-1 min-h-0 overflow-y-auto px-6 py-6 flex flex-col items-center text-center">
               {/* Upper prompt & digit slot (identical vertical position before & after reveal) */}

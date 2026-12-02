@@ -568,6 +568,112 @@ describe('syncEngine conflict-free merge', () => {
     expect(ab.rebuiltCards[k00].reps).toBe(ba.rebuiltCards[k00].reps);
     expect(ab.rebuiltCards[k00].card.due.getTime()).toBe(ba.rebuiltCards[k00].card.due.getTime());
   });
+
+  it('does NOT spuriously reset iPhone post-edit reviews when Mac absorbs override into pegsMarkdown and syncs back', () => {
+    const settings = createDefaultSettings();
+    const k09 = makeCardKey('09', 'zh', 'forward');
+
+    // Step 1: iPhone edited peg 09 at t=2000 (via override), reset pegResetAt at 2000,
+    // and then reviewed the NEW word on iPhone at t=3000.
+    const iphoneBundle = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [
+        {
+          id: 'ios-new-word-review',
+          cardKey: k09,
+          num: '09',
+          track: 'zh',
+          direction: 'forward',
+          rating: 4,
+          responseMs: 900,
+          mode: 'flashcard',
+          ts: 3000,
+        },
+      ],
+      overrides: {
+        '09': { num: '09', zhWord: '菱角', personalNote: '绿色菱角', updatedAt: 2000 },
+      },
+      settings,
+      pegsMarkdown: '- 09--灵鹫--soap (肥皂,/sop/,s-p)\n',
+      pegsMarkdownUpdatedAt: 1000,
+      pegResetAt: { '09:zh': 2000, '09:both': 2000 },
+    });
+
+    // Step 2: Mac synced at t=5000, wrote '菱角' into 数字桩.md, absorbed word override (keeping note),
+    // and pushed updated pegsMarkdown + cleaned override back to Gist.
+    const macAbsorbedBundle = buildSyncBundle({
+      deviceId: 'mac-1',
+      reviewLogs: [],
+      overrides: {
+        '09': { num: '09', personalNote: '绿色菱角', updatedAt: 5000 },
+      },
+      settings,
+      pegsMarkdown: '- 09--菱角--soap (肥皂,/sop/,s-p)\n',
+      pegsMarkdownUpdatedAt: 5000,
+      pegResetAt: { '09:zh': 2000, '09:both': 2000 },
+    });
+
+    // Step 3: iPhone pulls Mac's absorbed bundle at t=6000
+    const roundTrip = mergeSyncBundles(iphoneBundle, macAbsorbedBundle);
+    expect(roundTrip.mergedBundle.pegsMarkdown).toContain('09--菱角');
+    expect(roundTrip.mergedBundle.overrides['09'].zhWord).toBeUndefined();
+    expect(roundTrip.mergedBundle.overrides['09'].personalNote).toBe('绿色菱角');
+    // Crucial: pegResetAt stayed at 2000 and review at t=3000 was NOT wiped!
+    expect(roundTrip.mergedBundle.pegResetAt?.['09:zh']).toBe(2000);
+    expect(roundTrip.rebuiltCards[k09]?.reps).toBe(1);
+  });
+
+  it('resolves offline conflicts between direct Mac markdown edit and iPhone override commutatively by timestamp', () => {
+    const settings = createDefaultSettings();
+
+    // Case A: Mac edited 数字桩.md directly at t=5000 (newer than iPhone override at t=2000)
+    const macDirectEdit = buildSyncBundle({
+      deviceId: 'mac-1',
+      reviewLogs: [],
+      overrides: {},
+      settings,
+      pegsMarkdown: '- 09--Mac新词--soap (肥皂,/sop/,s-p)\n',
+      pegsMarkdownUpdatedAt: 5000,
+      pegResetAt: { '09:zh': 5000, '09:both': 5000 },
+    });
+
+    const iphoneOlderEdit = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [],
+      overrides: {
+        '09': { num: '09', zhWord: 'iPhone旧词', personalNote: '保留笔记', updatedAt: 2000 },
+      },
+      settings,
+      pegsMarkdown: '- 09--原词--soap (肥皂,/sop/,s-p)\n',
+      pegsMarkdownUpdatedAt: 1000,
+      pegResetAt: { '09:zh': 2000, '09:both': 2000 },
+    });
+
+    const ab = mergeSyncBundles(macDirectEdit, iphoneOlderEdit);
+    const ba = mergeSyncBundles(iphoneOlderEdit, macDirectEdit);
+    expect(coreBundlesEqual(ab.mergedBundle, ba.mergedBundle)).toBe(true);
+    expect(ab.mergedBundle.pegsMarkdown).toContain('09--Mac新词');
+    expect(ab.mergedBundle.overrides['09'].zhWord).toBeUndefined();
+    expect(ab.mergedBundle.overrides['09'].personalNote).toBe('保留笔记');
+
+    // Case B: iPhone edited override at t=7000 (strictly newer than Mac markdown edit at t=5000)
+    const iphoneNewerEdit = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [],
+      overrides: {
+        '09': { num: '09', zhWord: 'iPhone最新词', updatedAt: 7000 },
+      },
+      settings,
+      pegsMarkdown: '- 09--原词--soap (肥皂,/sop/,s-p)\n',
+      pegsMarkdownUpdatedAt: 1000,
+      pegResetAt: { '09:zh': 7000, '09:both': 7000 },
+    });
+
+    const ab2 = mergeSyncBundles(macDirectEdit, iphoneNewerEdit);
+    const ba2 = mergeSyncBundles(iphoneNewerEdit, macDirectEdit);
+    expect(coreBundlesEqual(ab2.mergedBundle, ba2.mergedBundle)).toBe(true);
+    expect(ab2.mergedBundle.overrides['09'].zhWord).toBe('iPhone最新词');
+  });
 });
 
 describe('gistSync V2 ETag, dual-file media & resilience', () => {

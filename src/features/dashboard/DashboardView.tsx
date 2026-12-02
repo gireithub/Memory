@@ -8,7 +8,9 @@ import {
 } from '../../core/curriculum';
 import {
   generateDailyQuests,
-  makeDailyQuestKey,
+  getValidDailyQuestCompletion,
+  isDailyQuestTrackAllDone,
+  resolveDefaultDailyQuestTrack,
   type DailyQuestStage,
 } from '../../core/dailyQuests';
 import { computeMedian, computePegMastery } from '../../core/fsrsEngine';
@@ -41,8 +43,8 @@ export const DashboardView: React.FC = () => {
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const toast = useUiStore((s) => s.toast);
 
-  const [questTrack, setQuestTrack] = useState<Track>(settings.primaryTrack);
-  const [inspectTrack, setInspectTrack] = useState<'zh' | 'en'>(settings.primaryTrack);
+  const [manualQuestTrack, setManualQuestTrack] = useState<Track | null>(null);
+  const [manualInspectTrack, setManualInspectTrack] = useState<'zh' | 'en' | null>(null);
   const [showRoadmap, setShowRoadmap] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
@@ -50,12 +52,12 @@ export const DashboardView: React.FC = () => {
   const planDay = getCurrentPlanDay(settings.planStartDate);
   const todayPlan = PLAN_21_DAYS[planDay - 1] ?? PLAN_21_DAYS[0];
 
-  // Generate today's complete 10-question-per-stage quest list with O(1) cardLogIndex
-  const todayStages = useMemo(
-    () =>
+  // Generate today's complete 10-question-per-stage quest list for all 3 tracks (O(1) via cardLogIndex)
+  const stagesByTrack = useMemo<Record<Track, DailyQuestStage[]>>(() => {
+    const build = (track: Track) =>
       generateDailyQuests({
         date: todayStr,
-        track: questTrack,
+        track,
         pegs,
         cards,
         reviewLogs,
@@ -64,20 +66,49 @@ export const DashboardView: React.FC = () => {
         dailyQuests,
         pegResetAt,
         progressResetAt,
-      }),
-    [
-      cardLogIndex,
-      cards,
-      dailyQuests,
-      pegResetAt,
-      pegs,
-      progressResetAt,
-      questTrack,
-      reviewLogs,
-      settings,
-      todayStr,
-    ]
+      });
+    return {
+      zh: build('zh'),
+      en: build('en'),
+      both: build('both'),
+    };
+  }, [
+    cardLogIndex,
+    cards,
+    dailyQuests,
+    pegResetAt,
+    pegs,
+    progressResetAt,
+    reviewLogs,
+    settings,
+    todayStr,
+  ]);
+
+  const trackAllDone = useMemo<Record<Track, boolean>>(
+    () => ({
+      zh: isDailyQuestTrackAllDone(stagesByTrack.zh, dailyQuests, todayStr, 'zh', progressResetAt),
+      en: isDailyQuestTrackAllDone(stagesByTrack.en, dailyQuests, todayStr, 'en', progressResetAt),
+      both: isDailyQuestTrackAllDone(
+        stagesByTrack.both,
+        dailyQuests,
+        todayStr,
+        'both',
+        progressResetAt
+      ),
+    }),
+    [dailyQuests, progressResetAt, stagesByTrack, todayStr]
   );
+
+  const recommendedQuestTrack = useMemo(
+    () => resolveDefaultDailyQuestTrack(settings.primaryTrack, trackAllDone),
+    [settings.primaryTrack, trackAllDone]
+  );
+
+  const questTrack: Track = manualQuestTrack ?? recommendedQuestTrack;
+  const inspectTrack: 'zh' | 'en' =
+    manualInspectTrack ??
+    (questTrack === 'zh' || questTrack === 'en' ? questTrack : settings.primaryTrack);
+  const todayStages = stagesByTrack[questTrack];
 
   // Learned / unseen counts for the active questTrack using O(1) logIndex lookup
   const questTrackProgress = useMemo(() => {
@@ -119,11 +150,13 @@ export const DashboardView: React.FC = () => {
     let nextStage: DailyQuestStage | null = null;
 
     for (const s of todayStages) {
-      const rawDone = dailyQuests[makeDailyQuestKey(todayStr, questTrack, s.id)];
-      const done =
-        rawDone && !(progressResetAt > 0 && rawDone.completedAt < progressResetAt)
-          ? rawDone
-          : undefined;
+      const done = getValidDailyQuestCompletion(
+        dailyQuests,
+        todayStr,
+        questTrack,
+        s.id,
+        progressResetAt
+      );
       if (done) {
         completedCount += 1;
         totalStars += done.stars;
@@ -248,9 +281,9 @@ export const DashboardView: React.FC = () => {
   };
 
   const handleQuestTrackChange = (nextTrack: Track) => {
-    setQuestTrack(nextTrack);
+    setManualQuestTrack(nextTrack);
     if (nextTrack === 'zh' || nextTrack === 'en') {
-      setInspectTrack(nextTrack);
+      setManualInspectTrack(nextTrack);
     }
   };
 
@@ -309,6 +342,7 @@ export const DashboardView: React.FC = () => {
         planPhase={todayPlan.phase}
         todayReviewCount={stats.todayReviewCount}
         questTrack={questTrack}
+        completedTracks={trackAllDone}
         onQuestTrackChange={handleQuestTrackChange}
         questSummary={questSummary}
         questTrackProgress={questTrackProgress}
@@ -336,7 +370,7 @@ export const DashboardView: React.FC = () => {
       {/* Mastery Gatekeeper Card */}
       <MasteryGateCard
         inspectTrack={inspectTrack}
-        onInspectTrackChange={setInspectTrack}
+        onInspectTrackChange={setManualInspectTrack}
         targetResponseMs={settings.targetResponseMs}
         stats={stats}
         onBombardWeak={() =>

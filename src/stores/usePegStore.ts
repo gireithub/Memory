@@ -1,6 +1,10 @@
 import { create } from 'zustand';
 import {
+  absorbOverridesIntoMarkdown,
+  detectChangedMarkdownPegNums,
   detectChangedPegTracks,
+  didMarkdownFieldsChange,
+  formatPegNumList,
   mergePegsWithOverrides,
   parsePegsMarkdown,
   resolveWeakTracks,
@@ -60,26 +64,16 @@ export function cleanCoreOverride(ov: PegOverride | CorePegOverride): CorePegOve
   return cleaned;
 }
 
-function didMarkdownFieldsChange(prev: PegItem | undefined, next: PegItem | undefined): boolean {
-  if (!prev || !next) return false;
-  return (
-    prev.zhWord !== next.zhWord ||
-    prev.zhHint !== next.zhHint ||
-    prev.enWord !== next.enWord ||
-    prev.enMeaning !== next.enMeaning ||
-    prev.enKK !== next.enKK ||
-    prev.enCode !== next.enCode
-  );
-}
-
 function computeDerivedPegs(
   basePegs: PegItem[],
   overrides: Record<string, CorePegOverride>,
-  mediaAssets: Record<string, MediaAssetRecord>
+  mediaAssets: Record<string, MediaAssetRecord>,
+  diskBasePegs: PegItem[]
 ): {
   pegs: MergedPeg[];
   pegMap: Map<string, MergedPeg>;
   hasPegLibrary: boolean;
+  pendingMdWriteNums: string[];
 } {
   const merged = mergePegsWithOverrides(basePegs, overrides);
   const pegs: MergedPeg[] = merged.map((peg) => {
@@ -87,16 +81,23 @@ function computeDerivedPegs(
     return media?.dataUrl ? { ...peg, imageDataUrl: media.dataUrl } : peg;
   });
   const pegMap = new Map(pegs.map((p) => [p.num, p]));
+  const pendingMdWriteNums =
+    diskBasePegs.length > 0 && pegs.length > 0
+      ? detectChangedMarkdownPegNums(diskBasePegs, pegs)
+      : [];
   return {
     pegs,
     pegMap,
     hasPegLibrary: basePegs.length > 0,
+    pendingMdWriteNums,
   };
 }
 
 export interface PegStoreState {
   rawMarkdown: string;
   pegsMarkdownUpdatedAt: number;
+  diskMarkdown: string | null;
+  diskBasePegs: PegItem[];
   basePegs: PegItem[];
   overrides: Record<string, CorePegOverride>;
   mediaAssets: Record<string, MediaAssetRecord>;
@@ -104,13 +105,16 @@ export interface PegStoreState {
   pegs: MergedPeg[];
   pegMap: Map<string, MergedPeg>;
   hasPegLibrary: boolean;
+  pendingMdWriteNums: string[];
   hydrate: (data: {
     rawMarkdown: string;
     pegsMarkdownUpdatedAt: number;
     overrides: Record<string, CorePegOverride>;
     mediaAssets: Record<string, MediaAssetRecord>;
     mediaIndex: Record<string, MediaIndexEntry>;
+    diskMarkdown?: string | null;
   }) => void;
+  setDiskMarkdown: (diskMarkdown: string | null) => void;
   setOverrides: (overrides: Record<string, CorePegOverride>) => void;
   setMarkdown: (rawMarkdown: string, pegsMarkdownUpdatedAt: number) => void;
   savePegOverride: (
@@ -130,22 +134,38 @@ async function autoWriteMarkdownIfNeeded(
   nextPegs: MergedPeg[],
   num: string
 ): Promise<void> {
-  const { rawMarkdown } = usePegStore.getState();
+  const { rawMarkdown, overrides } = usePegStore.getState();
   const { localBridge, settings } = useSyncStore.getState();
-  if (!localBridge.available || !settings.autoSaveEnabled || !rawMarkdown) return;
+  if (!localBridge.available || localBridge.pathError || !settings.autoSaveEnabled || !rawMarkdown) {
+    return;
+  }
 
   const prevPeg = prevPegs.find((p) => p.num === num);
   const nextPeg = nextPegs.find((p) => p.num === num);
   if (!didMarkdownFieldsChange(prevPeg, nextPeg)) return;
 
   try {
-    const md = serializePegsMarkdown(rawMarkdown, nextPegs);
-    const res = await writePegsMdToProject(md);
-    const now = Date.now();
+    const absorbed = absorbOverridesIntoMarkdown({
+      rawMarkdown,
+      overrides,
+      now: Date.now(),
+    });
+    const res = await writePegsMdToProject(absorbed.markdown);
     syncCoordinator.setLastKnownPegsMdMtime(res.mtimeMs);
-    await savePegsMarkdown(md, now);
-    usePegStore.getState().setMarkdown(md, now);
-    useSyncStore.getState().setAutoSaveState({ mdSavedAt: now });
+    await Promise.all([
+      savePegsMarkdown(absorbed.markdown, absorbed.absorbedAt),
+      ...absorbed.absorbedNums.map((n) => saveOverride(absorbed.overrides[n])),
+    ]);
+    const latest = usePegStore.getState();
+    usePegStore.getState().hydrate({
+      rawMarkdown: absorbed.markdown,
+      pegsMarkdownUpdatedAt: absorbed.absorbedAt,
+      overrides: absorbed.overrides,
+      mediaAssets: latest.mediaAssets,
+      mediaIndex: latest.mediaIndex,
+      diskMarkdown: absorbed.markdown,
+    });
+    useSyncStore.getState().setAutoSaveState({ mdSavedAt: absorbed.absorbedAt });
   } catch (err) {
     const msg = err instanceof Error ? err.message : '自动回写失败';
     useUiStore.getState().toast(`自动回写 数字桩.md 失败：${msg}`, 'error');
@@ -155,6 +175,8 @@ async function autoWriteMarkdownIfNeeded(
 export const usePegStore = create<PegStoreState>((set, get) => ({
   rawMarkdown: '',
   pegsMarkdownUpdatedAt: 0,
+  diskMarkdown: null,
+  diskBasePegs: [],
   basePegs: [],
   overrides: {},
   mediaAssets: {},
@@ -162,6 +184,7 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
   pegs: [],
   pegMap: new Map(),
   hasPegLibrary: false,
+  pendingMdWriteNums: [],
 
   hydrate: (data) => {
     const prev = get();
@@ -171,10 +194,25 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
         : data.rawMarkdown.trim()
           ? parsePegsMarkdown(data.rawMarkdown)
           : [];
-    const derived = computeDerivedPegs(basePegs, data.overrides, data.mediaAssets);
+    const nextDiskMarkdown =
+      data.diskMarkdown !== undefined ? data.diskMarkdown : prev.diskMarkdown;
+    const nextDiskBasePegs =
+      nextDiskMarkdown === prev.diskMarkdown
+        ? prev.diskBasePegs
+        : nextDiskMarkdown && nextDiskMarkdown.trim()
+          ? parsePegsMarkdown(nextDiskMarkdown)
+          : [];
+    const derived = computeDerivedPegs(
+      basePegs,
+      data.overrides,
+      data.mediaAssets,
+      nextDiskBasePegs
+    );
     set({
       rawMarkdown: data.rawMarkdown,
       pegsMarkdownUpdatedAt: data.pegsMarkdownUpdatedAt,
+      diskMarkdown: nextDiskMarkdown,
+      diskBasePegs: nextDiskBasePegs,
       basePegs,
       overrides: data.overrides,
       mediaAssets: data.mediaAssets,
@@ -183,16 +221,25 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
     });
   },
 
+  setDiskMarkdown: (diskMarkdown) => {
+    const prev = get();
+    if (diskMarkdown === prev.diskMarkdown) return;
+    const diskBasePegs =
+      diskMarkdown && diskMarkdown.trim() ? parsePegsMarkdown(diskMarkdown) : [];
+    const derived = computeDerivedPegs(prev.basePegs, prev.overrides, prev.mediaAssets, diskBasePegs);
+    set({ diskMarkdown, diskBasePegs, ...derived });
+  },
+
   setOverrides: (overrides) => {
-    const { basePegs, mediaAssets } = get();
-    const derived = computeDerivedPegs(basePegs, overrides, mediaAssets);
+    const { basePegs, mediaAssets, diskBasePegs } = get();
+    const derived = computeDerivedPegs(basePegs, overrides, mediaAssets, diskBasePegs);
     set({ overrides, ...derived });
   },
 
   setMarkdown: (rawMarkdown, pegsMarkdownUpdatedAt) => {
-    const { overrides, mediaAssets } = get();
+    const { overrides, mediaAssets, diskBasePegs } = get();
     const basePegs = rawMarkdown.trim() ? parsePegsMarkdown(rawMarkdown) : [];
-    const derived = computeDerivedPegs(basePegs, overrides, mediaAssets);
+    const derived = computeDerivedPegs(basePegs, overrides, mediaAssets, diskBasePegs);
     set({ rawMarkdown, pegsMarkdownUpdatedAt, basePegs, ...derived });
   },
 
@@ -242,7 +289,7 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
       }
     }
 
-    const derived = computeDerivedPegs(prev.basePegs, nextOverrides, nextMediaAssets);
+    const derived = computeDerivedPegs(prev.basePegs, nextOverrides, nextMediaAssets, prev.diskBasePegs);
     const changes = detectChangedPegTracks(prevPegs, derived.pegs);
 
     set({
@@ -288,7 +335,7 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
       await Promise.all([deleteMediaAsset(num), saveMediaIndex(nextMediaIndex)]);
     }
 
-    const derived = computeDerivedPegs(prev.basePegs, nextOverrides, nextMediaAssets);
+    const derived = computeDerivedPegs(prev.basePegs, nextOverrides, nextMediaAssets, prev.diskBasePegs);
     const changes = detectChangedPegTracks(prevPegs, derived.pegs);
 
     set({
@@ -330,7 +377,7 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
       toPersist.push(updated);
     }
 
-    const derived = computeDerivedPegs(prev.basePegs, nextOverrides, prev.mediaAssets);
+    const derived = computeDerivedPegs(prev.basePegs, nextOverrides, prev.mediaAssets, prev.diskBasePegs);
     set({ overrides: nextOverrides, ...derived });
 
     await Promise.all(toPersist.map((ov) => saveOverride(ov)));
@@ -360,7 +407,7 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
       [num]: updated,
     };
 
-    const derived = computeDerivedPegs(prev.basePegs, nextOverrides, prev.mediaAssets);
+    const derived = computeDerivedPegs(prev.basePegs, nextOverrides, prev.mediaAssets, prev.diskBasePegs);
     set({ overrides: nextOverrides, ...derived });
 
     await saveOverride(updated);
@@ -382,7 +429,7 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
     const now = Date.now();
     await savePegsMarkdown(text, now);
 
-    const derived = computeDerivedPegs(parsed, prev.overrides, prev.mediaAssets);
+    const derived = computeDerivedPegs(parsed, prev.overrides, prev.mediaAssets, prev.diskBasePegs);
     set({
       rawMarkdown: text,
       pegsMarkdownUpdatedAt: now,
@@ -421,19 +468,41 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
   },
 
   writeUpdatedMarkdownToDisk: async () => {
-    const { rawMarkdown, pegs } = get();
+    const { rawMarkdown, overrides, diskBasePegs, basePegs, mediaAssets, mediaIndex } = get();
     if (!rawMarkdown) {
       useUiStore.getState().toast('尚未加载数字桩词库，无法写回', 'error');
       return;
     }
-    const md = serializePegsMarkdown(rawMarkdown, pegs);
-    const res = await writePegsMdToProject(md);
-    const now = Date.now();
+    const absorbed = absorbOverridesIntoMarkdown({
+      rawMarkdown,
+      overrides,
+      now: Date.now(),
+    });
+    const compareBase = diskBasePegs.length > 0 ? diskBasePegs : basePegs;
+    const nextPegs = parsePegsMarkdown(absorbed.markdown);
+    const changedNums = detectChangedMarkdownPegNums(compareBase, nextPegs);
+
+    const res = await writePegsMdToProject(absorbed.markdown);
     syncCoordinator.setLastKnownPegsMdMtime(res.mtimeMs);
-    await savePegsMarkdown(md, now);
-    get().setMarkdown(md, now);
-    useSyncStore.getState().setAutoSaveState({ mdSavedAt: now });
-    useUiStore.getState().toast('已安全写回项目根目录 数字桩.md', 'success');
+    await Promise.all([
+      savePegsMarkdown(absorbed.markdown, absorbed.absorbedAt),
+      ...absorbed.absorbedNums.map((n) => saveOverride(absorbed.overrides[n])),
+    ]);
+    get().hydrate({
+      rawMarkdown: absorbed.markdown,
+      pegsMarkdownUpdatedAt: absorbed.absorbedAt,
+      overrides: absorbed.overrides,
+      mediaAssets,
+      mediaIndex,
+      diskMarkdown: absorbed.markdown,
+    });
+    useSyncStore.getState().setAutoSaveState({ mdSavedAt: absorbed.absorbedAt });
+    useUiStore.getState().toast(
+      changedNums.length > 0
+        ? `已写回项目根目录 数字桩.md（更新：${formatPegNumList(changedNums)}）`
+        : '已安全写回项目根目录 数字桩.md',
+      'success'
+    );
     syncCoordinator.broadcastStateUpdated();
     syncCoordinator.scheduleAfterMutation();
   },

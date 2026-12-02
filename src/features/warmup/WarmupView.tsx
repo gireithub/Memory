@@ -4,6 +4,7 @@ import { QuestActiveBanner, QuestCompletionCard } from '../../components/QuestSt
 import type { DailyQuestStage, WarmupSubMode } from '../../core/dailyQuests';
 import { MAJOR_SYSTEM_RULES } from '../../core/pegParser';
 import { shuffleArray } from '../../core/shuffle';
+import { useCardTapZones } from '../../hooks/useCardTapZones';
 import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
 import { useProgressStore, useUiStore } from '../../stores';
 import type { DailyQuestCompletion } from '../../types/peg';
@@ -285,6 +286,14 @@ export const WarmupView: React.FC = () => {
     onFail: () => handleJudge(false),
   });
 
+  const cardTapProps = useCardTapZones({
+    enabled: !finished && Boolean(current),
+    revealed,
+    onReveal: () => setRevealed(true),
+    onPass: () => handleJudge(true),
+    onFail: () => handleJudge(false),
+  });
+
   const accuracy = useMemo(() => {
     const total = firstPassed + firstMissed;
     return total > 0 ? Math.round((firstPassed / total) * 100) : 100;
@@ -451,8 +460,8 @@ export const WarmupView: React.FC = () => {
 
           {/* Full-height card stage — anchored upper prompt + lower reveal */}
           <div
-            onClick={() => !revealed && setRevealed(true)}
-            className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none"
+            {...cardTapProps}
+            className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none touch-manipulation"
           >
             {/* Fixed-height card top bar (zero layout shift for retry / requeue badges) */}
             <div className="shrink-0 h-10 px-3.5 pt-2.5 flex items-center justify-between gap-2">

@@ -2,11 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  absorbOverridesIntoMarkdown,
+  detectChangedMarkdownPegNums,
   detectChangedPegTracks,
+  formatPegNumList,
   highlightMajorWord,
   mergePegsWithOverrides,
   migrateLegacyWeakOverrides,
   parsePegsMarkdown,
+  reconcileDiskMarkdownWithOverrides,
   serializePegsMarkdown,
   validateMajorCode,
 } from './pegParser';
@@ -177,6 +181,98 @@ describe('pegParser (synthetic fixtures for CI without private pegs file)', () =
     expect(overrides['09'].flaggedWeak).toBeUndefined();
     expect(overrides['09'].flaggedWeakTracks).toEqual({ zh: true });
     expect(overrides['18'].flaggedWeakTracks).toEqual({ zh: true });
+  });
+
+  it('absorbs markdown word fields from overrides into markdown while preserving notes and weak flags', () => {
+    const result = absorbOverridesIntoMarkdown({
+      rawMarkdown: SYNTHETIC_MARKDOWN,
+      overrides: {
+        '03': {
+          num: '03',
+          zhWord: '灵山',
+          zhHint: '谐音:新',
+          personalNote: '大佛金光闪闪',
+          flaggedWeakTracks: { zh: true },
+          updatedAt: 5000,
+        },
+        '19': {
+          num: '19',
+          enWord: 'tub',
+          enMeaning: '浴缸',
+          enKK: 'tʌb',
+          enCode: 't-b',
+          updatedAt: 4000,
+        },
+      },
+      now: 6000,
+    });
+
+    expect(result.markdownChanged).toBe(true);
+    expect(result.overridesChanged).toBe(true);
+    expect(result.changedNums).toEqual(['03', '19']);
+    expect(result.absorbedNums).toEqual(['03', '19']);
+    expect(result.markdown).toContain('- 03--灵山(谐音:新)--sum (总和,/sʌm/,s-m)');
+    expect(result.markdown).toContain('- 19--示例一九--tub (浴缸,/tʌb/,t-b)');
+
+    // Word fields cleared, personalNote & flaggedWeakTracks preserved, updatedAt advanced
+    expect(result.overrides['03']).toEqual({
+      num: '03',
+      personalNote: '大佛金光闪闪',
+      flaggedWeakTracks: { zh: true },
+      updatedAt: 6000,
+    });
+    expect(result.overrides['19']).toEqual({
+      num: '19',
+      updatedAt: 6000,
+    });
+  });
+
+  it('reconciles external disk markdown edits against overrides using timestamp precedence', () => {
+    const diskMd = SYNTHETIC_MARKDOWN
+      .replace('- 03--示例零三(意义:测试,谐音:零三)--sum (总和,/sʌm/,s-m)', '- 03--磁盘新词--sum (总和,/sʌm/,s-m)')
+      .replace('- 19--示例一九--TAP (水龙头,/tæp/,t-p)', '- 19--磁盘旧改--TAP (水龙头,/tæp/,t-p)');
+
+    const reconciled = reconcileDiskMarkdownWithOverrides({
+      prevMarkdown: SYNTHETIC_MARKDOWN,
+      diskMarkdown: diskMd,
+      diskMtimeMs: 5000,
+      overrides: {
+        // Older override (< diskMtimeMs 5000) -> should be cleared so disk edit takes effect
+        '03': {
+          num: '03',
+          zhWord: '旧iPhone词',
+          personalNote: '保留笔记',
+          flaggedWeakTracks: { en: true },
+          updatedAt: 3000,
+        },
+        // Newer override (> diskMtimeMs 5000) -> should be preserved!
+        '19': {
+          num: '19',
+          zhWord: '更新的iPhone词',
+          updatedAt: 7000,
+        },
+      },
+      now: 8000,
+    });
+
+    expect(reconciled.diskChangedNums).toEqual(['03', '19']);
+    expect(reconciled.clearedOverrideNums).toEqual(['03']);
+    expect(reconciled.overrides['03'].zhWord).toBeUndefined();
+    expect(reconciled.overrides['03'].personalNote).toBe('保留笔记');
+    expect(reconciled.overrides['03'].flaggedWeakTracks).toEqual({ en: true });
+    expect(reconciled.overrides['19'].zhWord).toBe('更新的iPhone词');
+    // Only 03 changed effective word (19 stayed '更新的iPhone词')
+    expect(reconciled.effectiveTrackChanges).toEqual([{ num: '03', tracks: ['zh', 'both'] }]);
+  });
+
+  it('detects markdown diffs across all 6 fields and formats peg num lists concisely', () => {
+    const a = parsePegsMarkdown(SYNTHETIC_MARKDOWN);
+    const b = a.map((p) => (p.num === '62' ? { ...p, enMeaning: '下颚' } : p));
+    expect(detectChangedMarkdownPegNums(a, b)).toEqual(['62']);
+    expect(formatPegNumList(['01', '12'])).toBe('01、12');
+    expect(formatPegNumList(['01', '02', '03', '04', '05', '06', '07'])).toBe(
+      '01、02、03、04、05、06 等 7 个'
+    );
   });
 });
 

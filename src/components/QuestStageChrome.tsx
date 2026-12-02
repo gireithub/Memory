@@ -1,7 +1,13 @@
 import React from 'react';
 import { ArrowLeft, ArrowRight, RotateCcw, Star } from 'lucide-react';
 import type { DailyQuestStage } from '../core/dailyQuests';
-import type { DailyQuestCompletion } from '../types/peg';
+import type { DailyQuestCompletion, Track } from '../types/peg';
+
+const TRACK_LABELS: Record<Track, string> = {
+  zh: '中文',
+  en: 'Major System',
+  both: '双语',
+};
 
 export const QuestStars: React.FC<{ stars: 1 | 2 | 3; size?: 'sm' | 'md' }> = ({
   stars,
@@ -38,7 +44,7 @@ export const QuestActiveBanner: React.FC<{
           {stage.title}
         </div>
         <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
-          {stage.categoryLabel} · 本关 {stage.questionCount} 题
+          {TRACK_LABELS[stage.track]} · {stage.categoryLabel} · 本关 {stage.questionCount} 题
         </div>
       </div>
     </div>

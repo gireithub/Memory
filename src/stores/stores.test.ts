@@ -51,13 +51,34 @@ const coordinatorMocks = vi.hoisted(() => ({
   importSyncFile: vi.fn(),
 }));
 
+const syncEngineMocks = vi.hoisted(() => ({
+  writePegsMdToProject: vi.fn().mockResolvedValue({
+    ok: true,
+    count: 3,
+    path: '/tmp/数字桩.md',
+    mtimeMs: 8888,
+  }),
+  exportFileForDevice: vi.fn().mockResolvedValue('downloaded'),
+}));
+
 vi.mock('../core/storage', () => storageMocks);
 vi.mock('../services/syncCoordinator', () => ({
   syncCoordinator: coordinatorMocks,
 }));
+vi.mock('../core/syncEngine', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../core/syncEngine')>();
+  return {
+    ...actual,
+    writePegsMdToProject: syncEngineMocks.writePegsMdToProject,
+    exportFileForDevice: syncEngineMocks.exportFileForDevice,
+  };
+});
 
+import { formatLocalDate } from '../core/curriculum';
+import { generateDailyQuests, makeDailyQuestKey } from '../core/dailyQuests';
 import { buildCardLogIndex, computePegMastery, makeCardKey, makeResetKey } from '../core/fsrsEngine';
 import { hashDataUrl } from '../core/syncSchema';
+import type { DailyQuestCompletion, Track } from '../types/peg';
 import { usePegStore } from './usePegStore';
 import { useProgressStore } from './useProgressStore';
 import { useSyncStore } from './useSyncStore';
@@ -329,5 +350,180 @@ describe('Zustand domain stores', () => {
 
     ui.dismissToast(toasts[0].id);
     expect(useUiStore.getState().toasts).toHaveLength(3);
+  });
+
+  it('tracks pendingMdWriteNums against diskMarkdown and absorbs word overrides on one-click writeUpdatedMarkdownToDisk', async () => {
+    useSyncStore.getState().hydrate({
+      deviceId: 'mac-dev',
+      settings: { ...storageMocks.createDefaultSettings(), autoSaveEnabled: false },
+      gistConfig: { token: '', gistId: '', autoSync: true },
+      gistEtag: null,
+      lastSyncedAt: null,
+      localBridge: { available: true, pegsMdExists: true },
+    });
+
+    usePegStore.getState().hydrate({
+      rawMarkdown: SAMPLE_MD,
+      pegsMarkdownUpdatedAt: 1000,
+      diskMarkdown: SAMPLE_MD,
+      overrides: {
+        '09': {
+          num: '09',
+          zhWord: '菱角',
+          personalNote: '绿色菱角',
+          flaggedWeakTracks: { zh: true },
+          updatedAt: 2000,
+        },
+      },
+      mediaAssets: {},
+      mediaIndex: {},
+    });
+
+    // Pending write-back detects 09 differs from diskMarkdown
+    expect(usePegStore.getState().pendingMdWriteNums).toEqual(['09']);
+
+    // One-click write back writes disk, absorbs word override, keeps note & weak flag, clears pending list
+    await usePegStore.getState().writeUpdatedMarkdownToDisk();
+
+    expect(syncEngineMocks.writePegsMdToProject).toHaveBeenCalledTimes(1);
+    const writtenMd = syncEngineMocks.writePegsMdToProject.mock.calls[0][0] as string;
+    expect(writtenMd).toContain('- 09--菱角--soap (肥皂,/sop/,s-p)');
+    expect(usePegStore.getState().pendingMdWriteNums).toEqual([]);
+    expect(usePegStore.getState().diskMarkdown).toContain('- 09--菱角--soap');
+    expect(usePegStore.getState().overrides['09'].zhWord).toBeUndefined();
+    expect(usePegStore.getState().overrides['09'].personalNote).toBe('绿色菱角');
+    expect(usePegStore.getState().overrides['09'].flaggedWeakTracks).toEqual({ zh: true });
+    expect(storageMocks.savePegsMarkdown).toHaveBeenCalled();
+    expect(storageMocks.saveOverride).toHaveBeenCalledWith(
+      expect.objectContaining({ num: '09', personalNote: '绿色菱角' })
+    );
+    expect(coordinatorMocks.scheduleAfterMutation).toHaveBeenCalled();
+  });
+
+  it('auto-writes 数字桩.md and absorbs word override on Mac local savePegOverride when autoSaveEnabled is true', async () => {
+    useSyncStore.getState().hydrate({
+      deviceId: 'mac-dev',
+      settings: { ...storageMocks.createDefaultSettings(), autoSaveEnabled: true },
+      gistConfig: { token: '', gistId: '', autoSync: true },
+      gistEtag: null,
+      lastSyncedAt: null,
+      localBridge: { available: true, pegsMdExists: true },
+    });
+
+    usePegStore.getState().hydrate({
+      rawMarkdown: SAMPLE_MD,
+      pegsMarkdownUpdatedAt: 1000,
+      diskMarkdown: SAMPLE_MD,
+      overrides: {},
+      mediaAssets: {},
+      mediaIndex: {},
+    });
+
+    await usePegStore.getState().savePegOverride('09', {
+      zhWord: '菱角',
+      personalNote: '本地改词笔记',
+    });
+
+    expect(syncEngineMocks.writePegsMdToProject).toHaveBeenCalledTimes(1);
+    expect(usePegStore.getState().rawMarkdown).toContain('- 09--菱角--soap');
+    expect(usePegStore.getState().diskMarkdown).toContain('- 09--菱角--soap');
+    expect(usePegStore.getState().pendingMdWriteNums).toEqual([]);
+    expect(usePegStore.getState().overrides['09'].zhWord).toBeUndefined();
+    expect(usePegStore.getState().overrides['09'].personalNote).toBe('本地改词笔记');
+  });
+
+  it('seamlessly transitions launchNextDailyQuest across tracks in primaryTrack order until all 3 tracks finish', () => {
+    const todayStr = formatLocalDate(new Date());
+    const now = Date.now();
+
+    const markTrackAllDone = (track: Track) => {
+      const { pegs } = usePegStore.getState();
+      const { cards, reviewLogs, cardLogIndex, dailyQuests, pegResetAt, progressResetAt } =
+        useProgressStore.getState();
+      const { settings } = useSyncStore.getState();
+      const stages = generateDailyQuests({
+        date: todayStr,
+        track,
+        pegs,
+        cards,
+        reviewLogs,
+        cardLogIndex,
+        settings,
+        dailyQuests,
+        pegResetAt,
+        progressResetAt,
+      });
+      const nextDailyQuests: Record<string, DailyQuestCompletion> = { ...dailyQuests };
+      for (const s of stages) {
+        const key = makeDailyQuestKey(todayStr, track, s.id);
+        nextDailyQuests[key] = {
+          key,
+          date: todayStr,
+          track,
+          questId: s.id,
+          mode: s.category,
+          title: s.title,
+          completedAt: now,
+          totalItems: s.questionCount,
+          correctItems: s.questionCount,
+          accuracy: 100,
+          stars: 3,
+        };
+      }
+      useProgressStore.getState().hydrate({
+        cards,
+        reviewLogs,
+        studySessions: [],
+        dailyNotes: {},
+        dailyQuests: nextDailyQuests,
+        pegResetAt,
+        progressResetAt,
+      });
+      return stages[stages.length - 1].id;
+    };
+
+    // 1) primaryTrack = 'zh': completing zh jumps seamlessly to en stage 1
+    const lastZhId = markTrackAllDone('zh');
+    expect(useUiStore.getState().launchNextDailyQuest('zh', lastZhId)).toBe(true);
+    expect(useUiStore.getState().activeTab).toBe('train');
+    expect(useUiStore.getState().trainIntent.track).toBe('en');
+    expect(useUiStore.getState().trainIntent.questStage?.order).toBe(1);
+    expect(useUiStore.getState().toasts.at(-1)?.message).toContain('Major System');
+
+    // 2) completing en as well jumps seamlessly to both stage 1
+    const lastEnId = markTrackAllDone('en');
+    expect(useUiStore.getState().launchNextDailyQuest('en', lastEnId)).toBe(true);
+    expect(useUiStore.getState().trainIntent.track).toBe('both');
+    expect(useUiStore.getState().trainIntent.questStage?.order).toBe(1);
+    expect(useUiStore.getState().toasts.at(-1)?.message).toContain('双语');
+
+    // 3) completing all 3 tracks returns to dashboard
+    const lastBothId = markTrackAllDone('both');
+    expect(useUiStore.getState().launchNextDailyQuest('both', lastBothId)).toBe(false);
+    expect(useUiStore.getState().activeTab).toBe('dashboard');
+    expect(useUiStore.getState().toasts.at(-1)?.message).toContain('全部 3 个体系');
+
+    // 4) primaryTrack = 'en': completing en jumps seamlessly to zh stage 1
+    useProgressStore.getState().hydrate({
+      cards: {},
+      reviewLogs: [],
+      studySessions: [],
+      dailyNotes: {},
+      dailyQuests: {},
+      pegResetAt: {},
+      progressResetAt: 0,
+    });
+    useSyncStore.getState().hydrate({
+      deviceId: 'test-dev',
+      settings: { ...storageMocks.createDefaultSettings(), primaryTrack: 'en' },
+      gistConfig: { token: '', gistId: '', autoSync: true },
+      gistEtag: null,
+      lastSyncedAt: null,
+      localBridge: { available: false },
+    });
+    const lastEnId2 = markTrackAllDone('en');
+    expect(useUiStore.getState().launchNextDailyQuest('en', lastEnId2)).toBe(true);
+    expect(useUiStore.getState().trainIntent.track).toBe('zh');
+    expect(useUiStore.getState().trainIntent.questStage?.order).toBe(1);
   });
 });

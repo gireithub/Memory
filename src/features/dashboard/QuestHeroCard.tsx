@@ -30,6 +30,7 @@ export interface QuestHeroCardProps {
   planPhase: string;
   todayReviewCount: number;
   questTrack: Track;
+  completedTracks?: Partial<Record<Track, boolean>>;
   onQuestTrackChange: (track: Track) => void;
   questSummary: QuestSummaryStats;
   questTrackProgress: { learned: number; unseen: number };
@@ -45,6 +46,7 @@ export const QuestHeroCard: React.FC<QuestHeroCardProps> = ({
   planPhase,
   todayReviewCount,
   questTrack,
+  completedTracks,
   onQuestTrackChange,
   questSummary,
   questTrackProgress,
@@ -79,6 +81,7 @@ export const QuestHeroCard: React.FC<QuestHeroCardProps> = ({
           value={questTrack}
           onChange={onQuestTrackChange}
           includeBoth
+          completedTracks={completedTracks}
           size="sm"
         />
       </div>

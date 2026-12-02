@@ -1,8 +1,12 @@
 import { makeResetKey, replayLogsToCardStates } from './fsrsEngine';
 import {
+  detectChangedMarkdownPegNums,
   detectChangedPegTracks,
+  hasMarkdownOverrideFields,
+  mergePegsWithOverrides,
   migrateLegacyWeakOverrides,
   parsePegsMarkdown,
+  stripMarkdownFieldsFromOverride,
 } from './pegParser';
 import { normalizeSyncPath } from './storage';
 import {
@@ -464,32 +468,6 @@ export function mergeSyncBundles(
     (!hasLocalMd ||
       (incomingMdTs > localMdTs && incomingCore.pegsMarkdown !== localCore.pegsMarkdown));
 
-  // If newer markdown arrived with changed peg words, automatically record reset timestamps
-  if (
-    pegsMarkdownUpdated &&
-    hasLocalMd &&
-    localCore.pegsMarkdown &&
-    incomingCore.pegsMarkdown
-  ) {
-    const prevPegs = parsePegsMarkdown(localCore.pegsMarkdown);
-    const nextPegs = parsePegsMarkdown(incomingCore.pegsMarkdown);
-    if (prevPegs.length > 0 && nextPegs.length > 0) {
-      const changed = detectChangedPegTracks(prevPegs, nextPegs);
-      const resetTs = Math.max(incomingMdTs, Date.now());
-      for (const ch of changed) {
-        for (const t of ch.tracks) {
-          const rKey = makeResetKey(ch.num, t);
-          if (resetTs > (mergedPegResetAt[rKey] ?? 0)) {
-            mergedPegResetAt[rKey] = resetTs;
-          }
-        }
-      }
-    }
-  }
-
-  // mergedLogs is already filtered >= mergedProgressResetAt, ensuring type & runtime safety
-  const rebuiltCards = replayLogsToCardStates(mergedLogs, mergedPegResetAt);
-
   const mergedPegsMarkdown = pegsMarkdownUpdated
     ? incomingCore.pegsMarkdown
     : hasLocalMd
@@ -500,6 +478,67 @@ export function mergeSyncBundles(
     : hasLocalMd
       ? localMdTs
       : undefined;
+
+  // Commutative conflict resolution between a newer pegsMarkdown edit and an older word override:
+  // If one side has strictly newer markdown that changed peg X, and finalOverrides[X] still holds
+  // word fields with an older timestamp (< winnerMdTs), clear those stale word fields so the newer
+  // markdown edit wins deterministically in both merge directions (A+B == B+A).
+  if (
+    hasLocalMd &&
+    hasIncomingMd &&
+    localCore.pegsMarkdown &&
+    incomingCore.pegsMarkdown &&
+    localCore.pegsMarkdown !== incomingCore.pegsMarkdown &&
+    localMdTs !== incomingMdTs
+  ) {
+    const incomingIsNewer = incomingMdTs > localMdTs;
+    const winnerMd = incomingIsNewer ? incomingCore.pegsMarkdown : localCore.pegsMarkdown;
+    const loserMd = incomingIsNewer ? localCore.pegsMarkdown : incomingCore.pegsMarkdown;
+    const winnerTs = incomingIsNewer ? incomingMdTs : localMdTs;
+
+    const loserPegs = parsePegsMarkdown(loserMd);
+    const winnerPegs = parsePegsMarkdown(winnerMd);
+    if (loserPegs.length > 0 && winnerPegs.length > 0) {
+      const winnerChangedNums = detectChangedMarkdownPegNums(loserPegs, winnerPegs);
+      for (const num of winnerChangedNums) {
+        const ov = finalOverrides[num];
+        if (ov && hasMarkdownOverrideFields(ov) && (ov.updatedAt ?? 0) < winnerTs) {
+          finalOverrides[num] = stripMarkdownFieldsFromOverride(ov, winnerTs);
+        }
+      }
+    }
+  }
+
+  // If newer markdown arrived, compare EFFECTIVE merged pegs (base + overrides) before vs after
+  // so round-tripping an absorbed override back to the originating device never triggers a
+  // spurious progress reset, while genuine word changes still reset affected tracks cleanly.
+  if (
+    pegsMarkdownUpdated &&
+    hasLocalMd &&
+    localCore.pegsMarkdown &&
+    mergedPegsMarkdown
+  ) {
+    const prevBase = parsePegsMarkdown(localCore.pegsMarkdown);
+    const nextBase = parsePegsMarkdown(mergedPegsMarkdown);
+    if (prevBase.length > 0 && nextBase.length > 0) {
+      const prevEffective = mergePegsWithOverrides(prevBase, localCore.overrides);
+      const nextEffective = mergePegsWithOverrides(nextBase, finalOverrides);
+      const changed = detectChangedPegTracks(prevEffective, nextEffective);
+      for (const ch of changed) {
+        for (const t of ch.tracks) {
+          const rKey = makeResetKey(ch.num, t);
+          // Preserve an existing reset timestamp recorded by the editing device (>= incomingMdTs)
+          // so post-edit reviews on that device are not wiped; otherwise fall back to now.
+          if ((mergedPegResetAt[rKey] ?? 0) < incomingMdTs) {
+            mergedPegResetAt[rKey] = Math.max(incomingMdTs, Date.now());
+          }
+        }
+      }
+    }
+  }
+
+  // mergedLogs is already filtered >= mergedProgressResetAt, ensuring type & runtime safety
+  const rebuiltCards = replayLogsToCardStates(mergedLogs, mergedPegResetAt);
 
   const mergedBundle: SyncBundleV2 = {
     version: 2,

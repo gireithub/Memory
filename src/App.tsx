@@ -9,6 +9,7 @@ import {
   CloudOff,
   Compass,
   Grid3x3,
+  HardDriveUpload,
   History,
   Loader2,
   RefreshCw,
@@ -18,6 +19,7 @@ import {
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PegDetailModal } from './components/PegDetailModal';
 import { PegLibraryOnboarding } from './components/PegLibraryOnboarding';
+import { formatPegNumList } from './core/pegParser';
 import {
   applyPwaUpdate,
   getAppVersion,
@@ -215,10 +217,14 @@ const SidebarSyncStatusPill: React.FC = () => {
 
 const AppShell: React.FC = () => {
   const ready = useSyncStore((s) => s.ready);
+  const localBridgeAvailable = useSyncStore((s) => s.localBridge.available);
+  const localBridgePathError = useSyncStore((s) => s.localBridge.pathError);
   const corruptedSyncInfo = useSyncStore((s) => s.corruptedSyncInfo);
   const restoreFromBackup = useSyncStore((s) => s.restoreFromBackup);
 
   const hasPegLibrary = usePegStore((s) => s.hasPegLibrary);
+  const pendingMdWriteNums = usePegStore((s) => s.pendingMdWriteNums);
+  const writeUpdatedMarkdownToDisk = usePegStore((s) => s.writeUpdatedMarkdownToDisk);
 
   const activeTab = useUiStore((s) => s.activeTab);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
@@ -227,6 +233,7 @@ const AppShell: React.FC = () => {
 
   const [warmupOnly, setWarmupOnly] = useState(false);
   const [restoringQuick, setRestoringQuick] = useState(false);
+  const [writingMdQuick, setWritingMdQuick] = useState(false);
   const pwaState = useSyncExternalStore(subscribePwaUpdate, getPwaUpdateState);
   const appVersion = getAppVersion();
 
@@ -421,6 +428,51 @@ const AppShell: React.FC = () => {
               </div>
             </div>
           )}
+
+          {localBridgeAvailable &&
+            !localBridgePathError &&
+            pendingMdWriteNums.length > 0 &&
+            !trainingStageLocked && (
+              <div className="shrink-0 mb-3 md:mb-4 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200/90 dark:border-amber-800/80 text-amber-900 dark:text-amber-100 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold">
+                  <HardDriveUpload className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    有 <strong>{pendingMdWriteNums.length}</strong> 个数字桩改词尚未写入{' '}
+                    <code className="font-mono">数字桩.md</code>（
+                    {formatPegNumList(pendingMdWriteNums)}）
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={writingMdQuick}
+                    onClick={async () => {
+                      setWritingMdQuick(true);
+                      try {
+                        await writeUpdatedMarkdownToDisk();
+                      } catch (err) {
+                        toast(err instanceof Error ? err.message : '写回失败', 'error');
+                      } finally {
+                        setWritingMdQuick(false);
+                      }
+                    }}
+                    className="touch-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    <HardDriveUpload className="w-3.5 h-3.5" />
+                    {writingMdQuick ? '写回中…' : '一键写回 数字桩.md'}
+                  </button>
+                  {activeTab !== 'library' && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('library')}
+                      className="touch-btn px-3 py-1.5 rounded-lg bg-white/80 dark:bg-amber-900/40 border border-amber-300/80 dark:border-amber-700/70 text-amber-900 dark:text-amber-100 text-xs font-semibold hover:bg-white dark:hover:bg-amber-900/60 transition-colors cursor-pointer"
+                    >
+                      查看词库
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
           <ErrorBoundary
             scope={TAB_SCOPE_LABELS[activeTab]}

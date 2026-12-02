@@ -1,4 +1,5 @@
 import React from 'react';
+import { Check } from 'lucide-react';
 import type { Direction, Track } from '../types/peg';
 
 export type DirectionSelection = Direction | 'mixed';
@@ -7,6 +8,7 @@ export interface TrackSegmentedControlProps<T extends Track = Track> {
   value: T;
   onChange: (track: T) => void;
   includeBoth?: boolean;
+  completedTracks?: Partial<Record<Track, boolean>>;
   size?: 'sm' | 'md';
   className?: string;
 }
@@ -35,6 +37,7 @@ export function TrackSegmentedControl<T extends Track = Track>({
   value,
   onChange,
   includeBoth = true,
+  completedTracks,
   size = 'sm',
   className = '',
 }: TrackSegmentedControlProps<T>): React.ReactElement {
@@ -49,6 +52,7 @@ export function TrackSegmentedControl<T extends Track = Track>({
     >
       {options.map((opt) => {
         const active = value === opt.value;
+        const done = Boolean(completedTracks?.[opt.value]);
         return (
           <button
             key={opt.value}
@@ -56,13 +60,19 @@ export function TrackSegmentedControl<T extends Track = Track>({
             role="tab"
             aria-selected={active}
             onClick={() => onChange(opt.value as T)}
-            className={`touch-btn ${padCls} rounded-[10px] font-semibold transition-colors whitespace-nowrap cursor-pointer border ${
+            className={`touch-btn ${padCls} inline-flex items-center justify-center gap-1 rounded-[10px] font-semibold transition-colors whitespace-nowrap cursor-pointer border ${
               active
                 ? 'bg-white dark:bg-[#1e293b] text-slate-900 dark:text-slate-100 border-slate-200/90 dark:border-slate-700/80'
                 : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
           >
-            {opt.label}
+            {done && (
+              <Check
+                className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400 shrink-0"
+                aria-label="今日已通关"
+              />
+            )}
+            <span>{opt.label}</span>
           </button>
         );
       })}

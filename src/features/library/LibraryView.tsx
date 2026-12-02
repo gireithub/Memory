@@ -9,7 +9,7 @@ import {
   Upload,
   Volume2,
 } from 'lucide-react';
-import { PEG_GROUPS } from '../../core/pegParser';
+import { formatPegNumList, PEG_GROUPS } from '../../core/pegParser';
 import { speakEnglishWord } from '../../core/tts';
 import { usePegStore, useSyncStore, useUiStore } from '../../stores';
 
@@ -26,6 +26,7 @@ const FILTER_OPTIONS: ReadonlyArray<{ id: FilterKind; label: string }> = [
 
 export const LibraryView: React.FC = () => {
   const pegs = usePegStore((s) => s.pegs);
+  const pendingMdWriteNums = usePegStore((s) => s.pendingMdWriteNums);
   const importPegsMarkdownFile = usePegStore((s) => s.importPegsMarkdownFile);
   const exportUpdatedMarkdown = usePegStore((s) => s.exportUpdatedMarkdown);
   const writeUpdatedMarkdownToDisk = usePegStore((s) => s.writeUpdatedMarkdownToDisk);
@@ -123,10 +124,20 @@ export const LibraryView: React.FC = () => {
               type="button"
               disabled={writing}
               onClick={() => void handleWriteDisk()}
+              title={
+                pendingMdWriteNums.length > 0
+                  ? `待写回：${formatPegNumList(pendingMdWriteNums)}`
+                  : '将当前词库写回项目根目录 数字桩.md'
+              }
               className="touch-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50 transition-colors cursor-pointer"
             >
               <HardDriveUpload className="w-3.5 h-3.5" />
-              {writing ? '写回中…' : '直接写回项目 数字桩.md'}
+              <span>{writing ? '写回中…' : '直接写回项目 数字桩.md'}</span>
+              {pendingMdWriteNums.length > 0 && !writing && (
+                <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-[10px] font-bold tabular-nums">
+                  {pendingMdWriteNums.length}
+                </span>
+              )}
             </button>
           )}
         </div>

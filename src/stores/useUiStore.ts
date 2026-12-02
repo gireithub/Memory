@@ -2,7 +2,8 @@ import { create } from 'zustand';
 import { formatLocalDate } from '../core/curriculum';
 import {
   generateDailyQuests,
-  makeDailyQuestKey,
+  getDailyQuestTrackOrder,
+  getValidDailyQuestCompletion,
   type DailyQuestStage,
 } from '../core/dailyQuests';
 import type { Direction, Track } from '../types/peg';
@@ -48,6 +49,12 @@ export interface UiStoreState {
 
 const TOAST_TTL_MS = 3800;
 const MAX_VISIBLE_TOASTS = 4;
+
+const TRACK_LABELS: Record<Track, string> = {
+  zh: '中文',
+  en: 'Major System',
+  both: '双语',
+};
 
 let nextToastId = 1;
 let nextIntentNonce = 1;
@@ -114,35 +121,34 @@ export const useUiStore = create<UiStoreState>((set, get) => ({
     const { settings } = useSyncStore.getState();
 
     const todayStr = formatLocalDate(new Date());
-    const stages = generateDailyQuests({
-      date: todayStr,
-      track,
-      pegs,
-      cards,
-      reviewLogs,
-      cardLogIndex,
-      settings,
-      dailyQuests,
-      pegResetAt,
-      progressResetAt,
-    });
+    const buildStages = (t: Track) =>
+      generateDailyQuests({
+        date: todayStr,
+        track: t,
+        pegs,
+        cards,
+        reviewLogs,
+        cardLogIndex,
+        settings,
+        dailyQuests,
+        pegResetAt,
+        progressResetAt,
+      });
 
-    const isDone = (s: DailyQuestStage) => {
-      const done = dailyQuests[makeDailyQuestKey(todayStr, track, s.id)];
-      if (!done) return false;
-      if (progressResetAt > 0 && done.completedAt < progressResetAt) return false;
-      return true;
-    };
+    const isDone = (t: Track, s: DailyQuestStage) =>
+      Boolean(getValidDailyQuestCompletion(dailyQuests, todayStr, t, s.id, progressResetAt));
+
+    const stages = buildStages(track);
 
     let candidate: DailyQuestStage | undefined;
     if (afterQuestId) {
       const curIdx = stages.findIndex((s) => s.id === afterQuestId);
       if (curIdx >= 0) {
-        candidate = stages.slice(curIdx + 1).find((s) => !isDone(s));
+        candidate = stages.slice(curIdx + 1).find((s) => !isDone(track, s));
       }
     }
     if (!candidate) {
-      candidate = stages.find((s) => !isDone(s));
+      candidate = stages.find((s) => !isDone(track, s));
     }
 
     if (candidate) {
@@ -150,8 +156,24 @@ export const useUiStore = create<UiStoreState>((set, get) => ({
       return true;
     }
 
+    // Current track is 100% done today -> seamlessly jump to the next unfinished track in priority order
+    const trackOrder = getDailyQuestTrackOrder(settings.primaryTrack);
+    for (const nextTrack of trackOrder) {
+      if (nextTrack === track) continue;
+      const nextStages = buildStages(nextTrack);
+      const nextCandidate = nextStages.find((s) => !isDone(nextTrack, s));
+      if (nextCandidate) {
+        get().launchQuestStage(nextCandidate);
+        get().toast(
+          `🎉 今日【${TRACK_LABELS[track]}】闯关已通关！已自动进入【${TRACK_LABELS[nextTrack]}】第 ${nextCandidate.order} 关`,
+          'success'
+        );
+        return true;
+      }
+    }
+
     get().setActiveTab('dashboard');
-    get().toast('🎉 今日全部闯关小关已完美通关！', 'success');
+    get().toast('🎉 今日全部 3 个体系闯关已完美通关！', 'success');
     return false;
   },
 

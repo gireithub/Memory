@@ -12,6 +12,7 @@ import { computeMedian, computePegMastery } from '../../core/fsrsEngine';
 import { PEG_GROUPS } from '../../core/pegParser';
 import { shuffleArray } from '../../core/shuffle';
 import { speakEnglishWord } from '../../core/tts';
+import { useCardTapZones } from '../../hooks/useCardTapZones';
 import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
 import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
 import type {
@@ -315,6 +316,14 @@ export const SpeedDrillView: React.FC = () => {
               voiceName: settings.ttsVoiceName,
             })
         : undefined,
+  });
+
+  const cardTapProps = useCardTapZones({
+    enabled: phase === 'running' && Boolean(current),
+    revealed,
+    onReveal: handleReveal,
+    onPass: () => void handleJudge(true),
+    onFail: () => void handleJudge(false),
   });
 
   const summaryStats = useMemo(() => {
@@ -674,8 +683,8 @@ export const SpeedDrillView: React.FC = () => {
 
       {current && currentItem && (
         <div
-          onClick={() => !revealed && handleReveal()}
-          className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none"
+          {...cardTapProps}
+          className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none touch-manipulation"
         >
           {/* Fixed-height card top bar (zero layout shift for retry / requeue badges) */}
           <div className="shrink-0 h-10 px-3.5 pt-2.5 flex items-center justify-between gap-2">

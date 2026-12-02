@@ -24,6 +24,7 @@ import {
 } from '../../core/fsrsEngine';
 import { shuffleArray } from '../../core/shuffle';
 import { speakEnglishWord } from '../../core/tts';
+import { useCardTapZones } from '../../hooks/useCardTapZones';
 import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
 import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
 import type {
@@ -541,6 +542,14 @@ export const FlashcardView: React.FC = () => {
     onEdit: livePeg ? () => setEditingPegNum(livePeg.num) : undefined,
   });
 
+  const cardTapProps = useCardTapZones({
+    enabled: !finished && Boolean(livePeg),
+    revealed,
+    onReveal: handleReveal,
+    onPass: () => void handleJudge(true),
+    onFail: () => void handleJudge(false),
+  });
+
   const currentCardState = currentItem
     ? cards[makeCardKey(currentItem.peg.num, track, currentItem.direction)]
     : undefined;
@@ -686,11 +695,14 @@ export const FlashcardView: React.FC = () => {
 
           {/* Full-height Main Card — stable frame + anchored upper prompt + lower reveal */}
           <div
-            onClick={() => !revealed && handleReveal()}
-            className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none"
+            {...cardTapProps}
+            className="flex-1 min-h-0 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden cursor-pointer select-none touch-manipulation"
           >
             {/* Fixed-height card top bar (retry badge, requeue hint, utility buttons) */}
-            <div className="shrink-0 h-11 px-3.5 pt-2 flex items-center justify-between gap-2">
+            <div
+              data-no-back-tap="true"
+              className="shrink-0 h-11 px-3.5 pt-2 flex items-center justify-between gap-2"
+            >
               <div className="flex items-center gap-1.5 min-w-0">
                 {currentItem.isRetry && (
                   <span className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25">

@@ -5,7 +5,13 @@ import {
   pullFromGitHubGist,
   pushToGitHubGist,
 } from '../core/gistSync';
-import { migrateLegacyWeakOverrides } from '../core/pegParser';
+import {
+  absorbOverridesIntoMarkdown,
+  detectChangedMarkdownPegNums,
+  formatPegNumList,
+  migrateLegacyWeakOverrides,
+  parsePegsMarkdown,
+} from '../core/pegParser';
 import {
   createDefaultSettings,
   getLocalSnapshotPayload,
@@ -28,6 +34,7 @@ import {
   pushToMacICloud,
   restoreMacBackupFile,
   sendMacKeepaliveFlush,
+  writePegsMdToProject,
   type LocalBridgeStatus,
 } from '../core/syncEngine';
 import {
@@ -77,6 +84,7 @@ export interface CoordinatorSnapshot {
   settings: UserSettings;
   rawMarkdown: string;
   pegsMarkdownUpdatedAt: number;
+  diskMarkdown?: string | null;
   studySessions: StudySessionEvent[];
   dailyNotes: Record<string, DailyStudyNote>;
   dailyQuests: Record<string, DailyQuestCompletion>;
@@ -96,6 +104,7 @@ export interface AppliedSyncState {
   settings: UserSettings;
   rawMarkdown: string;
   pegsMarkdownUpdatedAt: number;
+  diskMarkdown?: string | null;
   studySessions: StudySessionEvent[];
   dailyNotes: Record<string, DailyStudyNote>;
   dailyQuests: Record<string, DailyQuestCompletion>;
@@ -121,9 +130,11 @@ export interface SyncCoordinatorDeps {
   sendMacKeepaliveFlush: typeof sendMacKeepaliveFlush;
   restoreMacBackupFile: typeof restoreMacBackupFile;
   createMacManualBackup?: typeof createMacManualBackup;
+  writePegsMdToProject?: typeof writePegsMdToProject;
   pullFromGitHubGist: typeof pullFromGitHubGist;
   pushToGitHubGist: typeof pushToGitHubGist;
   fetchGistMediaFile: typeof fetchGistMediaFile;
+  setDiskMarkdown?: (md: string | null) => void;
   setAutoSaveState: (patch: Partial<AutoSaveState>) => void;
   setGistSyncState: (patch: Partial<GistSyncState>) => void;
   setCorruptedSyncInfo: (info: CorruptedSyncInfo | null) => void;
@@ -180,6 +191,7 @@ function defaultGetSnapshot(): CoordinatorSnapshot {
     settings: sync.settings,
     rawMarkdown: peg.rawMarkdown,
     pegsMarkdownUpdatedAt: peg.pegsMarkdownUpdatedAt,
+    diskMarkdown: peg.diskMarkdown,
     studySessions: prog.studySessions,
     dailyNotes: prog.dailyNotes,
     dailyQuests: prog.dailyQuests,
@@ -198,6 +210,7 @@ function defaultApplyMergedState(next: AppliedSyncState): void {
     overrides: next.overrides,
     mediaAssets: next.mediaAssets,
     mediaIndex: next.mediaIndex,
+    ...(next.diskMarkdown !== undefined ? { diskMarkdown: next.diskMarkdown } : {}),
   });
   useProgressStore.getState().hydrate({
     cards: next.cards,
@@ -289,9 +302,11 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     sendMacKeepaliveFlush,
     restoreMacBackupFile,
     createMacManualBackup,
+    writePegsMdToProject,
     pullFromGitHubGist,
     pushToGitHubGist,
     fetchGistMediaFile,
+    setDiskMarkdown: (md) => usePegStore.getState().setDiskMarkdown(md),
     setAutoSaveState: (patch) => useSyncStore.getState().setAutoSaveState(patch),
     setGistSyncState: (patch) => useSyncStore.getState().setGistSyncState(patch),
     setCorruptedSyncInfo: (info) => useSyncStore.getState().setCorruptedSyncInfo(info),
@@ -345,10 +360,12 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
   function broadcastStateUpdated(): void {
     if (!channel) return;
     try {
+      const snap = deps.getSnapshot();
       channel.postMessage({
         type: 'state-updated',
         senderTabId,
         ts: Date.now(),
+        ...(snap.diskMarkdown !== undefined ? { diskMarkdown: snap.diskMarkdown } : {}),
       });
     } catch {
       // Ignore closed channel errors
@@ -469,6 +486,104 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     return Boolean(snap.gistConfig.token.trim() && snap.gistConfig.autoSync);
   }
 
+  /**
+   * When Mac local bridge is connected and auto-save is enabled, writes merged peg word edits
+   * back to project root `数字桩.md` and absorbs the 6 word fields out of `overrides` so
+   * `数字桩.md` becomes the canonical base for future direct editor edits.
+   */
+  async function maybeAutoWritePegsMarkdown(params: {
+    snap: CoordinatorSnapshot;
+    bundle: SyncBundleV2;
+    now: number;
+  }): Promise<{
+    bundle: SyncBundleV2;
+    wrote: boolean;
+    changedNums: string[];
+    diskMarkdown?: string;
+  }> {
+    const { snap, bundle, now } = params;
+    if (!canSyncMac(snap) || !deps.writePegsMdToProject) {
+      return { bundle, wrote: false, changedNums: [] };
+    }
+
+    const baseMd = bundle.pegsMarkdown || snap.rawMarkdown || '';
+    if (!baseMd.trim()) {
+      return { bundle, wrote: false, changedNums: [] };
+    }
+
+    const basePegs = parsePegsMarkdown(baseMd);
+    if (basePegs.length === 0) {
+      return { bundle, wrote: false, changedNums: [] };
+    }
+
+    const absorbed = absorbOverridesIntoMarkdown({
+      rawMarkdown: baseMd,
+      overrides: bundle.overrides,
+      now,
+    });
+
+    const hasDiskMd =
+      typeof snap.diskMarkdown === 'string' && snap.diskMarkdown.trim().length > 0;
+    const diskPegs = hasDiskMd ? parsePegsMarkdown(snap.diskMarkdown as string) : basePegs;
+    const nextPegs = parsePegsMarkdown(absorbed.markdown);
+    const changedNums = detectChangedMarkdownPegNums(diskPegs, nextPegs);
+    const diskContentDiffers = hasDiskMd
+      ? absorbed.markdown !== snap.diskMarkdown
+      : absorbed.markdownChanged;
+
+    // If disk already matches target markdown exactly, silently absorb any redundant word overrides
+    if (changedNums.length === 0 && !diskContentDiffers) {
+      if (absorbed.overridesChanged) {
+        const nextBundle: SyncBundleV2 = {
+          ...bundle,
+          overrides: absorbed.overrides,
+          pegsMarkdown: absorbed.markdown,
+          pegsMarkdownUpdatedAt: Math.max(
+            absorbed.absorbedAt,
+            bundle.pegsMarkdownUpdatedAt ?? 0
+          ),
+        };
+        return { bundle: nextBundle, wrote: false, changedNums: [] };
+      }
+      return { bundle, wrote: false, changedNums: [] };
+    }
+
+    try {
+      const res = await deps.writePegsMdToProject(absorbed.markdown);
+      lastKnownPegsMdMtime = res.mtimeMs;
+      deps.setDiskMarkdown?.(absorbed.markdown);
+      deps.setAutoSaveState({ mdSavedAt: absorbed.absorbedAt });
+
+      const nextBundle: SyncBundleV2 = {
+        ...bundle,
+        overrides: absorbed.overrides,
+        pegsMarkdown: absorbed.markdown,
+        pegsMarkdownUpdatedAt: Math.max(
+          absorbed.absorbedAt,
+          (bundle.pegsMarkdownUpdatedAt ?? 0) + 1
+        ),
+      };
+
+      deps.toast(
+        changedNums.length > 0
+          ? `已自动同步更新 数字桩.md（${formatPegNumList(changedNums)}）`
+          : '已自动同步更新 数字桩.md',
+        'success'
+      );
+
+      return {
+        bundle: nextBundle,
+        wrote: true,
+        changedNums,
+        diskMarkdown: absorbed.markdown,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '自动回写失败';
+      deps.toast(`自动回写 数字桩.md 失败：${msg}`, 'error');
+      return { bundle, wrote: false, changedNums: [] };
+    }
+  }
+
   async function executeMacSync(options: {
     reason: SyncReason;
     silent: boolean;
@@ -586,8 +701,11 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       }
 
       const now = Date.now();
+      const mdWrite = await maybeAutoWritePegsMarkdown({ snap, bundle: finalBundle, now });
+      finalBundle = mdWrite.bundle;
+
       const localCoreChanged = !coreBundlesEqual(localBundle, finalBundle);
-      const localStateChanged = localCoreChanged || mediaChanged;
+      const localStateChanged = localCoreChanged || mediaChanged || mdWrite.wrote;
 
       if (localStateChanged) {
         const mergedMd = finalBundle.pegsMarkdown ?? snap.rawMarkdown;
@@ -624,6 +742,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
           settings: finalBundle.settings,
           rawMarkdown: mergedMd,
           pegsMarkdownUpdatedAt: mergedMdTs,
+          ...(mdWrite.diskMarkdown !== undefined ? { diskMarkdown: mdWrite.diskMarkdown } : {}),
           studySessions: mergedSessions,
           dailyNotes: mergedNotes,
           dailyQuests: mergedQuests,
@@ -807,8 +926,11 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
         mediaChanged = merged.mediaChanged;
       }
 
+      const mdWrite = await maybeAutoWritePegsMarkdown({ snap, bundle: finalBundle, now });
+      finalBundle = mdWrite.bundle;
+
       const localCoreChanged = !coreBundlesEqual(localBundle, finalBundle);
-      const localStateChanged = localCoreChanged || mediaChanged;
+      const localStateChanged = localCoreChanged || mediaChanged || mdWrite.wrote;
 
       const needCorePush =
         !pulled.exists ||
@@ -882,6 +1004,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
           settings: finalBundle.settings,
           rawMarkdown: mergedMd,
           pegsMarkdownUpdatedAt: mergedMdTs,
+          ...(mdWrite.diskMarkdown !== undefined ? { diskMarkdown: mdWrite.diskMarkdown } : {}),
           studySessions: mergedSessions,
           dailyNotes: mergedNotes,
           dailyQuests: mergedQuests,
@@ -1142,7 +1265,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     const restoredNotes = bundle.dailyNotes ?? {};
     const restoredQuests = bundle.dailyQuests ?? {};
 
-    const restoredCoreBundle = buildSyncBundle({
+    const restoredCoreBundleInitial = buildSyncBundle({
       deviceId: snap.deviceId,
       reviewLogs: bundle.reviewLogs,
       overrides: migratedOv,
@@ -1157,16 +1280,26 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       progressResetAt: restoredProgressResetAt || undefined,
     });
 
+    const mdWrite = await maybeAutoWritePegsMarkdown({
+      snap,
+      bundle: restoredCoreBundleInitial,
+      now,
+    });
+    const restoredCoreBundle = mdWrite.bundle;
+    const finalRestoredMd = restoredCoreBundle.pegsMarkdown ?? restoredMd;
+    const finalRestoredMdTs = restoredCoreBundle.pegsMarkdownUpdatedAt ?? restoredMdTs;
+    const finalRestoredOverrides = restoredCoreBundle.overrides;
+
     await deps.persistMergedState({
       cards: rebuiltCards,
       reviewLogs: bundle.reviewLogs,
-      overrides: migratedOv,
+      overrides: finalRestoredOverrides,
       mediaAssets: hasExtractedMedia ? nextMediaAssets : undefined,
       mediaIndex: nextMediaIndex,
       settings: restoredSettings,
       syncedAt: now,
-      pegsMarkdown: restoredMd || undefined,
-      pegsMarkdownUpdatedAt: restoredMdTs || undefined,
+      pegsMarkdown: finalRestoredMd || undefined,
+      pegsMarkdownUpdatedAt: finalRestoredMdTs || undefined,
       studySessions: restoredSessions,
       dailyNotes: restoredNotes,
       dailyQuests: restoredQuests,
@@ -1177,12 +1310,13 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     deps.applyMergedState({
       cards: rebuiltCards,
       reviewLogs: bundle.reviewLogs,
-      overrides: migratedOv,
+      overrides: finalRestoredOverrides,
       mediaAssets: nextMediaAssets,
       mediaIndex: nextMediaIndex,
       settings: restoredSettings,
-      rawMarkdown: restoredMd,
-      pegsMarkdownUpdatedAt: restoredMdTs,
+      rawMarkdown: finalRestoredMd,
+      pegsMarkdownUpdatedAt: finalRestoredMdTs,
+      ...(mdWrite.diskMarkdown !== undefined ? { diskMarkdown: mdWrite.diskMarkdown } : {}),
       studySessions: restoredSessions,
       dailyNotes: restoredNotes,
       dailyQuests: restoredQuests,
@@ -1190,8 +1324,26 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       progressResetAt: restoredProgressResetAt,
     });
 
-    if (mtimeMs) {
-      lastKnownSyncMtime = mtimeMs;
+    let effectiveSyncMtime = mtimeMs;
+    if (
+      mdWrite.wrote &&
+      snap.localBridge.available &&
+      !snap.localBridge.pathError &&
+      !coreBundlesEqual(restoredCoreBundleInitial, restoredCoreBundle)
+    ) {
+      try {
+        const pushedMac = await deps.pushToMacICloud(
+          restoredCoreBundle,
+          restoredSettings.icloudSyncPath
+        );
+        effectiveSyncMtime = pushedMac.mtimeMs;
+      } catch {
+        // Keep restore successful even if follow-up sync.json update fails
+      }
+    }
+
+    if (effectiveSyncMtime) {
+      lastKnownSyncMtime = effectiveSyncMtime;
     }
 
     deps.setLastSyncedAt(now);
@@ -1303,21 +1455,27 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       const localBundle = buildCoreBundleFromSnapshot(snap);
       const merged = mergeSyncBundles(localBundle, parsed, snap.mediaAssets);
       const now = Date.now();
-      const mergedMd = merged.mergedBundle.pegsMarkdown ?? snap.rawMarkdown;
-      const mergedMdTs = merged.mergedBundle.pegsMarkdownUpdatedAt ?? snap.pegsMarkdownUpdatedAt;
-      const mergedSessions = merged.mergedBundle.studySessions ?? [];
-      const mergedNotes = merged.mergedBundle.dailyNotes ?? {};
-      const mergedQuests = merged.mergedBundle.dailyQuests ?? {};
-      const mergedResets = merged.mergedBundle.pegResetAt ?? {};
-      const mergedProgressResetAt = merged.mergedBundle.progressResetAt ?? 0;
+      const mdWrite = await maybeAutoWritePegsMarkdown({
+        snap,
+        bundle: merged.mergedBundle,
+        now,
+      });
+      const finalBundle = mdWrite.bundle;
+      const mergedMd = finalBundle.pegsMarkdown ?? snap.rawMarkdown;
+      const mergedMdTs = finalBundle.pegsMarkdownUpdatedAt ?? snap.pegsMarkdownUpdatedAt;
+      const mergedSessions = finalBundle.studySessions ?? [];
+      const mergedNotes = finalBundle.dailyNotes ?? {};
+      const mergedQuests = finalBundle.dailyQuests ?? {};
+      const mergedResets = finalBundle.pegResetAt ?? {};
+      const mergedProgressResetAt = finalBundle.progressResetAt ?? 0;
 
       await deps.persistMergedState({
         cards: merged.rebuiltCards,
-        reviewLogs: merged.mergedBundle.reviewLogs,
-        overrides: merged.mergedBundle.overrides,
+        reviewLogs: finalBundle.reviewLogs,
+        overrides: finalBundle.overrides,
         mediaAssets: merged.mediaChanged ? merged.mergedMediaAssets : undefined,
-        mediaIndex: merged.mergedBundle.mediaIndex,
-        settings: merged.mergedBundle.settings,
+        mediaIndex: finalBundle.mediaIndex,
+        settings: finalBundle.settings,
         syncedAt: now,
         pegsMarkdown: mergedMd || undefined,
         pegsMarkdownUpdatedAt: mergedMdTs || undefined,
@@ -1330,13 +1488,14 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
 
       deps.applyMergedState({
         cards: merged.rebuiltCards,
-        reviewLogs: merged.mergedBundle.reviewLogs,
-        overrides: merged.mergedBundle.overrides,
+        reviewLogs: finalBundle.reviewLogs,
+        overrides: finalBundle.overrides,
         mediaAssets: merged.mergedMediaAssets,
-        mediaIndex: merged.mergedBundle.mediaIndex,
-        settings: merged.mergedBundle.settings,
+        mediaIndex: finalBundle.mediaIndex,
+        settings: finalBundle.settings,
         rawMarkdown: mergedMd,
         pegsMarkdownUpdatedAt: mergedMdTs,
+        ...(mdWrite.diskMarkdown !== undefined ? { diskMarkdown: mdWrite.diskMarkdown } : {}),
         studySessions: mergedSessions,
         dailyNotes: mergedNotes,
         dailyQuests: mergedQuests,
@@ -1370,7 +1529,11 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     channel = ch;
 
     ch.onmessage = (event: MessageEvent) => {
-      const payload = event.data as { type?: string; senderTabId?: string } | null;
+      const payload = event.data as {
+        type?: string;
+        senderTabId?: string;
+        diskMarkdown?: string | null;
+      } | null;
       if (!payload || payload.type !== 'state-updated' || payload.senderTabId === senderTabId) {
         return;
       }
@@ -1386,6 +1549,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
           settings: data.settings,
           rawMarkdown: data.pegsMarkdown ?? '',
           pegsMarkdownUpdatedAt: data.pegsMarkdownUpdatedAt,
+          ...(payload.diskMarkdown !== undefined ? { diskMarkdown: payload.diskMarkdown } : {}),
           studySessions: data.studySessions,
           dailyNotes: data.dailyNotes,
           dailyQuests: data.dailyQuests,

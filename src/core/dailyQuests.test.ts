@@ -3,7 +3,10 @@ import { createEmptyCard } from 'ts-fsrs';
 import {
   computeQuestStars,
   generateDailyQuests,
+  getDailyQuestTrackOrder,
+  isDailyQuestTrackAllDone,
   makeDailyQuestKey,
+  resolveDefaultDailyQuestTrack,
 } from './dailyQuests';
 import {
   buildCardLogIndex,
@@ -355,5 +358,68 @@ describe('dailyQuests generator', () => {
       .filter((s) => s.id.startsWith('flashcard-due-') && s.direction === 'forward')
       .flatMap((s) => s.targetNums ?? []);
     expect(dueStageNums).not.toContain('00');
+  });
+
+  it('resolves default daily quest track across all completion combinations and primaryTrack settings', () => {
+    expect(getDailyQuestTrackOrder('zh')).toEqual(['zh', 'en', 'both']);
+    expect(getDailyQuestTrackOrder('en')).toEqual(['en', 'zh', 'both']);
+
+    // primaryTrack === 'zh': zh -> en -> both, fallback zh
+    expect(resolveDefaultDailyQuestTrack('zh', { zh: false, en: false, both: false })).toBe('zh');
+    expect(resolveDefaultDailyQuestTrack('zh', { zh: true, en: false, both: false })).toBe('en');
+    expect(resolveDefaultDailyQuestTrack('zh', { zh: true, en: true, both: false })).toBe('both');
+    expect(resolveDefaultDailyQuestTrack('zh', { zh: true, en: true, both: true })).toBe('zh');
+    expect(resolveDefaultDailyQuestTrack('zh', { zh: false, en: true, both: false })).toBe('zh');
+    expect(resolveDefaultDailyQuestTrack('zh', { zh: true, en: false, both: true })).toBe('en');
+    expect(resolveDefaultDailyQuestTrack('zh', { zh: false, en: false, both: true })).toBe('zh');
+    expect(resolveDefaultDailyQuestTrack('zh', { zh: false, en: true, both: true })).toBe('zh');
+
+    // primaryTrack === 'en': en -> zh -> both, fallback en
+    expect(resolveDefaultDailyQuestTrack('en', { zh: false, en: false, both: false })).toBe('en');
+    expect(resolveDefaultDailyQuestTrack('en', { zh: false, en: true, both: false })).toBe('zh');
+    expect(resolveDefaultDailyQuestTrack('en', { zh: true, en: true, both: false })).toBe('both');
+    expect(resolveDefaultDailyQuestTrack('en', { zh: true, en: true, both: true })).toBe('en');
+    expect(resolveDefaultDailyQuestTrack('en', { zh: true, en: false, both: false })).toBe('en');
+  });
+
+  it('checks track completion status while honoring progressResetAt', () => {
+    const now = new Date(2026, 11, 2, 10, 0, 0).getTime();
+    const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01' };
+    const stages = generateDailyQuests({
+      date: '2026-12-02',
+      track: 'zh',
+      pegs,
+      cards: {},
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+
+    const dailyQuests: Record<string, DailyQuestCompletion> = {};
+    expect(isDailyQuestTrackAllDone(stages, dailyQuests, '2026-12-02', 'zh', 0)).toBe(false);
+
+    for (const s of stages) {
+      const key = makeDailyQuestKey('2026-12-02', 'zh', s.id);
+      dailyQuests[key] = {
+        key,
+        date: '2026-12-02',
+        track: 'zh',
+        questId: s.id,
+        mode: s.category,
+        title: s.title,
+        completedAt: now,
+        totalItems: s.questionCount,
+        correctItems: s.questionCount,
+        accuracy: 100,
+        stars: 3,
+      };
+    }
+
+    expect(isDailyQuestTrackAllDone(stages, dailyQuests, '2026-12-02', 'zh', 0)).toBe(true);
+    // Reset timestamp newer than completions invalidates them
+    expect(isDailyQuestTrackAllDone(stages, dailyQuests, '2026-12-02', 'zh', now + 1000)).toBe(
+      false
+    );
   });
 });

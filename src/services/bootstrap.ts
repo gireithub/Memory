@@ -1,8 +1,9 @@
 import { makeResetKey, replayLogsToCardStates } from '../core/fsrsEngine';
 import {
-  detectChangedPegTracks,
+  formatPegNumList,
   migrateLegacyWeakOverrides,
   parsePegsMarkdown,
+  reconcileDiskMarkdownWithOverrides,
   resolveWeakTracks,
 } from '../core/pegParser';
 import {
@@ -76,7 +77,7 @@ export function initAppRuntime(): () => void {
     const syncState = useSyncStore.getState();
     const { localBridge, settings } = syncState;
 
-    if (localBridge.available && !localBridge.pathError && settings.autoSaveEnabled) {
+    if (localBridge.available && !localBridge.pathError) {
       try {
         const status = await checkLocalBridgeStatus(settings.icloudSyncPath);
         if (!active) return;
@@ -94,34 +95,60 @@ export function initAppRuntime(): () => void {
           syncCoordinator.setLastKnownPegsMdMtime(diskMd.mtimeMs ?? status.pegsMdMtimeMs);
 
           const pegState = usePegStore.getState();
-          if (diskMd.exists && diskMd.content && diskMd.content !== pegState.rawMarkdown) {
+          if (diskMd.exists && diskMd.content) {
             const parsed = parsePegsMarkdown(diskMd.content);
             if (parsed.length === 110) {
-              const changes =
-                pegState.basePegs.length > 0
-                  ? detectChangedPegTracks(pegState.basePegs, parsed)
-                  : [];
-              const updatedAt = Date.now();
-              await savePegsMarkdown(diskMd.content, updatedAt);
-              usePegStore.getState().setMarkdown(diskMd.content, updatedAt);
+              const diskTs = Math.round(diskMd.mtimeMs ?? status.pegsMdMtimeMs ?? Date.now());
+              if (diskMd.content !== pegState.rawMarkdown) {
+                const updatedAt = Math.max(Date.now(), diskTs, pegState.pegsMarkdownUpdatedAt + 1);
+                const reconciled = reconcileDiskMarkdownWithOverrides({
+                  prevMarkdown: pegState.rawMarkdown,
+                  diskMarkdown: diskMd.content,
+                  diskMtimeMs: diskTs,
+                  overrides: pegState.overrides,
+                  now: updatedAt,
+                });
+                await Promise.all([
+                  savePegsMarkdown(diskMd.content, updatedAt),
+                  ...reconciled.clearedOverrideNums.map((num) =>
+                    saveOverride(reconciled.overrides[num])
+                  ),
+                ]);
+                usePegStore.getState().hydrate({
+                  rawMarkdown: diskMd.content,
+                  pegsMarkdownUpdatedAt: updatedAt,
+                  overrides: reconciled.overrides,
+                  mediaAssets: pegState.mediaAssets,
+                  mediaIndex: pegState.mediaIndex,
+                  diskMarkdown: diskMd.content,
+                });
 
-              if (changes.length > 0) {
-                await useProgressStore.getState().applyPegTrackResets(changes, updatedAt);
-                useUiStore
-                  .getState()
-                  .toast(
-                    `检测到 数字桩.md 修改，已自动归零重新记忆：${changes.map((c) => c.num).join('、')}`,
-                    'info'
-                  );
+                if (reconciled.effectiveTrackChanges.length > 0) {
+                  await useProgressStore
+                    .getState()
+                    .applyPegTrackResets(reconciled.effectiveTrackChanges, updatedAt);
+                  useUiStore
+                    .getState()
+                    .toast(
+                      `检测到 数字桩.md 修改，已自动归零重新记忆：${formatPegNumList(
+                        reconciled.effectiveTrackChanges.map((c) => c.num)
+                      )}`,
+                      'info'
+                    );
+                }
+                syncCoordinator.broadcastStateUpdated();
+                syncCoordinator.scheduleAfterMutation();
+              } else {
+                usePegStore.getState().setDiskMarkdown(diskMd.content);
               }
-              syncCoordinator.scheduleAfterMutation();
             }
           }
         }
 
         // Pull Mac sync.json if mtime changed (serialized with Gist via runFocusSync)
         const macFileChanged = Boolean(
-          status.available &&
+          settings.autoSaveEnabled &&
+            status.available &&
             !status.pathError &&
             status.syncFileExists &&
             status.syncFileMtimeMs &&
@@ -216,6 +243,7 @@ export function initAppRuntime(): () => void {
       }
 
       let startupAutoResetNums: string[] = [];
+      let initialDiskMd: string | null = null;
 
       if (status.available && status.pegsMdExists) {
         try {
@@ -223,50 +251,65 @@ export function initAppRuntime(): () => void {
           if (active && diskMd.exists && diskMd.content) {
             const parsed = parsePegsMarkdown(diskMd.content);
             if (parsed.length === 110) {
+              initialDiskMd = diskMd.content;
               syncCoordinator.setLastKnownPegsMdMtime(
                 diskMd.mtimeMs ?? syncCoordinator.getLastKnownPegsMdMtime()
               );
               if (!initialMd || diskMd.content !== initialMd) {
-                if (initialMd) {
-                  const prevParsed = parsePegsMarkdown(initialMd);
-                  const changes = detectChangedPegTracks(prevParsed, parsed);
-                  if (changes.length > 0) {
-                    const resetNow = Date.now();
-                    const ovUpdates: CorePegOverride[] = [];
-                    for (const ch of changes) {
-                      for (const t of ch.tracks) {
-                        initialPegResetAt[makeResetKey(ch.num, t)] = resetNow;
-                      }
-                      const existingOv = initialOverrides[ch.num];
-                      if (existingOv) {
-                        const wt = resolveWeakTracks(existingOv);
-                        for (const t of ch.tracks) wt[t] = false;
-                        const cleaned = cleanCoreOverride({
-                          ...existingOv,
-                          flaggedWeakTracks: wt,
-                          updatedAt: resetNow,
-                        });
-                        initialOverrides[ch.num] = cleaned;
-                        ovUpdates.push(cleaned);
-                      }
-                    }
-                    initialCards = replayLogsToCardStates(
-                      data.reviewLogs,
-                      initialPegResetAt,
-                      data.progressResetAt
-                    );
-                    await Promise.all([
-                      savePegResetAt(initialPegResetAt),
-                      replaceCardsStore(initialCards),
-                      ...ovUpdates.map((ov) => saveOverride(ov)),
-                    ]);
-                    startupAutoResetNums = changes.map((c) => c.num);
+                const diskTs = Math.round(diskMd.mtimeMs ?? Date.now());
+                const resetNow = Date.now();
+                const reconciled = reconcileDiskMarkdownWithOverrides({
+                  prevMarkdown: initialMd,
+                  diskMarkdown: diskMd.content,
+                  diskMtimeMs: diskTs,
+                  overrides: initialOverrides,
+                  now: resetNow,
+                });
+
+                const ovUpdatesMap = new Map<string, CorePegOverride>();
+                if (reconciled.overridesChanged) {
+                  initialOverrides = reconciled.overrides;
+                  for (const num of reconciled.clearedOverrideNums) {
+                    ovUpdatesMap.set(num, initialOverrides[num]);
                   }
                 }
+
+                if (reconciled.effectiveTrackChanges.length > 0) {
+                  for (const ch of reconciled.effectiveTrackChanges) {
+                    for (const t of ch.tracks) {
+                      initialPegResetAt[makeResetKey(ch.num, t)] = resetNow;
+                    }
+                    const existingOv = initialOverrides[ch.num];
+                    if (existingOv) {
+                      const wt = resolveWeakTracks(existingOv);
+                      for (const t of ch.tracks) wt[t] = false;
+                      const cleaned = cleanCoreOverride({
+                        ...existingOv,
+                        flaggedWeakTracks: wt,
+                        updatedAt: Math.max(resetNow, (existingOv.updatedAt ?? 0) + 1),
+                      });
+                      initialOverrides[ch.num] = cleaned;
+                      ovUpdatesMap.set(ch.num, cleaned);
+                    }
+                  }
+                  initialCards = replayLogsToCardStates(
+                    data.reviewLogs,
+                    initialPegResetAt,
+                    data.progressResetAt
+                  );
+                  await Promise.all([
+                    savePegResetAt(initialPegResetAt),
+                    replaceCardsStore(initialCards),
+                  ]);
+                  startupAutoResetNums = reconciled.effectiveTrackChanges.map((c) => c.num);
+                }
+
                 initialMd = diskMd.content;
-                const diskTs = Math.round(diskMd.mtimeMs ?? Date.now());
                 initialMdTs = Math.max(diskTs, initialMdTs + 1);
-                await savePegsMarkdown(initialMd, initialMdTs);
+                await Promise.all([
+                  savePegsMarkdown(initialMd, initialMdTs),
+                  ...Array.from(ovUpdatesMap.values()).map((ov) => saveOverride(ov)),
+                ]);
               }
             }
           }
@@ -296,6 +339,7 @@ export function initAppRuntime(): () => void {
         overrides: initialOverrides,
         mediaAssets: data.mediaAssets,
         mediaIndex: data.mediaIndex,
+        diskMarkdown: initialDiskMd,
       });
 
       useProgressStore.getState().hydrate({
