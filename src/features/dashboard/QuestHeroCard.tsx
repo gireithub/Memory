@@ -10,9 +10,15 @@ import {
   Zap,
 } from 'lucide-react';
 import { TrackSegmentedControl } from '../../components/TrackDirectionBar';
-import type { DailyQuestStage } from '../../core/dailyQuests';
+import type { DailyQuestNewPlanSummary, DailyQuestStage } from '../../core/dailyQuests';
 import type { TrainLaunchIntent } from '../../stores';
 import type { Track } from '../../types/peg';
+
+const TRACK_SHORT_LABELS: Record<Track, string> = {
+  zh: '中文',
+  en: '英文',
+  both: '双语',
+};
 
 export interface QuestSummaryStats {
   completedCount: number;
@@ -34,6 +40,8 @@ export interface QuestHeroCardProps {
   onQuestTrackChange: (track: Track) => void;
   questSummary: QuestSummaryStats;
   questTrackProgress: { learned: number; unseen: number };
+  newPlanSummary: DailyQuestNewPlanSummary;
+  nextCrossTrackStage?: DailyQuestStage | null;
   showRoadmap: boolean;
   onToggleRoadmap: () => void;
   onLaunchQuestStage: (stage: DailyQuestStage) => void;
@@ -50,12 +58,21 @@ export const QuestHeroCard: React.FC<QuestHeroCardProps> = ({
   onQuestTrackChange,
   questSummary,
   questTrackProgress,
+  newPlanSummary,
+  nextCrossTrackStage = null,
   showRoadmap,
   onToggleRoadmap,
   onLaunchQuestStage,
   onLaunchTrain,
   onOpenHistory,
 }) => {
+  const newQuotaLabel = newPlanSummary.isBacklogPaused
+    ? '积压保护 · 今日暂缓新学'
+    : newPlanSummary.unseenCount === 0
+      ? '110 桩已全部点亮'
+      : newPlanSummary.isBacklogActive
+        ? `积压减负 · 今日新学 ${newPlanSummary.targetNewBudget} 桩`
+        : `今日新学 ${Math.min(newPlanSummary.completedNewCount, newPlanSummary.targetNewBudget)}/${newPlanSummary.targetNewBudget} 桩`;
   return (
     <section className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 border-t-2 border-t-indigo-600 dark:border-t-indigo-500 p-5 sm:p-6 space-y-4">
       {/* Row 1: Day badge + today review count + Track selector */}
@@ -145,7 +162,17 @@ export const QuestHeroCard: React.FC<QuestHeroCardProps> = ({
               <ArrowRight className="w-4 h-4" />
             </button>
 
-            <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-[#1e293b]/70 border border-slate-200/80 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+            <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-[#1e293b]/70 border border-slate-200/80 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+              <span
+                className={
+                  newPlanSummary.isBacklogPaused || newPlanSummary.isBacklogActive
+                    ? 'font-semibold text-amber-700 dark:text-amber-300'
+                    : 'font-semibold text-indigo-600 dark:text-indigo-400'
+                }
+              >
+                {newQuotaLabel}
+              </span>
+              <span className="text-slate-300 dark:text-slate-700">|</span>
               <span>
                 已学 <strong className="text-slate-900 dark:text-slate-100">{questTrackProgress.learned}</strong>/110
               </span>
@@ -159,8 +186,24 @@ export const QuestHeroCard: React.FC<QuestHeroCardProps> = ({
           <div className="flex flex-wrap items-center gap-2 w-full">
             <span className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200/80 dark:border-emerald-900/70 text-emerald-700 dark:text-emerald-300 font-semibold text-sm tabular-nums">
               <Trophy className="w-4 h-4 text-amber-500" />
-              今日全部 {questSummary.totalCount} 关已通关！
+              {nextCrossTrackStage
+                ? `今日【${TRACK_SHORT_LABELS[questTrack]}】全部 ${questSummary.totalCount} 关已通关！`
+                : '今日三体系全部通关！'}
             </span>
+
+            {nextCrossTrackStage && (
+              <button
+                type="button"
+                onClick={() => onLaunchQuestStage(nextCrossTrackStage)}
+                className="touch-btn inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 text-white font-semibold text-sm hover:bg-indigo-700 transition-colors tabular-nums cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 fill-white" />
+                <span>
+                  继续下一体系（{TRACK_SHORT_LABELS[nextCrossTrackStage.track]}）第 {nextCrossTrackStage.order} 关
+                </span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            )}
 
             {questTrackProgress.unseen > 0 && (
               <button
@@ -173,7 +216,11 @@ export const QuestHeroCard: React.FC<QuestHeroCardProps> = ({
                     groupId: 'unseen',
                   })
                 }
-                className="touch-btn inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 text-white font-semibold text-sm hover:bg-indigo-700 transition-colors tabular-nums cursor-pointer"
+                className={`touch-btn inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-semibold text-sm transition-colors tabular-nums cursor-pointer ${
+                  nextCrossTrackStage
+                    ? 'bg-slate-50 dark:bg-[#1e293b]/80 border border-slate-200/80 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:border-indigo-400'
+                    : 'bg-indigo-600 text-white hover:bg-indigo-700'
+                }`}
               >
                 <Sparkles className="w-4 h-4" /> 加学新桩（剩 {questTrackProgress.unseen} 个）
               </button>

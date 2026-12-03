@@ -110,10 +110,10 @@ export const FlashcardView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
 
   const trainIntent = useUiStore((s) => s.trainIntent);
-  const hasNextDailyQuestInTrack = useUiStore((s) => s.hasNextDailyQuestInTrack);
+  const getNextDailyQuest = useUiStore((s) => s.getNextDailyQuest);
   const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
   const launchTrain = useUiStore((s) => s.launchTrain);
-  const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const returnToDashboardFromQuest = useUiStore((s) => s.returnToDashboardFromQuest);
   const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
   const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
   const toast = useUiStore((s) => s.toast);
@@ -850,9 +850,9 @@ export const FlashcardView: React.FC = () => {
             stage={activeQuest}
             completion={questResult}
             mistakeCount={questMissedNums.length}
-            hasNextStage={hasNextDailyQuestInTrack(activeQuest.track, activeQuest.id)}
+            nextQuestTarget={getNextDailyQuest(activeQuest.track, activeQuest.id)}
             onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
-            onBackToHub={() => setActiveTab('dashboard')}
+            onBackToHub={() => returnToDashboardFromQuest(activeQuest.track)}
             onRetryMistakes={
               questMissedNums.length > 0
                 ? () => startQuestQueue(activeQuest, questMissedNums)

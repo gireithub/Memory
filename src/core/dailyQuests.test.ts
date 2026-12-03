@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { createEmptyCard } from 'ts-fsrs';
 import {
   computeQuestStars,
+  generateDailyQuestPlan,
   generateDailyQuests,
+  getDailyQuestCycleOrder,
   getDailyQuestTrackOrder,
   isDailyQuestTrackAllDone,
   makeDailyQuestKey,
@@ -65,7 +67,7 @@ function makeSynthetic110Pegs(): MergedPeg[] {
 describe('dailyQuests generator', () => {
   const pegs = makeSynthetic110Pegs();
 
-  it('omits warmup in zh/both and hides practice on Day 1 with 0 learned pegs, while en keeps 3 warmups', () => {
+  it('strictly isolates unseen cards at 0 learned pegs (new learning only; en adds 3 warmups) and unlocks consolidation/speed once learned', () => {
     const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01' };
     const now = new Date(2026, 11, 1, 9, 0, 0).getTime();
 
@@ -80,10 +82,14 @@ describe('dailyQuests generator', () => {
       now,
     });
     expect(zhStages.filter((s) => s.category === 'warmup')).toHaveLength(0);
-    expect(zhStages.filter((s) => s.category === 'flashcard')).toHaveLength(2);
-    expect(zhStages.filter((s) => s.category === 'speed')).toHaveLength(2);
+    expect(zhStages.filter((s) => s.category === 'flashcard')).toHaveLength(1);
+    expect(zhStages.filter((s) => s.category === 'speed')).toHaveLength(0);
     expect(zhStages.filter((s) => s.category === 'practice')).toHaveLength(0);
-    expect(zhStages).toHaveLength(4);
+    expect(zhStages).toHaveLength(1);
+    expect(zhStages[0].id).toBe('flashcard-new-1');
+    expect(zhStages[0].isNewLearning).toBe(true);
+    // Strict canonical 1..9, 0 order
+    expect(zhStages[0].targetNums).toEqual(['1', '2', '3', '4', '5', '6', '7', '8', '9', '0']);
 
     const bothStages = generateDailyQuests({
       date: '2026-12-01',
@@ -96,6 +102,8 @@ describe('dailyQuests generator', () => {
       now,
     });
     expect(bothStages.filter((s) => s.category === 'warmup')).toHaveLength(0);
+    expect(bothStages.filter((s) => s.category === 'flashcard')).toHaveLength(1);
+    expect(bothStages.filter((s) => s.category === 'speed')).toHaveLength(0);
     expect(bothStages.filter((s) => s.category === 'practice')).toHaveLength(0);
 
     const enStages = generateDailyQuests({
@@ -109,14 +117,134 @@ describe('dailyQuests generator', () => {
       now,
     });
     expect(enStages.filter((s) => s.category === 'warmup')).toHaveLength(3);
-    expect(enStages.filter((s) => s.category === 'flashcard')).toHaveLength(2);
-    expect(enStages.filter((s) => s.category === 'speed')).toHaveLength(2);
+    expect(enStages.filter((s) => s.category === 'flashcard')).toHaveLength(1);
+    expect(enStages.filter((s) => s.category === 'speed')).toHaveLength(0);
     expect(enStages.filter((s) => s.category === 'practice')).toHaveLength(0);
-    expect(enStages).toHaveLength(7);
+    expect(enStages).toHaveLength(4);
 
     for (const s of enStages) {
       expect(s.questionCount).toBe(10);
     }
+
+    // Once user learns 5 single-digit pegs (1..5), reverse consolidation, speed 1/2, and practice unlock using ONLY 1..5
+    const cards: Record<CardKey, StoredCardState> = {};
+    for (const num of ['1', '2', '3', '4', '5']) {
+      const cardKey = makeCardKey(num, 'zh', 'forward');
+      const card = createEmptyCard(new Date(now));
+      card.due = new Date(now + 86_400_000 * 2);
+      cards[cardKey] = {
+        cardKey,
+        num,
+        track: 'zh',
+        direction: 'forward',
+        card,
+        reps: 1,
+        lapses: 0,
+        recentMs: [1200],
+        lastReviewedAt: now,
+      };
+    }
+
+    const afterLearning5 = generateDailyQuests({
+      date: '2026-12-01',
+      track: 'zh',
+      pegs,
+      cards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+
+    const newStage = afterLearning5.find((s) => s.id === 'flashcard-new-1');
+    // Strictly pure unseen cards in 1..9, 0 -> 01..99, 00 order (never mixes already-learned 1..5)
+    expect(newStage?.targetNums).toEqual(['6', '7', '8', '9', '0', '01', '02', '03', '04', '05']);
+
+    const dueReverse = afterLearning5.find((s) => s.id === 'flashcard-due-1');
+    const speedFwd = afterLearning5.find((s) => s.id === 'speed-forward');
+    const speedRev = afterLearning5.find((s) => s.id === 'speed-reverse');
+    expect(dueReverse?.questionCount).toBe(5);
+    expect(speedFwd?.questionCount).toBe(5);
+    expect(speedRev?.questionCount).toBe(5);
+    for (const st of [dueReverse, speedFwd, speedRev]) {
+      expect(new Set(st?.targetNums)).toEqual(new Set(['1', '2', '3', '4', '5']));
+    }
+  });
+
+  it('splits dailyNewLimit > 10 into 10-card stages and deducts already-completed new stages today', () => {
+    const now = new Date(2026, 11, 5, 9, 0, 0).getTime(); // Day 5 -> should NOT jump to 31-40!
+    const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01', dailyNewLimit: 20 };
+
+    const planBefore = generateDailyQuestPlan({
+      date: '2026-12-05',
+      track: 'en',
+      pegs,
+      cards: {},
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+    const newStagesBefore = planBefore.stages.filter((s) => s.id.startsWith('flashcard-new-'));
+    expect(newStagesBefore.map((s) => s.id)).toEqual(['flashcard-new-1', 'flashcard-new-2']);
+    expect(newStagesBefore[0].targetNums).toEqual(['1', '2', '3', '4', '5', '6', '7', '8', '9', '0']);
+    expect(newStagesBefore[1].targetNums).toEqual([
+      '01', '02', '03', '04', '05', '06', '07', '08', '09', '10',
+    ]);
+    expect(planBefore.summary.targetNewBudget).toBe(20);
+    expect(planBefore.summary.completedNewCount).toBe(0);
+
+    // Complete flashcard-new-1 (1..9, 0 learned)
+    const cards: Record<CardKey, StoredCardState> = {};
+    for (const num of newStagesBefore[0].targetNums ?? []) {
+      const cardKey = makeCardKey(num, 'en', 'forward');
+      const card = createEmptyCard(new Date(now));
+      card.due = new Date(now + 86_400_000 * 2);
+      cards[cardKey] = {
+        cardKey,
+        num,
+        track: 'en',
+        direction: 'forward',
+        card,
+        reps: 1,
+        lapses: 0,
+        recentMs: [1200],
+        lastReviewedAt: now,
+      };
+    }
+    const doneKey = makeDailyQuestKey('2026-12-05', 'en', 'flashcard-new-1');
+    const planAfterFirst = generateDailyQuestPlan({
+      date: '2026-12-05',
+      track: 'en',
+      pegs,
+      cards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {
+        [doneKey]: {
+          key: doneKey,
+          date: '2026-12-05',
+          track: 'en',
+          questId: 'flashcard-new-1',
+          mode: 'flashcard',
+          direction: 'forward',
+          title: newStagesBefore[0].title,
+          completedAt: now,
+          totalItems: 10,
+          correctItems: 10,
+          accuracy: 100,
+          stars: 3,
+        },
+      },
+      now,
+    });
+    const newStagesAfter = planAfterFirst.stages.filter((s) => s.id.startsWith('flashcard-new-'));
+    expect(newStagesAfter.map((s) => s.id)).toEqual(['flashcard-new-1', 'flashcard-new-2']);
+    expect(newStagesAfter[1].targetNums).toEqual([
+      '01', '02', '03', '04', '05', '06', '07', '08', '09', '10',
+    ]);
+    expect(planAfterFirst.summary.completedNewCount).toBe(10);
+    expect(planAfterFirst.summary.remainingNewCount).toBe(10);
   });
 
   it('compacts en warmup from 3 stages to 1 pair-decode stage at >=30 learned pegs while preserving already-completed stages today', () => {
@@ -427,7 +555,7 @@ describe('dailyQuests generator', () => {
     expect(computeQuestStars(50, null, 1500)).toBe(1);
   });
 
-  it('isolates per-track weak flags between zh, en, and both in daily quests', () => {
+  it('isolates per-track weak flags between zh, en, and both in daily quests among learned pegs', () => {
     const flaggedPegs = pegs.map((p) =>
       p.num === '99'
         ? { ...p, flaggedWeak: true, flaggedWeakTracks: { zh: true, en: false, both: false } }
@@ -436,11 +564,33 @@ describe('dailyQuests generator', () => {
     const settings = { ...createDefaultSettings(), planStartDate: '2026-12-01' };
     const now = new Date(2026, 11, 1, 9, 0, 0).getTime();
 
+    // Mark 12 pegs (including '99') as learned in both zh and en so speed-forward selects 10 of 12
+    const cards: Record<CardKey, StoredCardState> = {};
+    const learnedList = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '01', '99'];
+    for (const tr of ['zh', 'en'] as const) {
+      for (const num of learnedList) {
+        const cardKey = makeCardKey(num, tr, 'forward');
+        const card = createEmptyCard(new Date(now - 86_400_000));
+        card.due = new Date(now + 86_400_000 * 5);
+        cards[cardKey] = {
+          cardKey,
+          num,
+          track: tr,
+          direction: 'forward',
+          card,
+          reps: 2,
+          lapses: 0,
+          recentMs: [1000],
+          lastReviewedAt: now - 86_400_000,
+        };
+      }
+    }
+
     const zhStages = generateDailyQuests({
       date: '2026-12-01',
       track: 'zh',
       pegs: flaggedPegs,
-      cards: {},
+      cards,
       reviewLogs: [],
       settings,
       dailyQuests: {},
@@ -450,7 +600,7 @@ describe('dailyQuests generator', () => {
       date: '2026-12-01',
       track: 'en',
       pegs: flaggedPegs,
-      cards: {},
+      cards,
       reviewLogs: [],
       settings,
       dailyQuests: {},
@@ -460,7 +610,8 @@ describe('dailyQuests generator', () => {
     const zhSpeedFwd = zhStages.find((s) => s.id === 'speed-forward');
     const enSpeedFwd = enStages.find((s) => s.id === 'speed-forward');
     expect(zhSpeedFwd?.targetNums).toContain('99');
-    expect(enSpeedFwd?.targetNums).not.toContain('99');
+    expect(zhSpeedFwd?.targetNums?.[0]).toBe('99'); // flagged weak prioritized first in zh
+    expect(enSpeedFwd?.targetNums?.[0]).not.toBe('99'); // NOT flagged weak in en
   });
 
   it('produces identical stages with pre-built cardLogIndex and respects progressResetAt', () => {
@@ -596,9 +747,16 @@ describe('dailyQuests generator', () => {
     expect(dueStageNums).not.toContain('00');
   });
 
-  it('resolves default daily quest track across all completion combinations and primaryTrack settings', () => {
+  it('resolves default daily quest track and cycle order across all completion combinations and primaryTrack settings', () => {
     expect(getDailyQuestTrackOrder('zh')).toEqual(['zh', 'en', 'both']);
     expect(getDailyQuestTrackOrder('en')).toEqual(['en', 'zh', 'both']);
+
+    expect(getDailyQuestCycleOrder('zh', 'zh')).toEqual(['en', 'both']);
+    expect(getDailyQuestCycleOrder('zh', 'en')).toEqual(['both', 'zh']);
+    expect(getDailyQuestCycleOrder('zh', 'both')).toEqual(['zh', 'en']);
+    expect(getDailyQuestCycleOrder('en', 'en')).toEqual(['zh', 'both']);
+    expect(getDailyQuestCycleOrder('en', 'zh')).toEqual(['both', 'en']);
+    expect(getDailyQuestCycleOrder('en', 'both')).toEqual(['en', 'zh']);
 
     // primaryTrack === 'zh': zh -> en -> both, fallback zh
     expect(resolveDefaultDailyQuestTrack('zh', { zh: false, en: false, both: false })).toBe('zh');
@@ -616,22 +774,6 @@ describe('dailyQuests generator', () => {
     expect(resolveDefaultDailyQuestTrack('en', { zh: true, en: true, both: false })).toBe('both');
     expect(resolveDefaultDailyQuestTrack('en', { zh: true, en: true, both: true })).toBe('en');
     expect(resolveDefaultDailyQuestTrack('en', { zh: true, en: false, both: false })).toBe('en');
-
-    // startedByTrack prevents auto-rotating into unstarted secondary tracks
-    expect(
-      resolveDefaultDailyQuestTrack(
-        'zh',
-        { zh: true, en: false, both: false },
-        { zh: true, en: false, both: false }
-      )
-    ).toBe('zh');
-    expect(
-      resolveDefaultDailyQuestTrack(
-        'zh',
-        { zh: true, en: false, both: false },
-        { zh: true, en: true, both: false }
-      )
-    ).toBe('en');
   });
 
   it('checks track completion status while honoring progressResetAt', () => {
@@ -718,7 +860,7 @@ describe('dailyQuests generator', () => {
     });
 
     // Backlog protection throttles new learning stage from 10 down to 5
-    const newStage = stages.find((s) => s.id === 'flashcard-new');
+    const newStage = stages.find((s) => s.id === 'flashcard-new-1');
     expect(newStage?.questionCount).toBe(5);
     expect(newStage?.isNewLearning).toBe(true);
 

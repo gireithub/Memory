@@ -57,8 +57,10 @@ function getScopeSummaryLabel(scope: string): string {
       return '慢/弱桩';
     case 'stale':
       return '久未复习';
-    default:
-      return scope;
+    default: {
+      const matched = PEG_GROUPS.find((g) => g.id === scope);
+      return matched ? matched.shortLabel : scope;
+    }
   }
 }
 

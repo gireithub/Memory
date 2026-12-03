@@ -8,8 +8,8 @@ export type DrillMode = 'flashcard' | 'speed' | 'warmup' | 'practice';
 export type CardKey = `${string}:${Track}:${Direction}`;
 
 export interface PegItem {
-  num: string;        // "0".."9" | "00".."99"
-  group: string;      // "0-9" | "00-09" | ... | "90-99"
+  num: string;        // "1".."9","0" | "01".."99","00"
+  group: string;      // "1-0" | "01-10" | ... | "91-00"
   zhWord: string;     // Chinese peg word
   zhHint: string;     // Optional mnemonic hint
   enWord: string;     // English Major System word

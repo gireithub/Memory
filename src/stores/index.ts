@@ -10,6 +10,7 @@ export {
 export {
   useUiStore,
   type AppTab,
+  type NextDailyQuestTarget,
   type ToastItem,
   type TrainLaunchIntent,
   type TrainSubTab,

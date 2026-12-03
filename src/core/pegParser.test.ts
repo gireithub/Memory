@@ -3,9 +3,11 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   absorbOverridesIntoMarkdown,
+  comparePegNum,
   detectChangedMarkdownPegNums,
   detectChangedPegTracks,
   formatPegNumList,
+  getPegGroup,
   highlightMajorWord,
   mergePegsWithOverrides,
   migrateLegacyWeakOverrides,
@@ -34,15 +36,17 @@ const REAL_MD_PATH = path.resolve(process.cwd(), '数字桩.md');
 const hasLocalRealMd = fs.existsSync(REAL_MD_PATH);
 
 describe('pegParser (synthetic fixtures for CI without private pegs file)', () => {
-  it('parses entries with parenthetical hints, commas, uppercase words, and digraphs', () => {
+  it('parses entries with parenthetical hints, commas, uppercase words, and digraphs in 1..9,0 / 01..99,00 order', () => {
     const pegs = parsePegsMarkdown(SYNTHETIC_MARKDOWN);
     expect(pegs).toHaveLength(5);
+    // Canonical order places 1 before 0, and two-digits in 01..99, 00 order
+    expect(pegs.map((p) => p.num)).toEqual(['1', '0', '03', '19', '62']);
 
     const byNum = new Map(pegs.map((p) => [p.num, p]));
 
     expect(byNum.get('0')).toMatchObject({
       num: '0',
-      group: '0-9',
+      group: '1-0',
       zhWord: '示例零',
       zhHint: '',
       enWord: 'saw',
@@ -53,7 +57,7 @@ describe('pegParser (synthetic fixtures for CI without private pegs file)', () =
 
     expect(byNum.get('03')).toMatchObject({
       num: '03',
-      group: '00-09',
+      group: '01-10',
       zhWord: '示例零三',
       zhHint: '意义:测试,谐音:零三',
       enWord: 'sum',
@@ -63,17 +67,33 @@ describe('pegParser (synthetic fixtures for CI without private pegs file)', () =
     });
 
     expect(byNum.get('19')).toMatchObject({
+      group: '11-20',
       enWord: 'TAP',
       enMeaning: '水龙头',
       enCode: 't-p',
     });
 
     expect(byNum.get('62')).toMatchObject({
+      group: '61-70',
       zhWord: '示例六二',
       zhHint: '谐音:测试',
       enWord: 'chin',
       enCode: 'ch-n',
     });
+  });
+
+  it('sorts and groups peg numbers with 0 after 9 and 00 after 99', () => {
+    const sample = ['0', '00', '1', '9', '01', '10', '11', '99'];
+    expect([...sample].sort(comparePegNum)).toEqual(['1', '9', '0', '01', '10', '11', '99', '00']);
+    expect(getPegGroup('1')).toBe('1-0');
+    expect(getPegGroup('0')).toBe('1-0');
+    expect(getPegGroup('01')).toBe('01-10');
+    expect(getPegGroup('10')).toBe('01-10');
+    expect(getPegGroup('11')).toBe('11-20');
+    expect(getPegGroup('90')).toBe('81-90');
+    expect(getPegGroup('91')).toBe('91-00');
+    expect(getPegGroup('99')).toBe('91-00');
+    expect(getPegGroup('00')).toBe('91-00');
   });
 
   it('preserves header rules and supports lossless round-trip serialization after edits', () => {
@@ -283,6 +303,10 @@ describe.runIf(hasLocalRealMd)('local private 数字桩.md integrity check', () 
     expect(pegs).toHaveLength(110);
     expect(pegs.filter((p) => p.num.length === 1)).toHaveLength(10);
     expect(pegs.filter((p) => p.num.length === 2)).toHaveLength(100);
+    expect(pegs[0].num).toBe('1');
+    expect(pegs[9].num).toBe('0');
+    expect(pegs[10].num).toBe('01');
+    expect(pegs[109].num).toBe('00');
 
     const byNum = new Map(pegs.map((p) => [p.num, p]));
     expect(byNum.get('08')?.zhWord).toBe('篱笆');

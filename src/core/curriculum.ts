@@ -20,20 +20,20 @@ export function getPlan21Days(primaryTrack: 'zh' | 'en' = 'zh'): readonly Curric
       ? {
           day: 1,
           phase: '基础启蒙',
-          title: '0～9 单位数象形桩建桩',
-          targetGroupId: '0-9',
+          title: '1～9, 0 单位数象形桩建桩',
+          targetGroupId: '1-0',
           focusMode: 'flashcard',
           direction: 'forward',
-          summary: '先掌握 0～9 共 10 个中文象形单位数桩，为后续两位数编码建立清晰的第一视觉画面。',
+          summary: '先掌握 1～9, 0 共 10 个中文象形单位数桩，为后续两位数编码建立清晰的第一视觉画面。',
         }
       : {
           day: 1,
           phase: '规则启蒙',
-          title: '0～9 单位数桩 + 辅音编码热身',
-          targetGroupId: '0-9',
+          title: '1～9, 0 单位数桩 + 辅音编码热身',
+          targetGroupId: '1-0',
           focusMode: 'warmup',
           direction: 'forward',
-          summary: '先刷 3 分钟 Major System 辅音规则热身，再掌握 0～9 共 10 个基础单位数桩。',
+          summary: '先刷 3 分钟 Major System 辅音规则热身，再掌握 1～9, 0 共 10 个基础单位数桩。',
         },
     ...PEG_GROUPS.slice(1).map((group, idx): CurriculumDay => ({
       day: idx + 2,
@@ -47,8 +47,8 @@ export function getPlan21Days(primaryTrack: 'zh' | 'en' = 'zh'): readonly Curric
     {
       day: 12,
       phase: '反向提速',
-      title: '开启反向训练（0～9 + 00～29）',
-      targetGroupId: '00-09',
+      title: '开启反向训练（1～9, 0 + 01～30）',
+      targetGroupId: '01-10',
       focusMode: 'flashcard',
       direction: 'reverse',
       summary: '看桩词反推数字，打通双向神经通路；同步清空到期正向复习。',
@@ -56,8 +56,8 @@ export function getPlan21Days(primaryTrack: 'zh' | 'en' = 'zh'): readonly Curric
     {
       day: 13,
       phase: '反向提速',
-      title: '反向训练（30～59）+ 首次慢桩竞速',
-      targetGroupId: '30-39',
+      title: '反向训练（31～60）+ 首次慢桩竞速',
+      targetGroupId: '31-40',
       focusMode: 'speed',
       direction: 'forward',
       summary: '用竞速模式跑一轮 50 桩，找出反应 > 3s 的橙红慢桩，补充画面笔记。',
@@ -65,8 +65,8 @@ export function getPlan21Days(primaryTrack: 'zh' | 'en' = 'zh'): readonly Curric
     {
       day: 14,
       phase: '反向提速',
-      title: '反向训练（60～99）+ 弱桩替换排查',
-      targetGroupId: '60-69',
+      title: '反向训练（61～99, 00）+ 弱桩替换排查',
+      targetGroupId: '61-70',
       focusMode: 'flashcard',
       direction: 'reverse',
       summary: '完成剩余分组反向建桩；把反复遗忘的弱桩加上配图或替换为更熟悉意象。',
@@ -91,35 +91,35 @@ export function getPlan21Days(primaryTrack: 'zh' | 'en' = 'zh'): readonly Curric
       day: 17,
       phase: '实战双语',
       title: isZhFirst
-        ? '数字串实战 + 开启 Major System（辅音 + 0～9）'
-        : `数字串实战 + 开启${secondaryLabel}（0～9）`,
-      targetGroupId: '0-9',
+        ? '数字串实战 + 开启 Major System（辅音 + 1～9, 0）'
+        : `数字串实战 + 开启${secondaryLabel}（1～9, 0）`,
+      targetGroupId: '1-0',
       focusMode: isZhFirst ? 'warmup' : 'flashcard',
       direction: 'forward',
       useSecondaryTrack: true,
       summary: isZhFirst
-        ? '先刷 Major System 辅音规则热身，启动英文 0～9 单位数桩；首选体系继续做数字串盲测。'
-        : '完成 2 轮 12 位随机数字编故事盲测；开始中文桩 0～9 与 00～09 建桩。',
+        ? '先刷 Major System 辅音规则热身，启动英文 1～9, 0 单位数桩；首选体系继续做数字串盲测。'
+        : '完成 2 轮 12 位随机数字编故事盲测；开始中文桩 1～9, 0 与 01～10 建桩。',
     },
     {
       day: 18,
       phase: '实战双语',
-      title: `圆周率 π 挑战 + ${secondaryLabel} 10～29`,
-      targetGroupId: '10-19',
+      title: `圆周率 π 挑战 + ${secondaryLabel} 11～30`,
+      targetGroupId: '11-20',
       focusMode: 'flashcard',
       direction: 'forward',
       useSecondaryTrack: true,
-      summary: `推进${secondaryLabel} 10～29 建桩，同时用首选体系串联圆周率前 40 位（20 个桩）。`,
+      summary: `推进${secondaryLabel} 11～30 建桩，同时用首选体系串联圆周率前 40 位（20 个桩）。`,
     },
     {
       day: 19,
       phase: '实战双语',
-      title: `20 位随机数字竞速 + ${secondaryLabel} 30～49`,
-      targetGroupId: '30-39',
+      title: `20 位随机数字竞速 + ${secondaryLabel} 31～50`,
+      targetGroupId: '31-40',
       focusMode: 'flashcard',
       direction: 'forward',
       useSecondaryTrack: true,
-      summary: `推进${secondaryLabel} 30～49 建桩，持续巩固首选体系到期复习与连桩成像速度。`,
+      summary: `推进${secondaryLabel} 31～50 建桩，持续巩固首选体系到期复习与连桩成像速度。`,
     },
     {
       day: 20,

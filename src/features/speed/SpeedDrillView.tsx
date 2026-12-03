@@ -77,9 +77,9 @@ export const SpeedDrillView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
 
   const trainIntent = useUiStore((s) => s.trainIntent);
-  const hasNextDailyQuestInTrack = useUiStore((s) => s.hasNextDailyQuestInTrack);
+  const getNextDailyQuest = useUiStore((s) => s.getNextDailyQuest);
   const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
-  const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const returnToDashboardFromQuest = useUiStore((s) => s.returnToDashboardFromQuest);
   const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
   const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
 
@@ -595,9 +595,9 @@ export const SpeedDrillView: React.FC = () => {
             stage={activeQuest}
             completion={questResult}
             mistakeCount={failedPegs.length}
-            hasNextStage={hasNextDailyQuestInTrack(activeQuest.track, activeQuest.id)}
+            nextQuestTarget={getNextDailyQuest(activeQuest.track, activeQuest.id)}
             onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
-            onBackToHub={() => setActiveTab('dashboard')}
+            onBackToHub={() => returnToDashboardFromQuest(activeQuest.track)}
             onRetryMistakes={
               failedPegs.length > 0
                 ? () => {

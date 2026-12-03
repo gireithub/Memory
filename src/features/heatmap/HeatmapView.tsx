@@ -139,7 +139,7 @@ export const HeatmapView: React.FC = () => {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-xl font-extrabold tracking-tight">0～9 &amp; 00～99 反应时热力图</h2>
+          <h2 className="text-xl font-extrabold tracking-tight">1～9, 0 &amp; 01～99, 00 反应时热力图</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             点击任意数字格子可查看/编辑个人画面笔记、配图或替换弱桩
           </p>
@@ -206,9 +206,9 @@ export const HeatmapView: React.FC = () => {
         </div>
       </div>
 
-      {/* 0-9 Row */}
+      {/* 1-9, 0 Row */}
       <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 sm:p-4 space-y-2">
-        <div className="text-xs font-bold text-slate-500 dark:text-slate-400">单位数 0～9</div>
+        <div className="text-xs font-bold text-slate-500 dark:text-slate-400">单位数 1～9, 0</div>
         <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
           {singles.map(({ peg, metrics }) => (
             <button
@@ -237,11 +237,11 @@ export const HeatmapView: React.FC = () => {
         </div>
       </div>
 
-      {/* 00-99 10x10 Grid */}
+      {/* 01-99, 00 10x10 Grid */}
       <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 sm:p-4 space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
-            两位数 00～99 矩阵
+            两位数 01～99, 00 矩阵
           </span>
           <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
             <PencilLine className="w-3 h-3" /> 点击格子编辑笔记/配图

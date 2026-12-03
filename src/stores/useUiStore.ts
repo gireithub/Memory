@@ -2,8 +2,8 @@ import { create } from 'zustand';
 import { formatLocalDate } from '../core/curriculum';
 import {
   generateDailyQuests,
+  getDailyQuestCycleOrder,
   getValidDailyQuestCompletion,
-  hasTrackLearnedAnyPeg,
   isDailyQuestTrackAllDone,
   resolveDefaultDailyQuestTrack,
   type DailyQuestStage,
@@ -32,6 +32,11 @@ export interface ToastItem {
   tone: 'info' | 'success' | 'error';
 }
 
+export interface NextDailyQuestTarget {
+  stage: DailyQuestStage;
+  isCrossTrack: boolean;
+}
+
 export interface UiStoreState {
   activeTab: AppTab;
   mobileTrainingActive: boolean;
@@ -46,7 +51,9 @@ export interface UiStoreState {
   launchTrain: (intent: Omit<TrainLaunchIntent, 'nonce'>) => void;
   launchQuestStage: (stage: DailyQuestStage) => void;
   hasNextDailyQuestInTrack: (track: Track, afterQuestId?: string) => boolean;
+  getNextDailyQuest: (track: Track, afterQuestId?: string) => NextDailyQuestTarget | null;
   launchNextDailyQuest: (track: Track, afterQuestId?: string) => boolean;
+  returnToDashboardFromQuest: (completedTrack?: Track) => void;
   openTrainFromNav: () => void;
   toast: (message: string, tone?: ToastItem['tone']) => void;
   dismissToast: (id: number) => void;
@@ -111,7 +118,28 @@ function findNextUnfinishedStageInTrack(
       if (after) return after;
     }
   }
-  return stages.find((s) => !isDone(s));
+  return stages.find((s) => !isDone(s) && s.id !== afterQuestId);
+}
+
+function findNextDailyQuestAcrossTracks(
+  currentTrack: Track,
+  todayStr: string,
+  afterQuestId?: string
+): NextDailyQuestTarget | null {
+  const sameTrackNext = findNextUnfinishedStageInTrack(currentTrack, todayStr, afterQuestId);
+  if (sameTrackNext) {
+    return { stage: sameTrackNext, isCrossTrack: false };
+  }
+
+  const { settings } = useSyncStore.getState();
+  const otherTracks = getDailyQuestCycleOrder(settings.primaryTrack, currentTrack);
+  for (const nextTrack of otherTracks) {
+    const stage = findNextUnfinishedStageInTrack(nextTrack, todayStr);
+    if (stage) {
+      return { stage, isCrossTrack: true };
+    }
+  }
+  return null;
 }
 
 export const useUiStore = create<UiStoreState>((set, get) => ({
@@ -171,30 +199,50 @@ export const useUiStore = create<UiStoreState>((set, get) => ({
     return Boolean(findNextUnfinishedStageInTrack(track, todayStr, afterQuestId));
   },
 
+  getNextDailyQuest: (track, afterQuestId) => {
+    const todayStr = formatLocalDate(new Date());
+    return findNextDailyQuestAcrossTracks(track, todayStr, afterQuestId);
+  },
+
   launchNextDailyQuest: (track, afterQuestId) => {
     const todayStr = formatLocalDate(new Date());
-    const candidate = findNextUnfinishedStageInTrack(track, todayStr, afterQuestId);
+    const target = findNextDailyQuestAcrossTracks(track, todayStr, afterQuestId);
 
-    if (candidate) {
-      get().launchQuestStage(candidate);
+    if (target) {
+      if (target.isCrossTrack) {
+        get().toast(
+          `🎉 今日【${TRACK_LABELS[track]}】全部通关！继续【${TRACK_LABELS[target.stage.track]}】第 ${target.stage.order} 关`,
+          'success'
+        );
+      }
+      get().launchQuestStage(target.stage);
       return true;
     }
 
-    // Current track is 100% done today -> return cleanly to dashboard without pushing into another track
+    // All 3 tracks are 100% done today -> return cleanly to dashboard
+    set({ selectedQuestTrack: null });
     get().setActiveTab('dashboard');
-    get().toast(
-      `🎉 今日【${TRACK_LABELS[track]}】闯关已全部通关！可在路线页手动切换其他体系`,
-      'success'
-    );
+    get().toast('🎉 今日中文、英文、双语闯关已全部通关！', 'success');
     return false;
+  },
+
+  returnToDashboardFromQuest: (completedTrack) => {
+    if (completedTrack) {
+      const todayStr = formatLocalDate(new Date());
+      const hasRemainingInTrack = Boolean(findNextUnfinishedStageInTrack(completedTrack, todayStr));
+      if (!hasRemainingInTrack) {
+        // Clear manual lock so Dashboard automatically switches to the next unfinished track
+        set({ selectedQuestTrack: null });
+      }
+    }
+    get().setActiveTab('dashboard');
   },
 
   openTrainFromNav: () => {
     if (get().activeTab === 'train') return;
 
     const todayStr = formatLocalDate(new Date());
-    const { pegs } = usePegStore.getState();
-    const { cards, dailyQuests, pegResetAt, progressResetAt } = useProgressStore.getState();
+    const { dailyQuests, progressResetAt } = useProgressStore.getState();
     const { settings } = useSyncStore.getState();
 
     let activeTrack = get().selectedQuestTrack;
@@ -215,21 +263,12 @@ export const useUiStore = create<UiStoreState>((set, get) => ({
           progressResetAt
         ),
       };
-      const startedByTrack: Record<Track, boolean> = {
-        zh: hasTrackLearnedAnyPeg({ pegs, cards, track: 'zh', pegResetAt, progressResetAt }),
-        en: hasTrackLearnedAnyPeg({ pegs, cards, track: 'en', pegResetAt, progressResetAt }),
-        both: hasTrackLearnedAnyPeg({ pegs, cards, track: 'both', pegResetAt, progressResetAt }),
-      };
-      activeTrack = resolveDefaultDailyQuestTrack(
-        settings.primaryTrack,
-        completedByTrack,
-        startedByTrack
-      );
+      activeTrack = resolveDefaultDailyQuestTrack(settings.primaryTrack, completedByTrack);
     }
 
-    const nextStage = findNextUnfinishedStageInTrack(activeTrack, todayStr);
-    if (nextStage) {
-      get().launchQuestStage(nextStage);
+    const nextTarget = findNextDailyQuestAcrossTracks(activeTrack, todayStr);
+    if (nextTarget) {
+      get().launchQuestStage(nextTarget.stage);
       return;
     }
 

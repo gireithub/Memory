@@ -17,13 +17,6 @@ export interface MajorRule {
 
 export const MAJOR_SYSTEM_RULES: readonly MajorRule[] = [
   {
-    digit: '0',
-    sounds: ['s', 'z'],
-    display: 's · z',
-    extraNote: '另含：发 [s] 的 c（如 city）',
-    tip: 'zero 首字母 z，搭档清音 s',
-  },
-  {
     digit: '1',
     sounds: ['t', 'd'],
     display: 't · d',
@@ -79,28 +72,64 @@ export const MAJOR_SYSTEM_RULES: readonly MajorRule[] = [
     display: 'p · b',
     tip: '9 左右翻像 p，上下翻像 b',
   },
+  {
+    digit: '0',
+    sounds: ['s', 'z'],
+    display: 's · z',
+    extraNote: '另含：发 [s] 的 c（如 city）',
+    tip: 'zero 首字母 z，搭档清音 s',
+  },
 ] as const;
 
+const MAJOR_RULE_BY_DIGIT: Readonly<Record<string, MajorRule>> = Object.fromEntries(
+  MAJOR_SYSTEM_RULES.map((rule) => [rule.digit, rule])
+);
+
 export const PEG_GROUPS: readonly { id: string; label: string; shortLabel: string; description: string }[] = [
-  { id: '0-9', label: '单位数 0～9', shortLabel: '0–9', description: '中文象形 + 单辅音 Major System' },
-  { id: '00-09', label: '00～09 组', shortLabel: '00–09', description: '中文零/灵前缀 + 英文 s/z 开头' },
-  { id: '10-19', label: '10～19 组', shortLabel: '10–19', description: '英文 t/d 开头' },
-  { id: '20-29', label: '20～29 组', shortLabel: '20–29', description: '英文 n 开头' },
-  { id: '30-39', label: '30～39 组', shortLabel: '30–39', description: '英文 m 开头' },
-  { id: '40-49', label: '40～49 组', shortLabel: '40–49', description: '英文 r 开头' },
-  { id: '50-59', label: '50～59 组', shortLabel: '50–59', description: '英文 l 开头' },
-  { id: '60-69', label: '60～69 组', shortLabel: '60–69', description: '英文 j/sh/ch 开头' },
-  { id: '70-79', label: '70～79 组', shortLabel: '70–79', description: '英文 k/g 开头' },
-  { id: '80-89', label: '80～89 组', shortLabel: '80–89', description: '英文 f/v 开头' },
-  { id: '90-99', label: '90～99 组', shortLabel: '90–99', description: '英文 p/b 开头' },
+  { id: '1-0', label: '单位数 1～9, 0', shortLabel: '1–0', description: '中文象形 + 单辅音 Major System' },
+  { id: '01-10', label: '01～10 组', shortLabel: '01–10', description: '两位数第 1 组（01～10）' },
+  { id: '11-20', label: '11～20 组', shortLabel: '11–20', description: '两位数第 2 组（11～20）' },
+  { id: '21-30', label: '21～30 组', shortLabel: '21–30', description: '两位数第 3 组（21～30）' },
+  { id: '31-40', label: '31～40 组', shortLabel: '31–40', description: '两位数第 4 组（31～40）' },
+  { id: '41-50', label: '41～50 组', shortLabel: '41–50', description: '两位数第 5 组（41～50）' },
+  { id: '51-60', label: '51～60 组', shortLabel: '51–60', description: '两位数第 6 组（51～60）' },
+  { id: '61-70', label: '61～70 组', shortLabel: '61–70', description: '两位数第 7 组（61～70）' },
+  { id: '71-80', label: '71～80 组', shortLabel: '71–80', description: '两位数第 8 组（71～80）' },
+  { id: '81-90', label: '81～90 组', shortLabel: '81–90', description: '两位数第 9 组（81～90）' },
+  { id: '91-00', label: '91～99, 00 组', shortLabel: '91–00', description: '两位数第 10 组（91～99, 00）' },
 ] as const;
 
 const PEG_LINE_REGEX = /^-\s+(\d{1,2})--(.+?)--([A-Za-z][A-Za-z0-9 -]*?)\s+\(([^,]+),\/([^/]+)\/,([a-z-]+)\)\s*$/;
 
+/**
+ * Canonical peg sort order across the entire app:
+ * - Single digits: 1..9 -> 1..9, 0 -> 10
+ * - Two digits:    01..99 -> 101..199, 00 -> 200
+ */
+export function getPegSortOrder(num: string): number {
+  if (num.length === 1) {
+    return num === '0' ? 10 : Number(num);
+  }
+  if (num.length === 2) {
+    return num === '00' ? 200 : 100 + Number(num);
+  }
+  return 1000 + Number(num);
+}
+
+export function comparePegNum(a: string, b: string): number {
+  const diff = getPegSortOrder(a) - getPegSortOrder(b);
+  return diff !== 0 ? diff : a.localeCompare(b);
+}
+
 export function getPegGroup(num: string): string {
-  if (num.length === 1) return '0-9';
-  const tens = num[0];
-  return `${tens}0-${tens}9`;
+  if (num.length === 1) return '1-0';
+  const val = num === '00' ? 100 : Number(num);
+  if (!Number.isFinite(val) || val < 1 || val > 100) return '91-00';
+  const blockIdx = Math.floor((val - 1) / 10);
+  if (blockIdx === 9) return '91-00';
+  const start = String(blockIdx * 10 + 1).padStart(2, '0');
+  const end = String((blockIdx + 1) * 10).padStart(2, '0');
+  return `${start}-${end}`;
 }
 
 export function parsePegLine(line: string): PegItem | null {
@@ -142,6 +171,7 @@ export function parsePegsMarkdown(markdown: string): PegItem[] {
       pegs.push(item);
     }
   }
+  pegs.sort((a, b) => comparePegNum(a.num, b.num));
   return pegs;
 }
 
@@ -363,7 +393,7 @@ export function absorbOverridesIntoMarkdown(params: {
       absorbedNums.push(num);
     }
   }
-  absorbedNums.sort((a, b) => a.length - b.length || a.localeCompare(b));
+  absorbedNums.sort(comparePegNum);
 
   return {
     markdown: nextMarkdown,
@@ -428,7 +458,7 @@ export function reconcileDiskMarkdownWithOverrides(params: {
       clearedOverrideNums.push(num);
     }
   }
-  clearedOverrideNums.sort((a, b) => a.length - b.length || a.localeCompare(b));
+  clearedOverrideNums.sort(comparePegNum);
 
   const nextEffective = mergePegsWithOverrides(diskBase, nextOverrides);
   const effectiveTrackChanges =
@@ -557,14 +587,14 @@ export function validateMajorCode(num: string, enCode: string): MajorValidationR
         digit,
         sound: parts[i] ?? '?',
         valid: false,
-        expected: MAJOR_SYSTEM_RULES[Number(digit)]?.sounds ?? [],
+        expected: MAJOR_RULE_BY_DIGIT[digit]?.sounds ?? [],
       })),
       message: `数字 ${num} 需要恰好 ${digits.length} 个辅音编码（当前为 ${parts.length} 个）`,
     };
   }
 
   const pairs = digits.map((digit, i) => {
-    const rule = MAJOR_SYSTEM_RULES[Number(digit)];
+    const rule = MAJOR_RULE_BY_DIGIT[digit];
     const expected = rule ? rule.sounds : [];
     const sound = parts[i];
     return {

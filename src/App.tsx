@@ -279,7 +279,7 @@ const AppShell: React.FC = () => {
                   <ArrowLeft className="w-4 h-4" /> 返回导入私有词库
                 </button>
                 <span className="text-xs text-slate-500 dark:text-slate-400">
-                  0～9 Major System 辅音规则热身
+                  1～9, 0 Major System 辅音规则热身
                 </span>
               </div>
               <ErrorBoundary scope="规则热身">

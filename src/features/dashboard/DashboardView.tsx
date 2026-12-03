@@ -7,12 +7,13 @@ import {
   type CurriculumDay,
 } from '../../core/curriculum';
 import {
-  generateDailyQuests,
+  generateDailyQuestPlan,
+  getDailyQuestCycleOrder,
   getValidDailyQuestCompletion,
-  hasTrackLearnedAnyPeg,
   isDailyQuestTrackAllDone,
   resolveDefaultDailyQuestTrack,
   type DailyQuestStage,
+  type DailyQuestTrackPlan,
 } from '../../core/dailyQuests';
 import { computeMedian, computePegMastery } from '../../core/fsrsEngine';
 import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
@@ -56,10 +57,10 @@ export const DashboardView: React.FC = () => {
   const planDay = getCurrentPlanDay(settings.planStartDate);
   const todayPlan = planDays[planDay - 1] ?? planDays[0];
 
-  // Generate today's complete 10-question-per-stage quest list for all 3 tracks (O(1) via cardLogIndex)
-  const stagesByTrack = useMemo<Record<Track, DailyQuestStage[]>>(() => {
+  // Generate today's complete 10-question-per-stage quest plan for all 3 tracks (O(1) via cardLogIndex)
+  const planByTrack = useMemo<Record<Track, DailyQuestTrackPlan>>(() => {
     const build = (track: Track) =>
-      generateDailyQuests({
+      generateDailyQuestPlan({
         date: todayStr,
         track,
         pegs,
@@ -90,36 +91,51 @@ export const DashboardView: React.FC = () => {
 
   const trackAllDone = useMemo<Record<Track, boolean>>(
     () => ({
-      zh: isDailyQuestTrackAllDone(stagesByTrack.zh, dailyQuests, todayStr, 'zh', progressResetAt),
-      en: isDailyQuestTrackAllDone(stagesByTrack.en, dailyQuests, todayStr, 'en', progressResetAt),
+      zh: isDailyQuestTrackAllDone(
+        planByTrack.zh.stages,
+        dailyQuests,
+        todayStr,
+        'zh',
+        progressResetAt
+      ),
+      en: isDailyQuestTrackAllDone(
+        planByTrack.en.stages,
+        dailyQuests,
+        todayStr,
+        'en',
+        progressResetAt
+      ),
       both: isDailyQuestTrackAllDone(
-        stagesByTrack.both,
+        planByTrack.both.stages,
         dailyQuests,
         todayStr,
         'both',
         progressResetAt
       ),
     }),
-    [dailyQuests, progressResetAt, stagesByTrack, todayStr]
-  );
-
-  const startedByTrack = useMemo<Record<Track, boolean>>(
-    () => ({
-      zh: hasTrackLearnedAnyPeg({ pegs, cards, track: 'zh', pegResetAt, progressResetAt }),
-      en: hasTrackLearnedAnyPeg({ pegs, cards, track: 'en', pegResetAt, progressResetAt }),
-      both: hasTrackLearnedAnyPeg({ pegs, cards, track: 'both', pegResetAt, progressResetAt }),
-    }),
-    [cards, pegResetAt, pegs, progressResetAt]
+    [dailyQuests, planByTrack, progressResetAt, todayStr]
   );
 
   const recommendedQuestTrack = useMemo(
-    () => resolveDefaultDailyQuestTrack(settings.primaryTrack, trackAllDone, startedByTrack),
-    [settings.primaryTrack, startedByTrack, trackAllDone]
+    () => resolveDefaultDailyQuestTrack(settings.primaryTrack, trackAllDone),
+    [settings.primaryTrack, trackAllDone]
   );
 
   const questTrack: Track = selectedQuestTrack ?? recommendedQuestTrack;
   const inspectTrack: Track = manualInspectTrack ?? questTrack;
-  const todayStages = stagesByTrack[questTrack];
+  const activeTrackPlan = planByTrack[questTrack];
+  const todayStages = activeTrackPlan.stages;
+
+  const nextCrossTrackStage = useMemo<DailyQuestStage | null>(() => {
+    const otherTracks = getDailyQuestCycleOrder(settings.primaryTrack, questTrack);
+    for (const nextTrack of otherTracks) {
+      const candidate = planByTrack[nextTrack].stages.find(
+        (s) => !getValidDailyQuestCompletion(dailyQuests, todayStr, nextTrack, s.id, progressResetAt)
+      );
+      if (candidate) return candidate;
+    }
+    return null;
+  }, [dailyQuests, planByTrack, progressResetAt, questTrack, settings.primaryTrack, todayStr]);
 
   // Learned / unseen counts for the active questTrack using O(1) logIndex lookup
   const questTrackProgress = useMemo(() => {
@@ -364,6 +380,8 @@ export const DashboardView: React.FC = () => {
         onQuestTrackChange={handleQuestTrackChange}
         questSummary={questSummary}
         questTrackProgress={questTrackProgress}
+        newPlanSummary={activeTrackPlan.summary}
+        nextCrossTrackStage={nextCrossTrackStage}
         showRoadmap={showRoadmap}
         onToggleRoadmap={() => setShowRoadmap((v) => !v)}
         onLaunchQuestStage={launchQuestStage}
@@ -384,6 +402,7 @@ export const DashboardView: React.FC = () => {
         dailyQuests={dailyQuests}
         progressResetAt={progressResetAt}
         nextStageId={questSummary.nextStage?.id ?? null}
+        learnedCount={activeTrackPlan.summary.learnedCount}
         onLaunchStage={launchQuestStage}
       />
 

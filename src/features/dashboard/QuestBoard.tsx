@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Hash,
+  Sparkles,
   Zap,
 } from 'lucide-react';
 import { QuestStars } from '../../components/QuestStageChrome';
@@ -56,6 +57,7 @@ export interface QuestBoardProps {
   dailyQuests: Record<string, DailyQuestCompletion>;
   progressResetAt: number;
   nextStageId: string | null;
+  learnedCount?: number;
   onLaunchStage: (stage: DailyQuestStage) => void;
 }
 
@@ -66,6 +68,7 @@ export const QuestBoard: React.FC<QuestBoardProps> = ({
   dailyQuests,
   progressResetAt,
   nextStageId,
+  learnedCount,
   onLaunchStage,
 }) => {
   // Manual expand/collapse overrides keyed by `${questTrack}:${cat.id}:${isAllDone}`
@@ -231,6 +234,15 @@ export const QuestBoard: React.FC<QuestBoardProps> = ({
           </section>
         );
       })}
+
+      {learnedCount === 0 && (
+        <div className="rounded-2xl bg-slate-50/90 dark:bg-[#111827]/80 border border-dashed border-slate-200/90 dark:border-slate-800 px-4 py-3 flex items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400">
+          <Sparkles className="w-4 h-4 text-indigo-500 shrink-0" />
+          <span>
+            完成今日新学后，将自动解锁反向巩固、反射竞速与数字串实战（仅抽已学桩，绝不混入未学数字）
+          </span>
+        </div>
+      )}
     </div>
   );
 };

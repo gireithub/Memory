@@ -40,9 +40,10 @@ export const DigitPracticeView: React.FC = () => {
   const settings = useSyncStore((s) => s.settings);
 
   const trainIntent = useUiStore((s) => s.trainIntent);
-  const hasNextDailyQuestInTrack = useUiStore((s) => s.hasNextDailyQuestInTrack);
+  const getNextDailyQuest = useUiStore((s) => s.getNextDailyQuest);
   const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const returnToDashboardFromQuest = useUiStore((s) => s.returnToDashboardFromQuest);
   const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
   const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
 
@@ -304,7 +305,7 @@ export const DigitPracticeView: React.FC = () => {
             长数字串实战（拆桩编故事）
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            每 2 位数字自动拆成 1 个桩（奇数长度末位落到 0～9 单位数桩），在脑内把相邻画面串成夸张故事再盲测回忆。
+            每 2 位数字自动拆成 1 个桩（奇数长度末位落到 1～9, 0 单位数桩），在脑内把相邻画面串成夸张故事再盲测回忆。
           </p>
         </div>
 
@@ -752,9 +753,9 @@ export const DigitPracticeView: React.FC = () => {
           stage={activeQuest}
           completion={questResult}
           mistakeCount={missedChunks.length}
-          hasNextStage={hasNextDailyQuestInTrack(activeQuest.track, activeQuest.id)}
+          nextQuestTarget={getNextDailyQuest(activeQuest.track, activeQuest.id)}
           onNextStage={() => launchNextDailyQuest(activeQuest.track, activeQuest.id)}
-          onBackToHub={() => setActiveTab('dashboard')}
+          onBackToHub={() => returnToDashboardFromQuest(activeQuest.track)}
           onReplayStage={() => startQuestPractice(activeQuest)}
         />
       )}

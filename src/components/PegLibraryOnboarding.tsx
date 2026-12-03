@@ -114,7 +114,7 @@ export const PegLibraryOnboarding: React.FC<PegLibraryOnboardingProps> = ({ onOp
             className="touch-btn w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50/70 dark:hover:bg-indigo-950/40 transition-colors cursor-pointer"
           >
             <Flame className="w-4 h-4" />
-            <span>暂不导入，先练 0～9 Major System 辅音规则热身</span>
+            <span>暂不导入，先练 1～9, 0 Major System 辅音规则热身</span>
           </button>
         </div>
       </div>
