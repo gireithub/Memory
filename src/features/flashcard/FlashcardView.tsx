@@ -33,6 +33,7 @@ import {
   previewIntervals,
   suggestRatingByResponseMs,
 } from '../../core/fsrsEngine';
+import { formatPegSequenceIndex } from '../../core/pegParser';
 import { shuffleArray } from '../../core/shuffle';
 import { speakEnglishWord } from '../../core/tts';
 import { useCardTapZones } from '../../hooks/useCardTapZones';
@@ -940,7 +941,7 @@ export const FlashcardView: React.FC = () => {
                     </span>
                   )}
                   <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
-                    {index + 1}/{queue.length}
+                    {formatPegSequenceIndex(index, queue.length)}/{queue.length}
                   </span>
                   {settings.showTimerDuringCard && (
                     <LiveElapsedTimer
@@ -977,7 +978,7 @@ export const FlashcardView: React.FC = () => {
                       </span>
                     )}
                     <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
-                      {index + 1}/{queue.length}
+                      {formatPegSequenceIndex(index, queue.length)}/{queue.length}
                     </span>
                     {settings.showTimerDuringCard && (
                       <LiveElapsedTimer

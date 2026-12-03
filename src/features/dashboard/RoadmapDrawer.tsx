@@ -1,6 +1,7 @@
 import React from 'react';
 import { ArrowRight } from 'lucide-react';
 import { PLAN_21_DAYS, type CurriculumDay } from '../../core/curriculum';
+import { formatPegSequenceNum } from '../../core/pegParser';
 
 export interface RoadmapDrawerProps {
   planDay: number;
@@ -42,7 +43,7 @@ export const RoadmapDrawer: React.FC<RoadmapDrawerProps> = ({
                       : 'bg-slate-100 text-slate-600 dark:bg-[#1e293b] dark:text-slate-400'
                 }`}
               >
-                D{item.day}
+                D{formatPegSequenceNum(item.day, planDays.length)}
               </span>
               <div className="min-w-0">
                 <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">

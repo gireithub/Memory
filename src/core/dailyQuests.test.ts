@@ -870,4 +870,63 @@ describe('dailyQuests generator', () => {
     expect(confusionStage?.preserveOrder).toBe(true);
     expect((confusionStage?.targetNums ?? []).length).toBeGreaterThanOrEqual(6);
   });
+
+  it('assigns peg-group orderLabel on daily quest stages (1..9,0 when <=10; 01.. when >10)', () => {
+    const pegs = makeSynthetic110Pegs();
+    const settings = createDefaultSettings();
+    const now = new Date('2026-12-15T10:00:00').getTime();
+
+    // Small stage count (<= 10) uses single-digit labels
+    const smallStages = generateDailyQuests({
+      date: '2026-12-15',
+      track: 'zh',
+      pegs,
+      cards: {},
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+    expect(smallStages.length).toBeLessThanOrEqual(10);
+    expect(smallStages[0].orderLabel).toBe('1');
+    expect(smallStages[0].totalStages).toBe(smallStages.length);
+
+    // Many due cards producing > 10 stages switches stage orderLabel to two-digit group (01..N)
+    const manyDueCards: Record<CardKey, StoredCardState> = {};
+    for (const p of pegs) {
+      const cardKey = makeCardKey(p.num, 'en', 'forward');
+      const card = createEmptyCard(new Date(now - 5 * 86_400_000));
+      card.due = new Date(now - 3600_000);
+      card.stability = 3;
+      card.last_review = new Date(now - 5 * 86_400_000);
+      manyDueCards[cardKey] = {
+        cardKey,
+        num: p.num,
+        track: 'en',
+        direction: 'forward',
+        card,
+        reps: 2,
+        lapses: 0,
+        recentMs: [1200],
+        firstReviewedAt: now - 10 * 86_400_000,
+        lastReviewedAt: now - 5 * 86_400_000,
+      };
+    }
+
+    const largeStages = generateDailyQuests({
+      date: '2026-12-15',
+      track: 'en',
+      pegs,
+      cards: manyDueCards,
+      reviewLogs: [],
+      settings,
+      dailyQuests: {},
+      now,
+    });
+    expect(largeStages.length).toBeGreaterThan(10);
+    expect(largeStages[0].orderLabel).toBe('01');
+    expect(largeStages[8].orderLabel).toBe('09');
+    expect(largeStages[9].orderLabel).toBe('10');
+    expect(largeStages[10].orderLabel).toBe('11');
+  });
 });

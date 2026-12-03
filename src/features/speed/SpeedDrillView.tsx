@@ -10,7 +10,7 @@ import {
 import type { DailyQuestStage } from '../../core/dailyQuests';
 import { insertRetryWithSpacing } from '../../core/cognitiveScheduler';
 import { computeMedian, computePegMastery } from '../../core/fsrsEngine';
-import { PEG_GROUPS } from '../../core/pegParser';
+import { formatPegSequenceIndex, PEG_GROUPS } from '../../core/pegParser';
 import { shuffleArray } from '../../core/shuffle';
 import { speakEnglishWord } from '../../core/tts';
 import { useCardTapZones } from '../../hooks/useCardTapZones';
@@ -777,7 +777,7 @@ export const SpeedDrillView: React.FC = () => {
               </span>
             )}
             <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
-              {idx + 1}/{deck.length}
+              {formatPegSequenceIndex(idx, deck.length)}/{deck.length}
             </span>
             <LiveElapsedTimer
               key={`${idx}-${current?.num ?? ''}`}

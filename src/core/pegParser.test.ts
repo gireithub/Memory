@@ -7,6 +7,8 @@ import {
   detectChangedMarkdownPegNums,
   detectChangedPegTracks,
   formatPegNumList,
+  formatPegSequenceIndex,
+  formatPegSequenceNum,
   getPegGroup,
   highlightMajorWord,
   mergePegsWithOverrides,
@@ -293,6 +295,56 @@ describe('pegParser (synthetic fixtures for CI without private pegs file)', () =
     expect(formatPegNumList(['01', '02', '03', '04', '05', '06', '07'])).toBe(
       '01、02、03、04、05、06 等 7 个'
     );
+  });
+
+  it('formats peg sequence numbers using 1..9,0 for <=10, 01..99,00 for 11..100, and natural numbers for >100', () => {
+    // <= 10 uses single-digit peg group (1..9, 0)
+    expect(Array.from({ length: 6 }, (_, i) => formatPegSequenceIndex(i, 6))).toEqual([
+      '1',
+      '2',
+      '3',
+      '4',
+      '5',
+      '6',
+    ]);
+    expect(Array.from({ length: 10 }, (_, i) => formatPegSequenceIndex(i, 10))).toEqual([
+      '1',
+      '2',
+      '3',
+      '4',
+      '5',
+      '6',
+      '7',
+      '8',
+      '9',
+      '0',
+    ]);
+
+    // 11..100 uses two-digit peg group (01..99, 00)
+    expect(Array.from({ length: 11 }, (_, i) => formatPegSequenceIndex(i, 11))).toEqual([
+      '01',
+      '02',
+      '03',
+      '04',
+      '05',
+      '06',
+      '07',
+      '08',
+      '09',
+      '10',
+      '11',
+    ]);
+    expect(formatPegSequenceNum(1, 21)).toBe('01');
+    expect(formatPegSequenceNum(21, 21)).toBe('21');
+    expect(formatPegSequenceNum(1, 100)).toBe('01');
+    expect(formatPegSequenceNum(99, 100)).toBe('99');
+    expect(formatPegSequenceNum(100, 100)).toBe('00');
+
+    // > 100 falls back to plain natural numbers (1..N)
+    expect(formatPegSequenceNum(1, 101)).toBe('1');
+    expect(formatPegSequenceNum(10, 110)).toBe('10');
+    expect(formatPegSequenceNum(100, 110)).toBe('100');
+    expect(formatPegSequenceNum(110, 110)).toBe('110');
   });
 });
 

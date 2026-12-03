@@ -10,6 +10,7 @@ import { TrackSegmentedControl } from '../../components/TrackDirectionBar';
 import type { DailyQuestStage } from '../../core/dailyQuests';
 import { chunkDigitsToPegs, generateRandomDigits, PI_DIGITS_100 } from '../../core/digitChunker';
 import { getPegResetTimestamp, makeCardKey } from '../../core/fsrsEngine';
+import { formatPegSequenceIndex } from '../../core/pegParser';
 import { speakEnglishWord } from '../../core/tts';
 import { useCardTapZones } from '../../hooks/useCardTapZones';
 import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
@@ -92,6 +93,22 @@ export const DigitPracticeView: React.FC = () => {
   const chunks = useMemo(
     () => chunkDigitsToPegs(digits, pegMap, chunkSize),
     [chunkSize, digits, pegMap]
+  );
+
+  const getSlotAnchorTooltip = useCallback(
+    (slotNum: string): string | undefined => {
+      if (chunks.length > 100) return undefined;
+      const anchorPeg = pegMap.get(slotNum);
+      if (!anchorPeg) return undefined;
+      if (track === 'en') {
+        return `定位桩 ${slotNum}：${anchorPeg.enWord} (${anchorPeg.enMeaning})`;
+      }
+      if (track === 'both') {
+        return `定位桩 ${slotNum}：${anchorPeg.zhWord} / ${anchorPeg.enWord} (${anchorPeg.enMeaning})`;
+      }
+      return `定位桩 ${slotNum}：${anchorPeg.zhWord}`;
+    },
+    [chunks.length, pegMap, track]
   );
 
   useEffect(() => {
@@ -447,52 +464,58 @@ export const DigitPracticeView: React.FC = () => {
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
-          {chunks.map((c) => (
-            <div
-              key={c.index}
-              className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 space-y-1.5"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
-                  #{c.index + 1}
-                </span>
-                <span className="font-mono text-2xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums">
-                  {c.num}
-                </span>
-              </div>
-              {showPegHints && c.peg && (
-                <div className="text-xs font-medium min-h-[1.25rem]">
-                  {track === 'zh' ? (
-                    <span className="text-slate-800 dark:text-slate-100 font-semibold">
-                      {c.peg.zhWord}
-                    </span>
-                  ) : track === 'en' ? (
-                    <span className="text-indigo-700 dark:text-indigo-300 font-semibold">
-                      {c.peg.enWord} ({c.peg.enMeaning})
-                    </span>
-                  ) : (
-                    <div className="flex flex-wrap gap-1">
-                      <span className="px-1.5 py-0.5 rounded-md bg-amber-50/80 text-amber-800 border border-amber-200/70 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70 font-semibold">
+          {chunks.map((c) => {
+            const slotLabel = formatPegSequenceIndex(c.index, chunks.length);
+            return (
+              <div
+                key={c.index}
+                className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 space-y-1.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span
+                    title={getSlotAnchorTooltip(slotLabel)}
+                    className="font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums"
+                  >
+                    #{slotLabel}
+                  </span>
+                  <span className="font-mono text-2xl font-extrabold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                    {c.num}
+                  </span>
+                </div>
+                {showPegHints && c.peg && (
+                  <div className="text-xs font-medium min-h-[1.25rem]">
+                    {track === 'zh' ? (
+                      <span className="text-slate-800 dark:text-slate-100 font-semibold">
                         {c.peg.zhWord}
                       </span>
-                      <span className="px-1.5 py-0.5 rounded-md bg-indigo-50/80 text-indigo-700 border border-indigo-200/70 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800/70 font-semibold">
-                        {c.peg.enWord}
+                    ) : track === 'en' ? (
+                      <span className="text-indigo-700 dark:text-indigo-300 font-semibold">
+                        {c.peg.enWord} ({c.peg.enMeaning})
                       </span>
-                    </div>
-                  )}
-                </div>
-              )}
-              <input
-                type="text"
-                value={storyNotes[c.index] ?? ''}
-                onChange={(e) =>
-                  setStoryNotes((prev) => ({ ...prev, [c.index]: e.target.value }))
-                }
-                placeholder="可选：动作/连接词"
-                className="w-full rounded-lg border border-slate-200/70 dark:border-slate-800 bg-slate-50 dark:bg-[#0b1120] px-2 py-1 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-              />
-            </div>
-          ))}
+                    ) : (
+                      <div className="flex flex-wrap gap-1">
+                        <span className="px-1.5 py-0.5 rounded-md bg-amber-50/80 text-amber-800 border border-amber-200/70 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70 font-semibold">
+                          {c.peg.zhWord}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded-md bg-indigo-50/80 text-indigo-700 border border-indigo-200/70 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800/70 font-semibold">
+                          {c.peg.enWord}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+                <input
+                  type="text"
+                  value={storyNotes[c.index] ?? ''}
+                  onChange={(e) =>
+                    setStoryNotes((prev) => ({ ...prev, [c.index]: e.target.value }))
+                  }
+                  placeholder="可选：动作/连接词"
+                  className="w-full rounded-lg border border-slate-200/70 dark:border-slate-800 bg-slate-50 dark:bg-[#0b1120] px-2 py-1 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+              </div>
+            );
+          })}
         </div>
 
         <div className="flex gap-2 pb-[calc(0.5rem+env(safe-area-inset-bottom,0px))] md:pb-0">
@@ -533,7 +556,7 @@ export const DigitPracticeView: React.FC = () => {
             )}
             <div className="shrink-0 flex items-center gap-2">
               <span className="font-semibold text-slate-700 dark:text-slate-200">
-                {recallIdx + 1}/{chunks.length}
+                {formatPegSequenceIndex(recallIdx, chunks.length)}/{chunks.length}
               </span>
               <span>记忆 {memorizeElapsedSec}s</span>
             </div>
@@ -631,7 +654,14 @@ export const DigitPracticeView: React.FC = () => {
               {/* Upper prompt & digit slot (identical vertical position before & after reveal) */}
               <div className="w-full pt-3 sm:pt-6 pb-2 shrink-0 flex flex-col items-center">
                 <p className="text-xs text-slate-400 dark:text-slate-500 mb-2 tabular-nums">
-                  沿着你的故事画面，第 #{current.index + 1} 个桩是什么数字？
+                  沿着你的故事画面，第{' '}
+                  <span
+                    title={getSlotAnchorTooltip(formatPegSequenceIndex(current.index, chunks.length))}
+                    className="font-mono"
+                  >
+                    #{formatPegSequenceIndex(current.index, chunks.length)}
+                  </span>{' '}
+                  个桩是什么数字？
                 </p>
                 {storyNotes[current.index] && (
                   <span className="mb-3 px-3 py-1 rounded-lg border border-indigo-200/80 dark:border-indigo-800/70 text-xs bg-indigo-50/70 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300">
@@ -774,27 +804,32 @@ export const DigitPracticeView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap justify-center gap-1.5 tabular-nums">
-          {chunks.map((c, i) => (
-            <div
-              key={c.index}
-              className={`px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold border ${
-                recallMarks[i]
-                  ? 'bg-emerald-500/10 text-emerald-700 border-emerald-500/25 dark:text-emerald-300'
-                  : 'bg-rose-500/10 text-rose-700 border-rose-500/25 dark:text-rose-300'
-              }`}
-            >
-              {c.num}
-              {c.peg && (
-                <span className="ml-1 font-sans font-normal opacity-80">
-                  {track === 'en'
-                    ? c.peg.enWord
-                    : track === 'both'
-                      ? `${c.peg.zhWord}/${c.peg.enWord}`
-                      : c.peg.zhWord}
-                </span>
-              )}
-            </div>
-          ))}
+          {chunks.map((c, i) => {
+            const slotLabel = formatPegSequenceIndex(c.index, chunks.length);
+            return (
+              <div
+                key={c.index}
+                title={getSlotAnchorTooltip(slotLabel)}
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold border ${
+                  recallMarks[i]
+                    ? 'bg-emerald-500/10 text-emerald-700 border-emerald-500/25 dark:text-emerald-300'
+                    : 'bg-rose-500/10 text-rose-700 border-rose-500/25 dark:text-rose-300'
+                }`}
+              >
+                <span className="mr-1 text-[10px] font-normal opacity-60">#{slotLabel}</span>
+                {c.num}
+                {c.peg && (
+                  <span className="ml-1 font-sans font-normal opacity-80">
+                    {track === 'en'
+                      ? c.peg.enWord
+                      : track === 'both'
+                        ? `${c.peg.zhWord}/${c.peg.enWord}`
+                        : c.peg.zhWord}
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         <div className="flex flex-wrap justify-center gap-2 pt-2">

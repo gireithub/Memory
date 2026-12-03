@@ -16,7 +16,7 @@ import {
   normalizeFsrsCard,
   type CardLogIndex,
 } from './fsrsEngine';
-import { comparePegNum } from './pegParser';
+import { comparePegNum, formatPegSequenceIndex, formatPegSequenceNum } from './pegParser';
 import type {
   CardKey,
   DailyQuestCompletion,
@@ -35,6 +35,8 @@ export type WarmupSubMode = 'digit-to-sound' | 'sound-to-digit' | 'pair-decode';
 export interface DailyQuestStage {
   id: string;
   order: number;
+  totalStages: number;
+  orderLabel: string;
   category: DrillMode;
   categoryLabel: string;
   title: string;
@@ -415,7 +417,7 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
     );
   }
 
-  const stages: Omit<DailyQuestStage, 'order'>[] = [];
+  const stages: Omit<DailyQuestStage, 'order' | 'totalStages' | 'orderLabel'>[] = [];
 
   // =========================================================================
   // Major 规则热身（仅 Major System 体系：已学 <30 桩保留 3 关；≥30 桩收敛为 1 关开机热身）
@@ -615,7 +617,8 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
       const chunkNums = chunk.map((p) => p.num);
       const rangeLabel = formatNewRangeLabel(chunkNums);
       const isBacklog = combinedDuePlan.isBacklogActive;
-      const indexSuffix = totalNewStages > 1 ? ` ${stageIdx}` : '';
+      const indexSuffix =
+        totalNewStages > 1 ? ` ${formatPegSequenceNum(stageIdx, totalNewStages)}` : '';
       stages.push({
         id: `flashcard-new-${stageIdx}`,
         category: 'flashcard',
@@ -681,6 +684,22 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
   }
   completedDueIndices.sort((a, b) => a - b);
 
+  const dueChunks: Array<{ dir: Direction; nums: string[] }> = [];
+  for (let i = 0; i < prioritizedForwardNums.length; i += QUEST_STAGE_SIZE) {
+    dueChunks.push({
+      dir: 'forward',
+      nums: prioritizedForwardNums.slice(i, i + QUEST_STAGE_SIZE),
+    });
+  }
+  for (let i = 0; i < prioritizedReverseNums.length; i += QUEST_STAGE_SIZE) {
+    dueChunks.push({
+      dir: 'reverse',
+      nums: prioritizedReverseNums.slice(i, i + QUEST_STAGE_SIZE),
+    });
+  }
+
+  const totalDueStages = completedDueIndices.length + dueChunks.length;
+
   for (const idx of completedDueIndices) {
     const done = dailyQuests[`${duePrefix}${idx}`];
     const doneDir: Direction =
@@ -689,7 +708,7 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
       id: `flashcard-due-${idx}`,
       category: 'flashcard',
       categoryLabel: 'FSRS 闪卡',
-      title: done.title || `闪卡 · 到期复习 ${idx}`,
+      title: done.title || `闪卡 · 到期复习 ${formatPegSequenceNum(idx, totalDueStages)}`,
       subtitle: `今日已完成（${done.correctItems}/${done.totalItems} · ${done.accuracy}%）`,
       questionCount: done.totalItems || QUEST_STAGE_SIZE,
       track,
@@ -708,20 +727,6 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
   const nextDueStartIdx =
     completedDueIndices.length > 0 ? completedDueIndices[completedDueIndices.length - 1] + 1 : 1;
 
-  const dueChunks: Array<{ dir: Direction; nums: string[] }> = [];
-  for (let i = 0; i < prioritizedForwardNums.length; i += QUEST_STAGE_SIZE) {
-    dueChunks.push({
-      dir: 'forward',
-      nums: prioritizedForwardNums.slice(i, i + QUEST_STAGE_SIZE),
-    });
-  }
-  for (let i = 0; i < prioritizedReverseNums.length; i += QUEST_STAGE_SIZE) {
-    dueChunks.push({
-      dir: 'reverse',
-      nums: prioritizedReverseNums.slice(i, i + QUEST_STAGE_SIZE),
-    });
-  }
-
   if (dueChunks.length > 0) {
     dueChunks.forEach((chunk, offset) => {
       const idx = nextDueStartIdx + offset;
@@ -730,7 +735,7 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
         id: `flashcard-due-${idx}`,
         category: 'flashcard',
         categoryLabel: 'FSRS 闪卡',
-        title: `闪卡 · 到期复习 ${idx}（${dirLabel}）`,
+        title: `闪卡 · 到期复习 ${formatPegSequenceNum(idx, totalDueStages)}（${dirLabel}）`,
         subtitle: combinedDuePlan.isBacklogActive
           ? `积压保护 · 临界高价值抢救队列（本关 ${chunk.nums.length} 题）`
           : `按遗忘风险与衰减度智能排期 · 本关 ${chunk.nums.length} 题`,
@@ -969,7 +974,13 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
     });
   }
 
-  const orderedStages = stages.map((s, idx) => ({ ...s, order: idx + 1 }));
+  const totalStages = stages.length;
+  const orderedStages = stages.map((s, idx) => ({
+    ...s,
+    order: idx + 1,
+    totalStages,
+    orderLabel: formatPegSequenceIndex(idx, totalStages),
+  }));
   return {
     stages: orderedStages,
     summary: {

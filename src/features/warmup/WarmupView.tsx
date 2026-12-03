@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, Check, Eye, RotateCcw, Sparkles, Undo2, X } from 'lucide-react';
 import { QuestCompletionCard, QuestInlineBadge } from '../../components/QuestStageChrome';
 import type { DailyQuestStage, WarmupSubMode } from '../../core/dailyQuests';
-import { MAJOR_SYSTEM_RULES } from '../../core/pegParser';
+import { formatPegSequenceIndex, MAJOR_SYSTEM_RULES } from '../../core/pegParser';
 import { shuffleArray } from '../../core/shuffle';
 import { useCardTapZones } from '../../hooks/useCardTapZones';
 import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
@@ -484,7 +484,7 @@ export const WarmupView: React.FC = () => {
               ) : (
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="font-semibold text-slate-700 dark:text-slate-200">
-                    {idx + 1}/{deck.length}
+                    {formatPegSequenceIndex(idx, deck.length)}/{deck.length}
                   </span>
                   {retryCount > 0 && (
                     <span className="px-1.5 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-[11px] font-semibold leading-tight">
@@ -503,7 +503,7 @@ export const WarmupView: React.FC = () => {
                       </span>
                     )}
                     <span className="font-semibold text-slate-700 dark:text-slate-200">
-                      {idx + 1}/{deck.length}
+                      {formatPegSequenceIndex(idx, deck.length)}/{deck.length}
                     </span>
                   </>
                 )}

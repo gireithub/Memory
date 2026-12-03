@@ -211,7 +211,7 @@ export const useUiStore = create<UiStoreState>((set, get) => ({
     if (target) {
       if (target.isCrossTrack) {
         get().toast(
-          `🎉 今日【${TRACK_LABELS[track]}】全部通关！继续【${TRACK_LABELS[target.stage.track]}】第 ${target.stage.order} 关`,
+          `🎉 今日【${TRACK_LABELS[track]}】全部通关！继续【${TRACK_LABELS[target.stage.track]}】第 ${target.stage.orderLabel} 关`,
           'success'
         );
       }

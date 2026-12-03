@@ -183,7 +183,7 @@ export const QuestBoard: React.FC<QuestBoardProps> = ({
                             }`}
                           >
                             {done && <CheckCircle2 className="w-3 h-3" />}
-                            第 {stage.order} 关{isNext ? ' · 推荐下一关' : ''}
+                            第 {stage.orderLabel} 关{isNext ? ' · 推荐下一关' : ''}
                           </span>
                           <span className="font-mono text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
                             {stage.questionCount} 题

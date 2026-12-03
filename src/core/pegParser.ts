@@ -121,6 +121,31 @@ export function comparePegNum(a: string, b: string): number {
   return diff !== 0 ? diff : a.localeCompare(b);
 }
 
+/**
+ * Formats a 1-based ordinal position using the canonical peg-group numbering convention:
+ * - total <= 10:      single-digit group "1".."9", "0" (10th -> "0")
+ * - 11 <= total <= 100: two-digit group "01".."99", "00" (100th -> "00")
+ * - total > 100:      plain natural numbers "1".."N"
+ */
+export function formatPegSequenceNum(position1Based: number, total: number): string {
+  const pos = Math.max(1, Math.trunc(position1Based));
+  const effectiveTotal = Math.max(pos, Math.trunc(total));
+  if (effectiveTotal <= 10) {
+    return pos === 10 ? '0' : String(pos);
+  }
+  if (effectiveTotal <= 100) {
+    return pos === 100 ? '00' : String(pos).padStart(2, '0');
+  }
+  return String(pos);
+}
+
+/**
+ * Convenience wrapper for 0-based indices.
+ */
+export function formatPegSequenceIndex(zeroBasedIndex: number, total: number): string {
+  return formatPegSequenceNum(zeroBasedIndex + 1, total);
+}
+
 export function getPegGroup(num: string): string {
   if (num.length === 1) return '1-0';
   const val = num === '00' ? 100 : Number(num);

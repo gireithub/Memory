@@ -45,7 +45,7 @@ export const QuestInlineBadge: React.FC<{
 }> = ({ stage, detail, desktopTitle, className = '' }) => (
   <div className={`inline-flex items-center gap-1.5 min-w-0 ${className}`.trim()}>
     <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-indigo-600 text-white font-mono text-[11px] font-semibold tabular-nums leading-tight">
-      第{stage.order}关
+      第{stage.orderLabel}关
     </span>
     {detail && (
       <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 truncate">
@@ -67,7 +67,7 @@ export const QuestActiveBanner: React.FC<{
   <div className="shrink-0 rounded-xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 px-3 py-1.5 flex items-center justify-between gap-2">
     <div className="flex items-center gap-1.5 min-w-0">
       <span className="px-1.5 py-0.5 rounded-md bg-indigo-600 text-white font-mono text-[11px] font-semibold tabular-nums leading-tight shrink-0">
-        第{stage.order}关
+        第{stage.orderLabel}关
       </span>
       <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
         {TRACK_LABELS[stage.track]} · {stage.title}
@@ -113,11 +113,11 @@ export const QuestCompletionCard: React.FC<{
     ? '今日三体系全部通关！'
     : isCrossTrack
       ? `今日【${TRACK_LABELS[stage.track]}】全部通关！`
-      : `第 ${stage.order} 关已通关`;
+      : `第 ${stage.orderLabel} 关已通关`;
 
   const nextButtonText =
     isCrossTrack && nextStage
-      ? `继续下一体系（${TRACK_SHORT_LABELS[nextStage.track]}）第 ${nextStage.order} 关`
+      ? `继续下一体系（${TRACK_SHORT_LABELS[nextStage.track]}）第 ${nextStage.orderLabel} 关`
       : '进入下一关';
 
   return (
@@ -148,7 +148,7 @@ export const QuestCompletionCard: React.FC<{
         )}
         {isCrossTrack && nextStage && (
           <p className="text-xs text-indigo-600 dark:text-indigo-400 font-medium">
-            下一站：【{TRACK_LABELS[nextStage.track]}】第 {nextStage.order} 关 · {nextStage.title}
+            下一站：【{TRACK_LABELS[nextStage.track]}】第 {nextStage.orderLabel} 关 · {nextStage.title}
           </p>
         )}
         {!effectiveHasNext && (

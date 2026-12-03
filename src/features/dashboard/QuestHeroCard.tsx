@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { TrackSegmentedControl } from '../../components/TrackDirectionBar';
 import type { DailyQuestNewPlanSummary, DailyQuestStage } from '../../core/dailyQuests';
+import { formatPegSequenceNum } from '../../core/pegParser';
 import type { TrainLaunchIntent } from '../../stores';
 import type { Track } from '../../types/peg';
 
@@ -79,7 +80,7 @@ export const QuestHeroCard: React.FC<QuestHeroCardProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="inline-flex items-center gap-2.5 flex-wrap">
           <span className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/70 dark:border-indigo-900/70 text-indigo-700 dark:text-indigo-300 text-xs font-semibold tabular-nums">
-            Day {planDay} / 21 · {planPhase}
+            Day {formatPegSequenceNum(planDay, 21)} / 21 · {planPhase}
           </span>
           <button
             type="button"
@@ -156,7 +157,9 @@ export const QuestHeroCard: React.FC<QuestHeroCardProps> = ({
             >
               <Play className="w-4 h-4 fill-white" />
               <span>
-                {questSummary.completedCount > 0 ? '继续下一关：' : '开始第 1 关：'}
+                {questSummary.completedCount > 0
+                  ? '继续下一关：'
+                  : `开始第 ${questSummary.nextStage.orderLabel} 关：`}
                 {questSummary.nextStage.title}
               </span>
               <ArrowRight className="w-4 h-4" />
@@ -199,7 +202,7 @@ export const QuestHeroCard: React.FC<QuestHeroCardProps> = ({
               >
                 <Play className="w-3.5 h-3.5 fill-white" />
                 <span>
-                  继续下一体系（{TRACK_SHORT_LABELS[nextCrossTrackStage.track]}）第 {nextCrossTrackStage.order} 关
+                  继续下一体系（{TRACK_SHORT_LABELS[nextCrossTrackStage.track]}）第 {nextCrossTrackStage.orderLabel} 关
                 </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
