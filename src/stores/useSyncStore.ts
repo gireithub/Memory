@@ -47,6 +47,7 @@ export interface GistSyncState {
 
 export interface SyncStoreState {
   ready: boolean;
+  initError: string | null;
   deviceId: string;
   settings: UserSettings;
   gistConfig: GistSyncConfig;
@@ -67,6 +68,7 @@ export interface SyncStoreState {
     localBridge?: LocalBridgeStatus;
   }) => void;
   setReady: (ready: boolean) => void;
+  setInitError: (error: string | null) => void;
   setLocalBridge: (status: LocalBridgeStatus) => void;
   setAutoSaveState: (patch: Partial<AutoSaveState>) => void;
   setGistSyncState: (patch: Partial<GistSyncState>) => void;
@@ -92,6 +94,7 @@ export interface SyncStoreState {
 
 export const useSyncStore = create<SyncStoreState>((set, get) => ({
   ready: false,
+  initError: null,
   deviceId: 'dev-init',
   settings: createDefaultSettings(),
   gistConfig: { token: '', gistId: '', autoSync: true },
@@ -116,6 +119,8 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
   },
 
   setReady: (ready) => set({ ready }),
+
+  setInitError: (initError) => set({ initError }),
 
   setLocalBridge: (localBridge) => set({ localBridge }),
 
@@ -191,6 +196,7 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
     if (identityChanged) {
       await saveGistEtag(null);
     }
+    syncCoordinator.broadcastStateUpdated();
   },
 
   refreshLocalBridge: async (syncPath) => {
@@ -239,8 +245,15 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
     const { deviceId, settings } = get();
     const { rawMarkdown, pegsMarkdownUpdatedAt, overrides, mediaIndex, mediaAssets } =
       usePegStore.getState();
-    const { reviewLogs, studySessions, dailyNotes, dailyQuests, pegResetAt, progressResetAt } =
-      useProgressStore.getState();
+    const {
+      reviewLogs,
+      studySessions,
+      dailyNotes,
+      dailyQuests,
+      pegResetAt,
+      progressResetAt,
+      deletedReviewLogIds,
+    } = useProgressStore.getState();
 
     const bundle = buildSyncBundle({
       deviceId,
@@ -255,6 +268,7 @@ export const useSyncStore = create<SyncStoreState>((set, get) => ({
       dailyQuests,
       pegResetAt,
       progressResetAt: progressResetAt || undefined,
+      deletedReviewLogIds: deletedReviewLogIds.length > 0 ? deletedReviewLogIds : undefined,
       embeddedMedia: includeMedia && Object.keys(mediaAssets).length > 0 ? mediaAssets : undefined,
     });
 

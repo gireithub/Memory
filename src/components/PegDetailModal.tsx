@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { computePegMastery } from '../core/fsrsEngine';
 import { compressImageFile } from '../core/imageCompress';
-import { validateMajorCode } from '../core/pegParser';
+import { validateMajorCode, validatePegFieldsForMarkdown } from '../core/pegParser';
 import { speakEnglishWord } from '../core/tts';
 import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../stores';
 import type { Track } from '../types/peg';
@@ -109,9 +109,21 @@ export const PegDetailModal: React.FC = () => {
     both: false,
   });
   const [saving, setSaving] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const initializedPegNumRef = useRef<string | null>(null);
+  const backdropPointerDownRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (!peg) return;
+    if (!editingPegNum) {
+      initializedPegNumRef.current = null;
+      setConfirmReset(false);
+      return;
+    }
+    if (!peg || initializedPegNumRef.current === editingPegNum) return;
+    initializedPegNumRef.current = editingPegNum;
+    setConfirmReset(false);
     setZhWord(peg.zhWord);
     setZhHint(peg.zhHint);
     setEnWord(peg.enWord);
@@ -121,18 +133,44 @@ export const PegDetailModal: React.FC = () => {
     setPersonalNote(peg.personalNote);
     setImageDataUrl(peg.imageDataUrl);
     setWeakTracks({ ...peg.flaggedWeakTracks });
-  }, [peg]);
+  }, [editingPegNum, peg]);
 
   useEffect(() => {
     if (!editingPegNum) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const focusTimer = window.setTimeout(() => {
+      dialogRef.current?.focus();
+    }, 0);
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         setEditingPegNum(null);
+        return;
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current)) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', handleKeyDown);
+      previousFocusRef.current?.focus();
+    };
   }, [editingPegNum, setEditingPegNum]);
 
   if (!editingPegNum || !peg || !basePeg) return null;
@@ -177,8 +215,16 @@ export const PegDetailModal: React.FC = () => {
     const nextEnCode = enCode.trim().toLowerCase();
     const nextPersonalNote = personalNote.trim();
 
-    if (!nextZhWord || !nextEnWord) {
-      toast('中文桩与英文桩不能为空', 'error');
+    const validationError = validatePegFieldsForMarkdown({
+      zhWord: nextZhWord,
+      zhHint: nextZhHint,
+      enWord: nextEnWord,
+      enMeaning: nextEnMeaning,
+      enKK: nextEnKK,
+      enCode: nextEnCode,
+    });
+    if (validationError) {
+      toast(validationError, 'error');
       return;
     }
     setSaving(true);
@@ -208,15 +254,28 @@ export const PegDetailModal: React.FC = () => {
         toast(`已保存数字 ${peg.num} 的设置`, 'success');
       }
       setEditingPegNum(null);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '保存失败，请重试', 'error');
     } finally {
       setSaving(false);
     }
   };
 
   const handleReset = async () => {
-    await resetPegOverride(peg.num);
-    toast(`已还原数字 ${peg.num} 为 数字桩.md 默认值`, 'info');
-    setEditingPegNum(null);
+    if (!confirmReset) {
+      setConfirmReset(true);
+      return;
+    }
+    setSaving(true);
+    try {
+      await resetPegOverride(peg.num);
+      toast(`已还原数字 ${peg.num} 为 数字桩.md 默认值`, 'info');
+      setEditingPegNum(null);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '还原默认失败，请重试', 'error');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -225,11 +284,21 @@ export const PegDetailModal: React.FC = () => {
       aria-modal="true"
       aria-label={`编辑数字桩 ${peg.num}`}
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/65 backdrop-blur-xs p-0 sm:p-4"
-      onClick={() => setEditingPegNum(null)}
+      onPointerDown={(e) => {
+        backdropPointerDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && backdropPointerDownRef.current) {
+          setEditingPegNum(null);
+        }
+        backdropPointerDownRef.current = false;
+      }}
       onPaste={handlePaste}
     >
       <div
-        className="w-full sm:max-w-lg max-h-[90dvh] overflow-y-auto rounded-t-2xl sm:rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 safe-bottom"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="w-full sm:max-w-lg max-h-[90dvh] overflow-y-auto rounded-t-2xl sm:rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-5 safe-bottom focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between pb-3 border-b border-slate-200/80 dark:border-slate-800">
@@ -373,6 +442,7 @@ export const PegDetailModal: React.FC = () => {
                   type="button"
                   onClick={() => setImageDataUrl(undefined)}
                   className="touch-btn absolute top-2 right-2 p-1.5 rounded-lg bg-slate-900/75 text-white hover:bg-rose-600 transition-colors cursor-pointer"
+                  aria-label="移除配图"
                   title="移除图片"
                 >
                   <Trash2 className="w-4 h-4" />
@@ -509,13 +579,35 @@ export const PegDetailModal: React.FC = () => {
         </div>
 
         <div className="flex items-center justify-between gap-3 mt-5 pt-3 border-t border-slate-200/80 dark:border-slate-800">
-          <button
-            type="button"
-            onClick={handleReset}
-            className="touch-btn inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1e293b] cursor-pointer transition-colors"
-          >
-            <RotateCcw className="w-3.5 h-3.5" /> 还原默认
-          </button>
+          {confirmReset ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setConfirmReset(false)}
+                className="touch-btn px-2.5 py-2 rounded-xl text-xs font-medium text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1e293b] cursor-pointer"
+              >
+                取消还原
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleReset()}
+                className="touch-btn inline-flex items-center gap-1 px-3 py-2 rounded-xl text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" /> 确认还原
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleReset()}
+              className="touch-btn inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1e293b] disabled:opacity-50 cursor-pointer transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> 还原默认
+            </button>
+          )}
           <div className="flex items-center gap-2">
             <button
               type="button"

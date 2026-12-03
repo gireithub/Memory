@@ -116,6 +116,7 @@ export const FlashcardView: React.FC = () => {
   const launchTrain = useUiStore((s) => s.launchTrain);
   const returnToDashboardFromQuest = useUiStore((s) => s.returnToDashboardFromQuest);
   const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
+  const editingPegNum = useUiStore((s) => s.editingPegNum);
   const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
   const toast = useUiStore((s) => s.toast);
 
@@ -140,7 +141,9 @@ export const FlashcardView: React.FC = () => {
     pausedAtRef: cardPausedAtRef,
     resetTimer: resetCardTimer,
     readElapsedMs: readCardElapsedMs,
-  } = usePauseableTimer(!revealed && index < queue.length && Boolean(queue[index]));
+  } = usePauseableTimer(
+    !revealed && index < queue.length && Boolean(queue[index]) && editingPegNum === null
+  );
 
   const handledIntentNonceRef = useRef<number>(0);
   const initialQueueSizeRef = useRef<number>(0);
@@ -563,7 +566,7 @@ export const FlashcardView: React.FC = () => {
   // Sync with launch intents from Dashboard / Heatmap / History
   useEffect(() => {
     if (trainIntent.subTab !== 'flashcard') return;
-    if (trainIntent.nonce === handledIntentNonceRef.current && queue.length > 0) return;
+    if (trainIntent.nonce === handledIntentNonceRef.current) return;
 
     handledIntentNonceRef.current = trainIntent.nonce;
     if (trainIntent.questStage && trainIntent.questStage.category === 'flashcard') {
@@ -584,7 +587,6 @@ export const FlashcardView: React.FC = () => {
   }, [
     buildQueue,
     dirMode,
-    queue.length,
     resetQueueSession,
     scope,
     startQuestQueue,
@@ -731,6 +733,8 @@ export const FlashcardView: React.FC = () => {
         resetCardTimer();
         setIndex(nextIdx);
         setRevealed(false);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : '保存复习记录失败，请重试', 'error');
       } finally {
         submittingRef.current = false;
       }
@@ -751,6 +755,7 @@ export const FlashcardView: React.FC = () => {
       retryCount,
       revealed,
       sessionCount,
+      toast,
       track,
     ]
   );
@@ -774,10 +779,12 @@ export const FlashcardView: React.FC = () => {
       setRequeueHint(entry.requeueHint);
       setQuestMissedNums(entry.questMissedNums);
       setRevealed(true);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '撤回记录失败，请重试', 'error');
     } finally {
       submittingRef.current = false;
     }
-  }, [finished, undoReview, undoStack]);
+  }, [finished, toast, undoReview, undoStack]);
 
   const rebuildSession = useCallback(
     (nextTrack: Track, nextDir: DirectionSelection, nextScope: ScopeMode) => {

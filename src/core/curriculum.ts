@@ -143,10 +143,12 @@ export function getPlan21Days(primaryTrack: 'zh' | 'en' = 'zh'): readonly Curric
 export const PLAN_21_DAYS: readonly CurriculumDay[] = getPlan21Days('zh');
 
 export function getCurrentPlanDay(planStartDate: string, now = new Date()): number {
-  const start = new Date(`${planStartDate}T00:00:00`);
-  if (Number.isNaN(start.getTime())) return 1;
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const diffDays = Math.floor((today.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(planStartDate.trim());
+  if (!m) return 1;
+  const startUtc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (!Number.isFinite(startUtc)) return 1;
+  const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const diffDays = Math.floor((todayUtc - startUtc) / (24 * 60 * 60 * 1000)) + 1;
   return Math.max(1, Math.min(21, diffDays));
 }
 

@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw, RotateCcw, Settings } from 'lucide-react';
+import { isChunkLoadError } from '../core/lazyWithRetry';
 
 export interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -43,6 +44,10 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   private handleReset = (): void => {
+    if (isChunkLoadError(this.state.error)) {
+      window.location.reload();
+      return;
+    }
     this.setState({ hasError: false, error: null });
     this.props.onReset?.();
   };
@@ -63,6 +68,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
     const scopeLabel = this.props.scope ? `「${this.props.scope}」` : '当前视图';
     const message = this.state.error?.message || '未知渲染错误';
+    const chunkError = isChunkLoadError(this.state.error);
 
     return (
       <div className="w-full max-w-lg mx-auto my-8 px-4">
@@ -95,7 +101,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               className="touch-btn inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-              重新加载视图
+              {chunkError ? '刷新加载新版视图' : '重新加载视图'}
             </button>
 
             <button

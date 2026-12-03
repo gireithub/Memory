@@ -159,6 +159,7 @@ export const SyncCenterPanel: React.FC = () => {
                 type="button"
                 onClick={() => setShowToken((v) => !v)}
                 className="touch-btn absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                aria-label={showToken ? '隐藏 Token' : '显示 Token'}
                 title={showToken ? '隐藏 Token' : '显示 Token'}
               >
                 {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -191,15 +192,36 @@ export const SyncCenterPanel: React.FC = () => {
             <span>自动云同步（打开/切回自动检查 ETag，刷卡/改词防抖 3 秒自动推送）</span>
           </label>
 
-          <button
-            type="button"
-            disabled={gistSyncing || !gistTokenInput.trim()}
-            onClick={() => void handleGistSync()}
-            className="touch-btn inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs sm:text-sm font-bold hover:bg-indigo-700 disabled:opacity-40 transition-colors cursor-pointer"
-          >
-            <RefreshCw className={`w-4 h-4 ${gistSyncing ? 'animate-spin' : ''}`} />
-            {gistSyncing ? '正在云同步…' : '保存配置并立即云同步'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {(gistConfig.token.trim() || gistTokenInput.trim()) && (
+              <button
+                type="button"
+                disabled={gistSyncing}
+                onClick={async () => {
+                  try {
+                    await updateGistConfig({ token: '', gistId: '' });
+                    setGistTokenInput('');
+                    setGistIdInput('');
+                    toast('已清除本机保存的 GitHub Token', 'info');
+                  } catch (err) {
+                    toast(err instanceof Error ? err.message : '清除 Token 失败', 'error');
+                  }
+                }}
+                className="touch-btn px-3 py-2 rounded-xl border border-slate-200/80 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:border-rose-400 hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                清除 Token
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={gistSyncing || !gistTokenInput.trim()}
+              onClick={() => void handleGistSync()}
+              className="touch-btn inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs sm:text-sm font-bold hover:bg-indigo-700 disabled:opacity-40 transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 ${gistSyncing ? 'animate-spin' : ''}`} />
+              {gistSyncing ? '正在云同步…' : '保存配置并立即云同步'}
+            </button>
+          </div>
         </div>
 
         {gistSyncState.errorMessage && (
@@ -318,12 +340,19 @@ export const SyncCenterPanel: React.FC = () => {
 
         {/* Manual Import & Dual Export Options */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-          <label className="touch-btn flex items-center justify-center gap-2 py-3 px-3.5 rounded-xl border border-indigo-200/80 dark:border-indigo-800/80 bg-indigo-50/70 dark:bg-indigo-950/35 text-indigo-700 dark:text-indigo-300 text-xs sm:text-sm font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950/60 transition-colors cursor-pointer">
+          <label
+            className={`touch-btn flex items-center justify-center gap-2 py-3 px-3.5 rounded-xl border border-indigo-200/80 dark:border-indigo-800/80 bg-indigo-50/70 dark:bg-indigo-950/35 text-indigo-700 dark:text-indigo-300 text-xs sm:text-sm font-bold transition-colors ${
+              syncing
+                ? 'opacity-50 pointer-events-none'
+                : 'hover:bg-indigo-100 dark:hover:bg-indigo-950/60 cursor-pointer'
+            }`}
+          >
             <CloudDownload className="w-4 h-4 shrink-0" />
-            <span>导入并合并 sync.json</span>
+            <span>{syncing ? '同步处理中…' : '导入并合并 sync.json'}</span>
             <input
               type="file"
               accept=".json,application/json"
+              disabled={syncing}
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];

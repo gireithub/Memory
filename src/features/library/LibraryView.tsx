@@ -213,8 +213,17 @@ export const LibraryView: React.FC = () => {
                   {filtered.map((peg) => (
                     <tr
                       key={peg.num}
+                      tabIndex={0}
+                      role="button"
+                      aria-label={`编辑数字桩 ${peg.num} ${peg.zhWord}`}
                       onClick={() => setEditingPegNum(peg.num)}
-                      className="hover:bg-slate-50/90 dark:hover:bg-[#1e293b]/50 transition-colors cursor-pointer"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setEditingPegNum(peg.num);
+                        }
+                      }}
+                      className="hover:bg-slate-50/90 dark:hover:bg-[#1e293b]/50 focus:outline-none focus:bg-indigo-50/60 dark:focus:bg-indigo-950/40 transition-colors cursor-pointer"
                     >
                       <td className="py-2 pl-3.5 pr-2 align-middle">
                         <span className="inline-flex items-center justify-center min-w-[2.1rem] px-1.5 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/60 dark:border-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-mono text-xs font-extrabold tabular-nums">
@@ -303,6 +312,7 @@ export const LibraryView: React.FC = () => {
                               });
                             }}
                             className="touch-btn p-1.5 rounded-lg text-slate-400 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/60 cursor-pointer"
+                            aria-label={`朗读数字 ${peg.num} 英文词 ${peg.enWord}`}
                             title="朗读英文"
                           >
                             <Volume2 className="w-3.5 h-3.5" />
@@ -324,7 +334,16 @@ export const LibraryView: React.FC = () => {
             {filtered.map((peg) => (
               <div
                 key={peg.num}
+                role="button"
+                tabIndex={0}
+                aria-label={`编辑数字桩 ${peg.num} ${peg.zhWord}`}
                 onClick={() => setEditingPegNum(peg.num)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setEditingPegNum(peg.num);
+                  }
+                }}
                 className="flex items-start gap-2.5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 p-3 active:bg-slate-50 dark:active:bg-[#1e293b] transition-colors cursor-pointer"
               >
                 <div className="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/60 dark:border-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-mono text-base font-extrabold flex items-center justify-center shrink-0 tabular-nums">
@@ -390,6 +409,7 @@ export const LibraryView: React.FC = () => {
                     });
                   }}
                   className="touch-btn p-2 rounded-lg text-slate-400 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/60 shrink-0 cursor-pointer"
+                  aria-label={`朗读数字 ${peg.num} 英文词 ${peg.enWord}`}
                   title="朗读英文"
                 >
                   <Volume2 className="w-4 h-4" />

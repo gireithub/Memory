@@ -535,7 +535,7 @@ export const HistoryView: React.FC = () => {
                 {expanded && (
                   <div className="px-4 pb-4 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3.5">
                     <DailyNoteEditor
-                      key={`${day.date}-${dailyNotes[day.date]?.updatedAt ?? 0}`}
+                      key={day.date}
                       date={day.date}
                       initialContent={noteText}
                       onSave={saveDailyStudyNote}
@@ -620,8 +620,17 @@ export const HistoryView: React.FC = () => {
                                 return (
                                   <tr
                                     key={log.id}
+                                    tabIndex={0}
+                                    role="button"
+                                    aria-label={`编辑数字桩 ${log.num}`}
                                     onClick={() => setEditingPegNum(log.num)}
-                                    className="hover:bg-slate-50 dark:hover:bg-[#1e293b]/50 transition-colors cursor-pointer"
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        setEditingPegNum(log.num);
+                                      }
+                                    }}
+                                    className="hover:bg-slate-50 dark:hover:bg-[#1e293b]/50 focus:outline-none focus:bg-indigo-50/60 dark:focus:bg-indigo-950/40 transition-colors cursor-pointer"
                                   >
                                     <td className="py-1.5 pl-3 pr-2 font-mono text-[11px] text-slate-400 tabular-nums">
                                       {formatClock(log.ts)}

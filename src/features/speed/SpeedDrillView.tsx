@@ -81,7 +81,9 @@ export const SpeedDrillView: React.FC = () => {
   const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
   const returnToDashboardFromQuest = useUiStore((s) => s.returnToDashboardFromQuest);
   const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
+  const editingPegNum = useUiStore((s) => s.editingPegNum);
   const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
+  const toast = useUiStore((s) => s.toast);
 
   const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
   const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
@@ -106,10 +108,11 @@ export const SpeedDrillView: React.FC = () => {
     pausedAtRef,
     resetTimer: resetSpeedTimer,
     readElapsedMs: readSpeedElapsedMs,
-  } = usePauseableTimer(phase === 'running' && !revealed && Boolean(deck[idx]));
+  } = usePauseableTimer(phase === 'running' && !revealed && Boolean(deck[idx]) && editingPegNum === null);
   const handledNonceRef = useRef<number>(0);
   const isMistakeRetryRef = useRef<boolean>(false);
   const submittingRef = useRef<boolean>(false);
+  const roundIdRef = useRef<number>(0);
 
   const poolStats = useMemo(() => {
     const now = Date.now();
@@ -176,9 +179,15 @@ export const SpeedDrillView: React.FC = () => {
       items: MergedPeg[],
       nextTrack = track,
       nextDir = direction,
-      options?: { preserveOrder?: boolean }
+      options?: { preserveOrder?: boolean; keepQuest?: boolean }
     ) => {
       if (items.length === 0) return;
+      roundIdRef.current += 1;
+      if (!options?.keepQuest) {
+        isMistakeRetryRef.current = false;
+        setActiveQuest(null);
+        setQuestResult(null);
+      }
       const ordered = options?.preserveOrder ? [...items] : shuffleArray(items);
       submittingRef.current = false;
       setTrack(nextTrack);
@@ -223,6 +232,7 @@ export const SpeedDrillView: React.FC = () => {
       if (selected.length > 0) {
         startRound(selected, t, d, {
           preserveOrder: Boolean(trainIntent.questStage.preserveOrder),
+          keepQuest: true,
         });
       }
       return;
@@ -256,10 +266,11 @@ export const SpeedDrillView: React.FC = () => {
   const current = currentItem ? (pegMap.get(currentItem.peg.num) ?? currentItem.peg) : undefined;
 
   // Reset high-precision start timestamp on each new unrevealed card (zero setInterval!)
+  const currentNum = current?.num;
   useEffect(() => {
-    if (phase !== 'running' || revealed || !current) return;
+    if (phase !== 'running' || revealed || !currentNum) return;
     resetSpeedTimer();
-  }, [current, idx, phase, resetSpeedTimer, revealed]);
+  }, [currentNum, idx, phase, resetSpeedTimer, revealed]);
 
   const handleReveal = useCallback(() => {
     if (phase !== 'running' || revealed || !current) return;
@@ -344,6 +355,7 @@ export const SpeedDrillView: React.FC = () => {
           setUndoStack([]);
           setPhase('summary');
           if (activeQuest) {
+            const capturedRoundId = roundIdRef.current;
             const passedCount = nextFirstResults.filter((r) => r.passed).length;
             const medianMs = computeMedian(nextFirstResults.map((r) => r.responseMs));
             void completeDailyQuest(activeQuest, {
@@ -351,7 +363,15 @@ export const SpeedDrillView: React.FC = () => {
               correctItems: passedCount,
               medianMs,
               isMistakeRetry: isMistakeRetryRef.current,
-            }).then((res) => setQuestResult(res));
+            })
+              .then((res) => {
+                if (roundIdRef.current === capturedRoundId) {
+                  setQuestResult(res);
+                }
+              })
+              .catch((err) => {
+                toast(err instanceof Error ? err.message : '闯关成绩保存失败', 'error');
+              });
           }
         } else {
           setUndoStack((prev) => [...prev, { reviewLogId, ...snapshotBase }]);
@@ -359,6 +379,8 @@ export const SpeedDrillView: React.FC = () => {
           setIdx((i) => i + 1);
           setRevealed(false);
         }
+      } catch (err) {
+        toast(err instanceof Error ? err.message : '保存竞速记录失败，请重试', 'error');
       } finally {
         submittingRef.current = false;
       }
@@ -381,6 +403,7 @@ export const SpeedDrillView: React.FC = () => {
       retryCount,
       revealed,
       settings.targetResponseMs,
+      toast,
       track,
     ]
   );
@@ -401,10 +424,12 @@ export const SpeedDrillView: React.FC = () => {
       setRetryCount(entry.retryCount);
       setRequeueHint(entry.requeueHint);
       setRevealed(true);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '撤回记录失败，请重试', 'error');
     } finally {
       submittingRef.current = false;
     }
-  }, [phase, undoReview, undoStack]);
+  }, [phase, toast, undoReview, undoStack]);
 
   useTrainingShortcuts({
     enabled: phase === 'running' && Boolean(current),
@@ -603,7 +628,9 @@ export const SpeedDrillView: React.FC = () => {
                 ? () => {
                     isMistakeRetryRef.current = true;
                     setQuestResult(null);
-                    startRound(failedPegs, activeQuest.track, activeQuest.direction ?? 'forward');
+                    startRound(failedPegs, activeQuest.track, activeQuest.direction ?? 'forward', {
+                      keepQuest: true,
+                    });
                   }
                 : undefined
             }
@@ -616,6 +643,7 @@ export const SpeedDrillView: React.FC = () => {
                 setQuestResult(null);
                 startRound(selected, activeQuest.track, activeQuest.direction ?? 'forward', {
                   preserveOrder: Boolean(activeQuest.preserveOrder),
+                  keepQuest: true,
                 });
               }
             }}
@@ -640,7 +668,12 @@ export const SpeedDrillView: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => setPhase('setup')}
+              onClick={() => {
+                isMistakeRetryRef.current = false;
+                setActiveQuest(null);
+                setQuestResult(null);
+                setPhase('setup');
+              }}
               className="touch-btn px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-[#1e293b] border border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
             >
               返回配置

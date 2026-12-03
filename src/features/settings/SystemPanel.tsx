@@ -122,6 +122,8 @@ export const SystemPanel: React.FC = () => {
                 try {
                   await resetAllProgress();
                   setConfirmReset(false);
+                } catch (err) {
+                  toast(err instanceof Error ? err.message : '清空进度失败，请重试', 'error');
                 } finally {
                   setResetting(false);
                 }

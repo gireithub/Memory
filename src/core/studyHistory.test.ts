@@ -99,4 +99,37 @@ describe('studyHistory analytics', () => {
     expect(formatDurationShort(185_000)).toBe('3 分钟');
     expect(formatDurationShort(3_900_000)).toBe('1 小时 5 分');
   });
+
+  it('excludes isRetry verification logs from daily accuracy calculation', () => {
+    const dayTs = new Date(2026, 11, 2, 10, 0, 0).getTime();
+    const k01 = makeCardKey('01', 'zh', 'forward');
+    const logs: ReviewLogEvent[] = [
+      {
+        id: 'first-miss',
+        cardKey: k01,
+        num: '01',
+        track: 'zh',
+        direction: 'forward',
+        rating: 1,
+        responseMs: 3500,
+        mode: 'flashcard',
+        ts: dayTs,
+      },
+      {
+        id: 'retry-pass',
+        cardKey: k01,
+        num: '01',
+        track: 'zh',
+        direction: 'forward',
+        rating: 3,
+        responseMs: 1100,
+        mode: 'flashcard',
+        ts: dayTs + 5000,
+        isRetry: true,
+      },
+    ];
+    const days = buildDailyHistory(logs, [], {});
+    expect(days).toHaveLength(1);
+    expect(days[0].accuracy).toBe(0);
+  });
 });

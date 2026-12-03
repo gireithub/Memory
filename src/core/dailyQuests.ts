@@ -150,27 +150,6 @@ export function resolveDefaultDailyQuestTrack(
   return primaryTrack;
 }
 
-export function hasTrackLearnedAnyPeg(params: {
-  pegs: readonly MergedPeg[];
-  cards: Record<CardKey, StoredCardState>;
-  track: Track;
-  pegResetAt?: Record<string, number>;
-  progressResetAt?: number;
-}): boolean {
-  const { pegs, cards, track, pegResetAt, progressResetAt = 0 } = params;
-  for (const peg of pegs) {
-    const fwd = cards[makeCardKey(peg.num, track, 'forward')];
-    const rev = cards[makeCardKey(peg.num, track, 'reverse')];
-    if (
-      isActiveCardState(fwd, peg.num, track, pegResetAt, progressResetAt) ||
-      isActiveCardState(rev, peg.num, track, pegResetAt, progressResetAt)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export function computeQuestStars(
   accuracy: number,
   medianMs?: number | null,
@@ -517,21 +496,36 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
     recentForwardNums,
   });
 
-  // Evaluate combined due load for Backlog Protection
+  // Evaluate combined due load for Backlog Protection, then prioritize each direction independently
+  // so group-spreading isn't disrupted by cross-direction filtering.
   const combinedDueCount = dueForwardRaw.length + keptReverseDue.length;
-  const combinedDuePlan = prioritizeDueQueue({
-    items: [...dueForwardRaw, ...keptReverseDue],
+  const isCombinedBacklog = combinedDueCount > 25;
+  const forwardDuePlan = prioritizeDueQueue({
+    items: dueForwardRaw,
     dailyNewLimit: settings.dailyNewLimit,
     nowMs: now,
-    seedKey: `${date}:${track}:due-all`,
+    seedKey: `${date}:${track}:due-forward`,
+    backlogThreshold: isCombinedBacklog ? 0 : 25,
   });
+  const reverseDuePlan = prioritizeDueQueue({
+    items: keptReverseDue,
+    dailyNewLimit: settings.dailyNewLimit,
+    nowMs: now,
+    seedKey: `${date}:${track}:due-reverse`,
+    backlogThreshold: isCombinedBacklog ? 0 : 25,
+  });
+  const combinedDuePlan = {
+    isBacklogActive: isCombinedBacklog,
+    recommendedNewLimit:
+      combinedDueCount > 45
+        ? 0
+        : isCombinedBacklog
+          ? Math.min(settings.dailyNewLimit, 5)
+          : settings.dailyNewLimit,
+  };
 
-  const prioritizedForwardNums = combinedDuePlan.ordered
-    .filter((item) => item.direction === 'forward')
-    .map((item) => item.num);
-  const prioritizedReverseNums = combinedDuePlan.ordered
-    .filter((item) => item.direction === 'reverse')
-    .map((item) => item.num);
+  const prioritizedForwardNums = forwardDuePlan.ordered.map((item) => item.num);
+  const prioritizedReverseNums = reverseDuePlan.ordered.map((item) => item.num);
 
   // =========================================================================
   // 闪卡 · 新学关（严格只取正向未学，按 1..9,0 -> 01..99,00 顺次，每 10 题拆关）
@@ -575,23 +569,29 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
     }
     const doneDir: Direction =
       done.direction ?? (done.title?.includes('反向') ? 'reverse' : 'forward');
+    const replayLimit = done.totalItems || QUEST_STAGE_SIZE;
+    const learnedReplayNums = pickPrioritizedLearnedPegNums({
+      pegs,
+      learnedNumSet,
+      metricsByNum: doneDir === 'reverse' ? reverseMetrics : forwardMetrics,
+      limit: replayLimit,
+      now,
+      seedKey: `${date}:${track}:new-replay-${id}`,
+    });
+    const replayNums =
+      learnedReplayNums.length > 0
+        ? learnedReplayNums
+        : pegs.slice(0, replayLimit).map((p) => p.num);
     stages.push({
       id,
       category: 'flashcard',
       categoryLabel: 'FSRS 闪卡',
       title: done.title || '闪卡 · 今日新学',
       subtitle: `今日已完成（${done.correctItems}/${done.totalItems} · ${done.accuracy}%）`,
-      questionCount: done.totalItems || QUEST_STAGE_SIZE,
+      questionCount: replayNums.length,
       track,
       direction: doneDir,
-      targetNums: pickPrioritizedLearnedPegNums({
-        pegs,
-        learnedNumSet,
-        metricsByNum: doneDir === 'reverse' ? reverseMetrics : forwardMetrics,
-        limit: done.totalItems || QUEST_STAGE_SIZE,
-        now,
-        seedKey: `${date}:${track}:new-replay-${id}`,
-      }),
+      targetNums: replayNums,
       isNewLearning: false,
     });
   }
@@ -704,23 +704,29 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
     const done = dailyQuests[`${duePrefix}${idx}`];
     const doneDir: Direction =
       done.direction ?? (done.title?.includes('反向') ? 'reverse' : 'forward');
+    const replayLimit = done.totalItems || QUEST_STAGE_SIZE;
+    const learnedReplayNums = pickPrioritizedLearnedPegNums({
+      pegs,
+      learnedNumSet,
+      metricsByNum: doneDir === 'reverse' ? reverseMetrics : forwardMetrics,
+      limit: replayLimit,
+      now,
+      seedKey: `${date}:${track}:due-replay-${idx}`,
+    });
+    const replayNums =
+      learnedReplayNums.length > 0
+        ? learnedReplayNums
+        : pegs.slice(0, replayLimit).map((p) => p.num);
     stages.push({
       id: `flashcard-due-${idx}`,
       category: 'flashcard',
       categoryLabel: 'FSRS 闪卡',
       title: done.title || `闪卡 · 到期复习 ${formatPegSequenceNum(idx, totalDueStages)}`,
       subtitle: `今日已完成（${done.correctItems}/${done.totalItems} · ${done.accuracy}%）`,
-      questionCount: done.totalItems || QUEST_STAGE_SIZE,
+      questionCount: replayNums.length,
       track,
       direction: doneDir,
-      targetNums: pickPrioritizedLearnedPegNums({
-        pegs,
-        learnedNumSet,
-        metricsByNum: doneDir === 'reverse' ? reverseMetrics : forwardMetrics,
-        limit: done.totalItems || QUEST_STAGE_SIZE,
-        now,
-        seedKey: `${date}:${track}:due-replay-${idx}`,
-      }),
+      targetNums: replayNums,
     });
   }
 
@@ -798,8 +804,12 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
       now,
       seedKey: `${date}:${track}:speed-f`,
     });
+    const effectiveNums =
+      speedForwardNums.length > 0
+        ? speedForwardNums
+        : pegs.slice(0, doneSpeedForward?.totalItems || QUEST_STAGE_SIZE).map((p) => p.num);
     if (speedForwardNums.length > 0 || doneSpeedForward) {
-      const qCount = speedForwardNums.length || doneSpeedForward?.totalItems || QUEST_STAGE_SIZE;
+      const qCount = effectiveNums.length;
       stages.push({
         id: 'speed-forward',
         category: 'speed',
@@ -809,7 +819,7 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
         questionCount: qCount,
         track,
         direction: 'forward',
-        targetNums: speedForwardNums,
+        targetNums: effectiveNums,
       });
     }
   }
@@ -823,8 +833,12 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
       now,
       seedKey: `${date}:${track}:speed-r`,
     });
+    const effectiveNums =
+      speedReverseNums.length > 0
+        ? speedReverseNums
+        : pegs.slice(0, doneSpeedReverse?.totalItems || QUEST_STAGE_SIZE).map((p) => p.num);
     if (speedReverseNums.length > 0 || doneSpeedReverse) {
-      const qCount = speedReverseNums.length || doneSpeedReverse?.totalItems || QUEST_STAGE_SIZE;
+      const qCount = effectiveNums.length;
       stages.push({
         id: 'speed-reverse',
         category: 'speed',
@@ -834,12 +848,19 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
         questionCount: qCount,
         track,
         direction: 'reverse',
-        targetNums: speedReverseNums,
+        targetNums: effectiveNums,
       });
     }
   }
 
   // Automatic Confusion-Pair Discrimination stage once >= 3 learned confusable pairs exist
+  const doneSpeedConfusion = getValidDailyQuestCompletion(
+    dailyQuests,
+    date,
+    track,
+    'speed-confusion',
+    progressResetAt
+  );
   const confusionDrill = pickConfusionDrillNums({
     pegs,
     metricsByNum: forwardMetrics,
@@ -848,17 +869,37 @@ export function generateDailyQuestPlan(params: GenerateDailyQuestsParams): Daily
     minPairs: 3,
     seedKey: `${date}:${track}:confusion`,
   });
-  if (confusionDrill.nums.length >= 6) {
+  if (confusionDrill.nums.length >= 6 || doneSpeedConfusion) {
+    const fallbackNums =
+      confusionDrill.nums.length >= 6
+        ? confusionDrill.nums
+        : (() => {
+            const learned = pickPrioritizedLearnedPegNums({
+              pegs,
+              learnedNumSet,
+              metricsByNum: forwardMetrics,
+              limit: doneSpeedConfusion?.totalItems || 6,
+              now,
+              seedKey: `${date}:${track}:confusion-replay`,
+            });
+            return learned.length > 0
+              ? learned
+              : pegs.slice(0, doneSpeedConfusion?.totalItems || 6).map((p) => p.num);
+          })();
+    const pairCount =
+      confusionDrill.pairs.length > 0
+        ? confusionDrill.pairs.length
+        : Math.max(1, Math.floor(fallbackNums.length / 2));
     stages.push({
       id: 'speed-confusion',
       category: 'speed',
       categoryLabel: '反射竞速',
       title: '竞速 3：易混桩对抗辨析',
-      subtitle: `镜像/前导零/近邻易混对成对穿插（${confusionDrill.pairs.length} 组 ${confusionDrill.nums.length} 题）`,
-      questionCount: confusionDrill.nums.length,
+      subtitle: `镜像/前导零/近邻易混对成对穿插（${pairCount} 组 ${fallbackNums.length} 题）`,
+      questionCount: fallbackNums.length,
       track,
       direction: 'forward',
-      targetNums: confusionDrill.nums,
+      targetNums: fallbackNums,
       preserveOrder: true,
     });
   }

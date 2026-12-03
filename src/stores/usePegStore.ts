@@ -7,12 +7,12 @@ import {
   formatPegNumList,
   mergePegsWithOverrides,
   parsePegsMarkdown,
+  reconcileDiskMarkdownWithOverrides,
   resolveWeakTracks,
   serializePegsMarkdown,
 } from '../core/pegParser';
 import {
   deleteMediaAsset,
-  deleteOverride,
   saveMediaAsset,
   saveMediaIndex,
   saveOverride,
@@ -116,7 +116,6 @@ export interface PegStoreState {
   }) => void;
   setDiskMarkdown: (diskMarkdown: string | null) => void;
   setOverrides: (overrides: Record<string, CorePegOverride>) => void;
-  setMarkdown: (rawMarkdown: string, pegsMarkdownUpdatedAt: number) => void;
   savePegOverride: (
     num: string,
     patch: Partial<Omit<PegOverride, 'num' | 'updatedAt'>>
@@ -133,16 +132,16 @@ async function autoWriteMarkdownIfNeeded(
   prevPegs: MergedPeg[],
   nextPegs: MergedPeg[],
   num: string
-): Promise<void> {
+): Promise<number | null> {
   const { rawMarkdown, overrides } = usePegStore.getState();
   const { localBridge, settings } = useSyncStore.getState();
   if (!localBridge.available || localBridge.pathError || !settings.autoSaveEnabled || !rawMarkdown) {
-    return;
+    return null;
   }
 
   const prevPeg = prevPegs.find((p) => p.num === num);
   const nextPeg = nextPegs.find((p) => p.num === num);
-  if (!didMarkdownFieldsChange(prevPeg, nextPeg)) return;
+  if (!didMarkdownFieldsChange(prevPeg, nextPeg)) return null;
 
   try {
     const absorbed = absorbOverridesIntoMarkdown({
@@ -166,9 +165,11 @@ async function autoWriteMarkdownIfNeeded(
       diskMarkdown: absorbed.markdown,
     });
     useSyncStore.getState().setAutoSaveState({ mdSavedAt: absorbed.absorbedAt });
+    return absorbed.absorbedAt;
   } catch (err) {
     const msg = err instanceof Error ? err.message : '自动回写失败';
     useUiStore.getState().toast(`自动回写 数字桩.md 失败：${msg}`, 'error');
+    return null;
   }
 }
 
@@ -236,60 +237,74 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
     set({ overrides, ...derived });
   },
 
-  setMarkdown: (rawMarkdown, pegsMarkdownUpdatedAt) => {
-    const { overrides, mediaAssets, diskBasePegs } = get();
-    const basePegs = rawMarkdown.trim() ? parsePegsMarkdown(rawMarkdown) : [];
-    const derived = computeDerivedPegs(basePegs, overrides, mediaAssets, diskBasePegs);
-    set({ rawMarkdown, pegsMarkdownUpdatedAt, basePegs, ...derived });
-  },
-
   savePegOverride: async (num, patch) => {
-    const prev = get();
-    const prevPegs = prev.pegs;
-    const now = Date.now();
+    const initial = get();
+    const prevPegs = initial.pegs;
+    const now = Math.max(Date.now(), (initial.overrides[num]?.updatedAt ?? 0) + 1);
 
     const hasImagePatch = Object.prototype.hasOwnProperty.call(patch, 'imageDataUrl');
     const { imageDataUrl, ...corePatch } = patch;
 
     const updatedOverride = cleanCoreOverride({
-      ...(prev.overrides[num] ?? { num, updatedAt: 0 }),
+      ...(initial.overrides[num] ?? { num, updatedAt: 0 }),
       ...corePatch,
       num,
       updatedAt: now,
     });
-    const nextOverrides: Record<string, CorePegOverride> = {
-      ...prev.overrides,
-      [num]: updatedOverride,
-    };
 
-    let nextMediaAssets = prev.mediaAssets;
-    let nextMediaIndex = prev.mediaIndex;
-    let mediaMutated = false;
+    let persistedAsset: MediaAssetRecord | null = null;
+    let deletedMedia = false;
 
     if (hasImagePatch) {
-      mediaMutated = true;
-      nextMediaAssets = { ...prev.mediaAssets };
-      nextMediaIndex = { ...prev.mediaIndex };
-
       if (typeof imageDataUrl === 'string' && imageDataUrl.trim().length > 0) {
         const hash = hashDataUrl(imageDataUrl);
-        const asset: MediaAssetRecord = {
+        persistedAsset = {
           num,
           hash,
           dataUrl: imageDataUrl,
           updatedAt: now,
         };
-        nextMediaAssets[num] = asset;
-        nextMediaIndex[num] = { hash, updatedAt: now };
-        await Promise.all([saveMediaAsset(asset), saveMediaIndex(nextMediaIndex)]);
+        const idxSnapshot = { ...get().mediaIndex, [num]: { hash, updatedAt: now } };
+        await Promise.all([saveMediaAsset(persistedAsset), saveMediaIndex(idxSnapshot)]);
       } else {
-        delete nextMediaAssets[num];
-        nextMediaIndex[num] = { hash: '', updatedAt: now, deleted: true };
-        await Promise.all([deleteMediaAsset(num), saveMediaIndex(nextMediaIndex)]);
+        deletedMedia = true;
+        const idxSnapshot = {
+          ...get().mediaIndex,
+          [num]: { hash: '', updatedAt: now, deleted: true },
+        };
+        await Promise.all([deleteMediaAsset(num), saveMediaIndex(idxSnapshot)]);
       }
     }
 
-    const derived = computeDerivedPegs(prev.basePegs, nextOverrides, nextMediaAssets, prev.diskBasePegs);
+    // Re-read latest store state after await to prevent overwriting concurrent hydrate
+    const latest = get();
+    const nextOverrides: Record<string, CorePegOverride> = {
+      ...latest.overrides,
+      [num]: updatedOverride,
+    };
+    let nextMediaAssets = latest.mediaAssets;
+    let nextMediaIndex = latest.mediaIndex;
+    if (persistedAsset) {
+      nextMediaAssets = { ...latest.mediaAssets, [num]: persistedAsset };
+      nextMediaIndex = {
+        ...latest.mediaIndex,
+        [num]: { hash: persistedAsset.hash, updatedAt: persistedAsset.updatedAt },
+      };
+    } else if (deletedMedia) {
+      nextMediaAssets = { ...latest.mediaAssets };
+      delete nextMediaAssets[num];
+      nextMediaIndex = {
+        ...latest.mediaIndex,
+        [num]: { hash: '', updatedAt: now, deleted: true },
+      };
+    }
+
+    const derived = computeDerivedPegs(
+      latest.basePegs,
+      nextOverrides,
+      nextMediaAssets,
+      latest.diskBasePegs
+    );
     const changes = detectChangedPegTracks(prevPegs, derived.pegs);
 
     set({
@@ -300,42 +315,58 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
     });
 
     await saveOverride(updatedOverride);
+    const absorbedAt = await autoWriteMarkdownIfNeeded(prevPegs, get().pegs, num);
     if (changes.length > 0) {
-      await useProgressStore.getState().applyPegTrackResets(changes, now);
+      const resetTs = absorbedAt !== null ? Math.max(now, absorbedAt) : now;
+      await useProgressStore.getState().applyPegTrackResets(changes, resetTs);
     }
-    await autoWriteMarkdownIfNeeded(prevPegs, get().pegs, num);
     syncCoordinator.broadcastStateUpdated();
-    syncCoordinator.scheduleAfterMutation({ mediaChanged: mediaMutated });
+    syncCoordinator.scheduleAfterMutation({ mediaChanged: hasImagePatch });
   },
 
   resetPegOverride: async (num) => {
-    const prev = get();
-    const prevPegs = prev.pegs;
-    const now = Date.now();
+    const initial = get();
+    const prevPegs = initial.pegs;
+    const now = Math.max(Date.now(), (initial.overrides[num]?.updatedAt ?? 0) + 1);
 
-    const nextOverrides = { ...prev.overrides };
-    delete nextOverrides[num];
-
-    let nextMediaAssets = prev.mediaAssets;
-    let nextMediaIndex = prev.mediaIndex;
-    let mediaMutated = false;
+    // Write LWW tombstone (updatedAt > previous) instead of deleting override so reset syncs cleanly
+    const tombstoneOverride: CorePegOverride = { num, updatedAt: now };
 
     const hadActiveMedia =
-      Boolean(prev.mediaAssets[num]) ||
-      Boolean(prev.mediaIndex[num] && !prev.mediaIndex[num].deleted);
+      Boolean(initial.mediaAssets[num]) ||
+      Boolean(initial.mediaIndex[num] && !initial.mediaIndex[num].deleted);
 
     if (hadActiveMedia) {
-      mediaMutated = true;
-      nextMediaAssets = { ...prev.mediaAssets };
-      delete nextMediaAssets[num];
-      nextMediaIndex = {
-        ...prev.mediaIndex,
+      const idxSnapshot = {
+        ...get().mediaIndex,
         [num]: { hash: '', updatedAt: now, deleted: true },
       };
-      await Promise.all([deleteMediaAsset(num), saveMediaIndex(nextMediaIndex)]);
+      await Promise.all([deleteMediaAsset(num), saveMediaIndex(idxSnapshot)]);
     }
 
-    const derived = computeDerivedPegs(prev.basePegs, nextOverrides, nextMediaAssets, prev.diskBasePegs);
+    // Re-read latest state after await
+    const latest = get();
+    const nextOverrides: Record<string, CorePegOverride> = {
+      ...latest.overrides,
+      [num]: tombstoneOverride,
+    };
+    let nextMediaAssets = latest.mediaAssets;
+    let nextMediaIndex = latest.mediaIndex;
+    if (hadActiveMedia) {
+      nextMediaAssets = { ...latest.mediaAssets };
+      delete nextMediaAssets[num];
+      nextMediaIndex = {
+        ...latest.mediaIndex,
+        [num]: { hash: '', updatedAt: now, deleted: true },
+      };
+    }
+
+    const derived = computeDerivedPegs(
+      latest.basePegs,
+      nextOverrides,
+      nextMediaAssets,
+      latest.diskBasePegs
+    );
     const changes = detectChangedPegTracks(prevPegs, derived.pegs);
 
     set({
@@ -345,13 +376,14 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
       ...derived,
     });
 
-    await deleteOverride(num);
+    await saveOverride(tombstoneOverride);
+    const absorbedAt = await autoWriteMarkdownIfNeeded(prevPegs, get().pegs, num);
     if (changes.length > 0) {
-      await useProgressStore.getState().applyPegTrackResets(changes, now);
+      const resetTs = absorbedAt !== null ? Math.max(now, absorbedAt) : now;
+      await useProgressStore.getState().applyPegTrackResets(changes, resetTs);
     }
-    await autoWriteMarkdownIfNeeded(prevPegs, get().pegs, num);
     syncCoordinator.broadcastStateUpdated();
-    syncCoordinator.scheduleAfterMutation({ mediaChanged: mediaMutated });
+    syncCoordinator.scheduleAfterMutation({ mediaChanged: hadActiveMedia });
   },
 
   flagPegsWeak: async (nums, track) => {
@@ -423,26 +455,53 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
       throw new Error(`数字桩文件校验失败：期望 110 条记录，当前仅解析到 ${parsed.length} 条`);
     }
 
-    const prev = get();
-    const changes = prev.basePegs.length > 0 ? detectChangedPegTracks(prev.basePegs, parsed) : [];
+    const initial = get();
+    const now = Math.max(Date.now(), initial.pegsMarkdownUpdatedAt + 1);
+    const reconciled = reconcileDiskMarkdownWithOverrides({
+      prevMarkdown: initial.rawMarkdown,
+      diskMarkdown: text,
+      diskMtimeMs: now,
+      overrides: initial.overrides,
+      now,
+    });
 
-    const now = Date.now();
-    await savePegsMarkdown(text, now);
+    await Promise.all([
+      savePegsMarkdown(text, now),
+      ...reconciled.clearedOverrideNums.map((num) => saveOverride(reconciled.overrides[num])),
+    ]);
 
-    const derived = computeDerivedPegs(parsed, prev.overrides, prev.mediaAssets, prev.diskBasePegs);
+    // Re-read latest state after await
+    const latest = get();
+    const latestReconciled =
+      latest.overrides === initial.overrides
+        ? reconciled
+        : reconcileDiskMarkdownWithOverrides({
+            prevMarkdown: latest.rawMarkdown,
+            diskMarkdown: text,
+            diskMtimeMs: now,
+            overrides: latest.overrides,
+            now,
+          });
+    const derived = computeDerivedPegs(
+      parsed,
+      latestReconciled.overrides,
+      latest.mediaAssets,
+      latest.diskBasePegs
+    );
     set({
       rawMarkdown: text,
       pegsMarkdownUpdatedAt: now,
       basePegs: parsed,
+      overrides: latestReconciled.overrides,
       ...derived,
     });
 
-    if (changes.length > 0) {
-      await useProgressStore.getState().applyPegTrackResets(changes, now);
+    if (latestReconciled.effectiveTrackChanges.length > 0) {
+      await useProgressStore.getState().applyPegTrackResets(latestReconciled.effectiveTrackChanges, now);
       useUiStore
         .getState()
         .toast(
-          `已导入 ${parsed.length} 条词库，并自动归零变动数字桩：${changes.map((c) => c.num).join('、')}`,
+          `已导入 ${parsed.length} 条词库，并自动归零变动数字桩：${latestReconciled.effectiveTrackChanges.map((c) => c.num).join('、')}`,
           'success'
         );
     } else {
@@ -468,17 +527,17 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
   },
 
   writeUpdatedMarkdownToDisk: async () => {
-    const { rawMarkdown, overrides, diskBasePegs, basePegs, mediaAssets, mediaIndex } = get();
-    if (!rawMarkdown) {
+    const initial = get();
+    if (!initial.rawMarkdown) {
       useUiStore.getState().toast('尚未加载数字桩词库，无法写回', 'error');
       return;
     }
     const absorbed = absorbOverridesIntoMarkdown({
-      rawMarkdown,
-      overrides,
+      rawMarkdown: initial.rawMarkdown,
+      overrides: initial.overrides,
       now: Date.now(),
     });
-    const compareBase = diskBasePegs.length > 0 ? diskBasePegs : basePegs;
+    const compareBase = initial.diskBasePegs.length > 0 ? initial.diskBasePegs : initial.basePegs;
     const nextPegs = parsePegsMarkdown(absorbed.markdown);
     const changedNums = detectChangedMarkdownPegNums(compareBase, nextPegs);
 
@@ -488,12 +547,13 @@ export const usePegStore = create<PegStoreState>((set, get) => ({
       savePegsMarkdown(absorbed.markdown, absorbed.absorbedAt),
       ...absorbed.absorbedNums.map((n) => saveOverride(absorbed.overrides[n])),
     ]);
+    const latest = get();
     get().hydrate({
       rawMarkdown: absorbed.markdown,
       pegsMarkdownUpdatedAt: absorbed.absorbedAt,
       overrides: absorbed.overrides,
-      mediaAssets,
-      mediaIndex,
+      mediaAssets: latest.mediaAssets,
+      mediaIndex: latest.mediaIndex,
       diskMarkdown: absorbed.markdown,
     });
     useSyncStore.getState().setAutoSaveState({ mdSavedAt: absorbed.absorbedAt });

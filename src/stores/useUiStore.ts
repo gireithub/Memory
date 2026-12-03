@@ -50,7 +50,6 @@ export interface UiStoreState {
   setEditingPegNum: (num: string | null) => void;
   launchTrain: (intent: Omit<TrainLaunchIntent, 'nonce'>) => void;
   launchQuestStage: (stage: DailyQuestStage) => void;
-  hasNextDailyQuestInTrack: (track: Track, afterQuestId?: string) => boolean;
   getNextDailyQuest: (track: Track, afterQuestId?: string) => NextDailyQuestTarget | null;
   launchNextDailyQuest: (track: Track, afterQuestId?: string) => boolean;
   returnToDashboardFromQuest: (completedTrack?: Track) => void;
@@ -192,11 +191,6 @@ export const useUiStore = create<UiStoreState>((set, get) => ({
       },
       activeTab: 'train',
     });
-  },
-
-  hasNextDailyQuestInTrack: (track, afterQuestId) => {
-    const todayStr = formatLocalDate(new Date());
-    return Boolean(findNextUnfinishedStageInTrack(track, todayStr, afterQuestId));
   },
 
   getNextDailyQuest: (track, afterQuestId) => {

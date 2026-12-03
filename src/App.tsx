@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState, useSyncExternalStore } from 'react';
+import React, { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -19,6 +19,7 @@ import {
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PegDetailModal } from './components/PegDetailModal';
 import { PegLibraryOnboarding } from './components/PegLibraryOnboarding';
+import { lazyWithRetry } from './core/lazyWithRetry';
 import { formatPegNumList } from './core/pegParser';
 import {
   applyPwaUpdate,
@@ -29,25 +30,28 @@ import {
 import { initAppRuntime } from './services/bootstrap';
 import { usePegStore, useSyncStore, useUiStore, type AppTab } from './stores';
 
-const DashboardView = lazy(() =>
+const DashboardView = lazyWithRetry(() =>
   import('./features/dashboard/DashboardView').then((m) => ({ default: m.DashboardView }))
 );
-const TrainHubView = lazy(() =>
+const TrainHubView = lazyWithRetry(() =>
   import('./features/train/TrainHubView').then((m) => ({ default: m.TrainHubView }))
 );
-const HeatmapView = lazy(() =>
+const HeatmapView = lazyWithRetry(() =>
   import('./features/heatmap/HeatmapView').then((m) => ({ default: m.HeatmapView }))
 );
-const HistoryView = lazy(() =>
+const HistoryView = lazyWithRetry(() =>
   import('./features/history/HistoryView').then((m) => ({ default: m.HistoryView }))
 );
-const LibraryView = lazy(() =>
+const LibraryView = lazyWithRetry(() =>
   import('./features/library/LibraryView').then((m) => ({ default: m.LibraryView }))
 );
-const SettingsView = lazy(() =>
+const SettingsView = lazyWithRetry(() =>
   import('./features/settings/SettingsView').then((m) => ({ default: m.SettingsView }))
 );
-const WarmupView = lazy(() =>
+const SyncCenterPanel = lazyWithRetry(() =>
+  import('./features/settings/SyncCenterPanel').then((m) => ({ default: m.SyncCenterPanel }))
+);
+const WarmupView = lazyWithRetry(() =>
   import('./features/warmup/WarmupView').then((m) => ({ default: m.WarmupView }))
 );
 
@@ -217,6 +221,7 @@ const SidebarSyncStatusPill: React.FC = () => {
 
 const AppShell: React.FC = () => {
   const ready = useSyncStore((s) => s.ready);
+  const initError = useSyncStore((s) => s.initError);
   const localBridgeAvailable = useSyncStore((s) => s.localBridge.available);
   const localBridgePathError = useSyncStore((s) => s.localBridge.pathError);
   const corruptedSyncInfo = useSyncStore((s) => s.corruptedSyncInfo);
@@ -240,7 +245,7 @@ const AppShell: React.FC = () => {
     }
   };
 
-  const [warmupOnly, setWarmupOnly] = useState(false);
+  const [onboardingMode, setOnboardingMode] = useState<'import' | 'warmup' | 'gist'>('import');
   const [restoringQuick, setRestoringQuick] = useState(false);
   const [writingMdQuick, setWritingMdQuick] = useState(false);
   const pwaState = useSyncExternalStore(subscribePwaUpdate, getPwaUpdateState);
@@ -259,10 +264,25 @@ const AppShell: React.FC = () => {
   if (!hasPegLibrary) {
     return (
       <>
-        {warmupOnly ? (
+        {initError && (
+          <div className="bg-rose-600 text-white px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 safe-top">
+            <div className="flex items-center gap-2 font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>本机离线存储初始化失败（{initError}），请退出无痕模式或刷新重试</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="touch-btn px-3 py-1 rounded-lg bg-white text-rose-700 font-semibold cursor-pointer"
+            >
+              刷新重试
+            </button>
+          </div>
+        )}
+        {onboardingMode === 'warmup' ? (
           <div
             className={`${
-              mobileTrainingActive ? 'h-dvh overflow-hidden flex flex-col' : 'min-h-dvh'
+              mobileTrainingActive ? 'training-stage-lock flex flex-col' : 'min-h-dvh'
             } bg-slate-50 dark:bg-[#0b1120] text-slate-900 dark:text-slate-100 safe-top safe-bottom`}
           >
             <div
@@ -273,7 +293,7 @@ const AppShell: React.FC = () => {
               <div className="shrink-0 flex items-center justify-between gap-2">
                 <button
                   type="button"
-                  onClick={() => setWarmupOnly(false)}
+                  onClick={() => setOnboardingMode('import')}
                   className="touch-btn inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 text-xs font-semibold hover:border-indigo-400 transition-colors cursor-pointer"
                 >
                   <ArrowLeft className="w-4 h-4" /> 返回导入私有词库
@@ -289,8 +309,33 @@ const AppShell: React.FC = () => {
               </ErrorBoundary>
             </div>
           </div>
+        ) : onboardingMode === 'gist' ? (
+          <div className="min-h-dvh bg-slate-50 dark:bg-[#0b1120] text-slate-900 dark:text-slate-100 safe-top safe-bottom">
+            <div className="max-w-3xl mx-auto w-full px-4 py-4 sm:py-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setOnboardingMode('import')}
+                  className="touch-btn inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800 text-xs font-semibold hover:border-indigo-400 transition-colors cursor-pointer"
+                >
+                  <ArrowLeft className="w-4 h-4" /> 返回导入私有词库
+                </button>
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  填入 GitHub Token 拉取全部私有词库与进度
+                </span>
+              </div>
+              <ErrorBoundary scope="云同步初始化">
+                <Suspense fallback={<ViewLoadingFallback />}>
+                  <SyncCenterPanel />
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          </div>
         ) : (
-          <PegLibraryOnboarding onOpenWarmup={() => setWarmupOnly(true)} />
+          <PegLibraryOnboarding
+            onOpenWarmup={() => setOnboardingMode('warmup')}
+            onOpenGistSync={() => setOnboardingMode('gist')}
+          />
         )}
 
         <ToastStack position="bottom" />
@@ -304,7 +349,7 @@ const AppShell: React.FC = () => {
   return (
     <div
       className={`${
-        trainingStageLocked ? 'h-dvh overflow-hidden' : 'min-h-dvh'
+        trainingStageLocked ? 'training-stage-lock' : 'min-h-dvh'
       } flex flex-col md:flex-row bg-slate-50 dark:bg-[#0b1120] text-slate-900 dark:text-slate-100`}
     >
       {/* Desktop Sidebar */}

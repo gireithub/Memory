@@ -41,7 +41,9 @@ function createTestHarness(initial?: Partial<CoordinatorSnapshot>) {
     saveLastSyncedAt: vi.fn().mockResolvedValue(undefined),
     saveGistSyncConfig: vi.fn().mockResolvedValue(undefined),
     saveGistEtag: vi.fn().mockResolvedValue(undefined),
+    saveGistDirtyFlags: vi.fn().mockResolvedValue(undefined),
     saveLocalSnapshot: vi.fn().mockResolvedValue(undefined),
+    saveLocalGfsSnapshots: vi.fn().mockResolvedValue(undefined),
     getLocalSnapshotPayload: vi.fn().mockResolvedValue(undefined),
     loadAllLocalData: vi.fn(),
     pullFromMacICloud: vi.fn().mockResolvedValue({ exists: false, bundle: null }),
@@ -778,5 +780,185 @@ describe('syncCoordinator', () => {
       'error'
     );
     failHarness.coordinator.dispose();
+  });
+
+  it('re-reads and preserves concurrent local mutations made while syncMacNow awaits network/disk', async () => {
+    const k01 = makeCardKey('01', 'zh', 'forward');
+    const k02 = makeCardKey('02', 'zh', 'forward');
+    const initialLog = {
+      id: 'log-initial',
+      cardKey: k01,
+      num: '01',
+      track: 'zh' as const,
+      direction: 'forward' as const,
+      rating: 4 as const,
+      responseMs: 800,
+      mode: 'flashcard' as const,
+      ts: 1000,
+    };
+
+    const h = createTestHarness({
+      reviewLogs: [initialLog],
+      localBridge: { available: true, syncFileExists: true },
+      gistConfig: { token: '', gistId: '', autoSync: false },
+    });
+
+    let resolvePull!: (val: { exists: boolean; bundle: null }) => void;
+    h.mocks.pullFromMacICloud.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePull = resolve;
+        })
+    );
+
+    const syncPromise = h.coordinator.syncMacNow({ reason: 'manual' });
+    await vi.waitFor(() => expect(h.mocks.pullFromMacICloud).toHaveBeenCalledTimes(1));
+
+    // User records a second review + bumps mutation epoch while pullFromMacICloud is in flight
+    h.setState({
+      reviewLogs: [
+        initialLog,
+        {
+          id: 'log-during-flight',
+          cardKey: k02,
+          num: '02',
+          track: 'zh',
+          direction: 'forward',
+          rating: 3,
+          responseMs: 1100,
+          mode: 'flashcard',
+          ts: 2000,
+        },
+      ],
+    });
+    h.coordinator.markDirtyForSync();
+
+    resolvePull({ exists: false, bundle: null });
+    await syncPromise;
+
+    expect(h.getState().reviewLogs.map((l) => l.id)).toEqual([
+      'log-initial',
+      'log-during-flight',
+    ]);
+    // Also pushes after seeing newer local mutation rather than overwriting it
+    expect(h.mocks.pushToMacICloud).toHaveBeenCalledTimes(1);
+    h.coordinator.dispose();
+  });
+
+  it('pushes persisted dirty Gist state even when pullFromGitHubGist returns 304 notModified', async () => {
+    const k05 = makeCardKey('05', 'zh', 'forward');
+    const h = createTestHarness({
+      reviewLogs: [
+        {
+          id: 'log-unsynced-gist',
+          cardKey: k05,
+          num: '05',
+          track: 'zh',
+          direction: 'forward',
+          rating: 4,
+          responseMs: 700,
+          mode: 'flashcard',
+          ts: 1500,
+        },
+      ],
+      localBridge: { available: false, syncFileExists: false },
+      gistConfig: { token: 'ghp_test', gistId: 'gist-1', autoSync: true },
+    });
+    h.coordinator.initDirtyFlags({ core: true, media: false });
+    h.mocks.pullFromGitHubGist.mockResolvedValueOnce({
+      exists: true,
+      notModified: true,
+      gistId: 'gist-1',
+      bundle: null,
+      etag: '"etag-1"',
+    });
+
+    await h.coordinator.syncGistNow({ reason: 'startup', silent: true });
+
+    expect(h.mocks.pushToGitHubGist).toHaveBeenCalledTimes(1);
+    expect(h.mocks.saveGistDirtyFlags).toHaveBeenCalledWith({ core: false, media: false });
+    h.coordinator.dispose();
+  });
+
+  it('clears stale gistId and creates a new Gist when remote Gist returns 404 (exists: false)', async () => {
+    const h = createTestHarness({
+      localBridge: { available: false, syncFileExists: false },
+      gistConfig: { token: 'ghp_test', gistId: 'deleted-gist-404', autoSync: true },
+      gistEtag: '"old-etag"',
+    });
+    h.mocks.pullFromGitHubGist.mockResolvedValueOnce({
+      exists: false,
+      notModified: false,
+      gistId: '',
+      bundle: null,
+      etag: null,
+    });
+    h.mocks.pushToGitHubGist.mockResolvedValueOnce({
+      gistId: 'brand-new-gist',
+      updatedAt: 5000,
+      etag: '"new-etag"',
+    });
+
+    await h.coordinator.syncGistNow({ reason: 'manual' });
+
+    expect(h.mocks.pushToGitHubGist).toHaveBeenCalledWith(
+      expect.objectContaining({ gistId: '' }),
+      expect.any(Object),
+      undefined
+    );
+    expect(h.getState().gistConfig.gistId).toBe('brand-new-gist');
+    expect(h.mocks.saveGistSyncConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ gistId: 'brand-new-gist' })
+    );
+    h.coordinator.dispose();
+  });
+
+  it('pulls missing remote media binaries on core-only sync instead of pushing empty assets', async () => {
+    const hashA = await hashDataUrl(IMG_A);
+    const h = createTestHarness({
+      mediaAssets: {},
+      mediaIndex: {},
+      localBridge: { available: true, syncFileExists: true },
+      gistConfig: { token: '', gistId: '', autoSync: false },
+    });
+
+    const remoteCore = buildSyncBundle({
+      deviceId: 'iphone-17',
+      reviewLogs: [],
+      overrides: {},
+      mediaIndex: { '01': { hash: hashA, updatedAt: 2000 } },
+      settings: { ...createDefaultSettings(), updatedAt: 1000 },
+    });
+    const remoteMedia = createSyncMediaBundle(
+      {
+        '01': { num: '01', dataUrl: IMG_A, hash: hashA, updatedAt: 2000 },
+      },
+      2000
+    );
+
+    h.mocks.pullFromMacICloud.mockResolvedValueOnce({ exists: true, bundle: remoteCore, mtimeMs: 100 });
+    h.mocks.pullMacMedia.mockResolvedValueOnce({ exists: true, bundle: remoteMedia, mtimeMs: 100 });
+
+    await h.coordinator.syncMacNow({ reason: 'manual' });
+
+    expect(h.getState().mediaAssets['01']?.dataUrl).toBe(IMG_A);
+    expect(h.mocks.pushMacMedia).not.toHaveBeenCalled();
+    h.coordinator.dispose();
+  });
+
+  it('flushOnPageHide returns false and skips sendMacKeepaliveFlush when UTF-8 payload >= 60_000 bytes', () => {
+    const h = createTestHarness({
+      overrides: {
+        '01': { num: '01', personalNote: '测'.repeat(25_000), updatedAt: 2000 },
+      },
+      localBridge: { available: true, syncFileExists: true },
+      gistConfig: { token: '', gistId: '', autoSync: false },
+    });
+    h.coordinator.markDirtyForSync();
+
+    const flushed = h.coordinator.flushOnPageHide();
+    expect(flushed).toBe(false);
+    expect(h.mocks.sendMacKeepaliveFlush).not.toHaveBeenCalled();
+    h.coordinator.dispose();
   });
 });

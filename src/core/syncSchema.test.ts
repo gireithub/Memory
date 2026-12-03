@@ -271,6 +271,59 @@ describe('syncSchema', () => {
           makeV2({ overrides: { '01': { num: '01', personalNote: 'note', updatedAt: 100 } } })
         )
       ).toBe(false);
+      expect(
+        coreBundlesEqual(base, makeV2({ deletedReviewLogIds: ['deleted-log-1'] }))
+      ).toBe(false);
+    });
+
+    it('rejects malformed nested elements in reviewLogs, overrides, pegResetAt, and deletedReviewLogIds', () => {
+      const badLog = makeV2({
+        reviewLogs: [
+          {
+            id: '',
+            cardKey: '01:zh:forward',
+            num: '01',
+            track: 'zh',
+            direction: 'forward',
+            rating: 9 as 1,
+            responseMs: 500,
+            mode: 'flashcard',
+            ts: 1000,
+          },
+        ],
+      });
+      expect(isValidSyncBundle(badLog)).toBe(false);
+
+      const badOverride = makeV2({
+        overrides: {
+          '01': { num: '01', updatedAt: 'not-a-number' as unknown as number },
+        },
+      });
+      expect(isValidSyncBundle(badOverride)).toBe(false);
+
+      const badPegResetAt = makeV2({
+        pegResetAt: { '01:zh': Number.POSITIVE_INFINITY },
+      });
+      expect(isValidSyncBundle(badPegResetAt)).toBe(false);
+
+      const badDeletedIds = makeV2({
+        deletedReviewLogIds: [123 as unknown as string],
+      });
+      expect(isValidSyncBundle(badDeletedIds)).toBe(false);
+    });
+
+    it('computeMediaDiff pulls missing binaries instead of pushing empty metadata', () => {
+      const localIndex = { '01': { hash: 'hash-a', updatedAt: 200 } };
+      const remoteIndex = { '01': { hash: 'hash-a', updatedAt: 100 } };
+      const diffWithoutBinary = computeMediaDiff(localIndex, remoteIndex, {});
+      expect(diffWithoutBinary.needPull).toEqual(['01']);
+      expect(diffWithoutBinary.needPush).toEqual([]);
+
+      const diffWithBinary = computeMediaDiff(localIndex, remoteIndex, {
+        '01': { num: '01', dataUrl: 'data:image/webp;base64,AAA', hash: 'hash-a', updatedAt: 200 },
+      });
+      expect(diffWithBinary.needPull).toEqual([]);
+      expect(diffWithBinary.needPush).toEqual([]);
     });
   });
 });

@@ -31,8 +31,9 @@ export default defineConfig({
     pegsLocalBridgePlugin({ projectRoot: PROJECT_ROOT }),
     VitePWA({
       registerType: 'prompt',
-      includeAssets: ['icon.svg', 'apple-touch-icon.png', 'icon-192.png', 'icon-512.png'],
+      includeManifestIcons: false,
       manifest: {
+        lang: 'zh-CN',
         name: '数字桩记忆训练 · 110×2',
         short_name: '数字桩',
         description: '110×2 中英文 Major System 数字桩 FSRS 间隔重复与条件反射训练工具',
@@ -50,6 +51,7 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        navigateFallbackDenylist: [/^\/api\//],
         cleanupOutdatedCaches: true,
       },
     }),

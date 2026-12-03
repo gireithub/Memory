@@ -14,8 +14,11 @@ ensure_node_env() {
     if command -v fnm >/dev/null 2>&1; then
       eval "$(fnm env)"
     elif [ -s "$HOME/.nvm/nvm.sh" ]; then
+      # nvm.sh 内部存在未初始化变量与非零返回判断，加载时临时关闭 -eu
+      set +eu
       # shellcheck disable=SC1091
       . "$HOME/.nvm/nvm.sh"
+      set -eu
     fi
   fi
 
@@ -34,11 +37,19 @@ ensure_node_env() {
 start_project() {
   ensure_node_env
 
-  # 如果服务已在运行，直接打开默认浏览器
+  # 如果端口已被占用，探测是否为本项目的本地桥接服务
   if lsof -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
-    echo "✅ 数字桩训练服务已在运行：${URL}"
-    open "$URL"
-    exit 0
+    local bridge_probe=""
+    if command -v curl >/dev/null 2>&1; then
+      bridge_probe="$(curl -fsS --max-time 1 "http://localhost:${PORT}/api/local/status" 2>/dev/null || true)"
+    fi
+    if printf '%s' "$bridge_probe" | grep -q '"available":true'; then
+      echo "✅ 数字桩训练服务已在运行：${URL}"
+      open "$URL"
+      exit 0
+    fi
+    echo "❌ 端口 ${PORT} 已被其他进程占用，请关闭占用进程或使用 PORT=5174 $(basename "$0") 更换端口。"
+    exit 1
   fi
 
   echo "🚀 正在启动数字桩记忆训练系统：${URL}"
@@ -77,17 +88,18 @@ print_github_links() {
 }
 
 assert_no_private_files_tracked() {
-  local tracked_backups tracked_media
-  tracked_backups="$(git -c core.quotepath=false ls-files "backups/" 2>/dev/null || true)"
-  tracked_media="$(git -c core.quotepath=false ls-files "sync-media*.json" 2>/dev/null || true)"
-  if git -c core.quotepath=false ls-files --error-unmatch "数字桩.md" >/dev/null 2>&1 \
-    || git -c core.quotepath=false ls-files --error-unmatch "sync.json" >/dev/null 2>&1 \
-    || git -c core.quotepath=false ls-files --error-unmatch "sync-media.json" >/dev/null 2>&1 \
-    || [ -n "$tracked_media" ] \
-    || [ -n "$tracked_backups" ]; then
-    echo "🛑 安全拦截：检测到隐私文件（数字桩.md / sync.json / sync-media.json / backups/）处于 Git 跟踪或暂存状态，已中止操作！"
-    exit 1
+  local private_regex='(^|/)(数字桩\.md|sync\.json|sync-core\.json|sync-media.*\.json|sync .*\.json|.*\.tmp-.*|文本\.txt|\.env(\..*)?)$|^(backups|data)/'
+  local tracked_hits staged_hits untracked_hits
+  tracked_hits="$(git -c core.quotepath=false ls-files 2>/dev/null | grep -E "$private_regex" || true)"
+  staged_hits="$(git -c core.quotepath=false diff --cached --name-only 2>/dev/null | grep -E "$private_regex" || true)"
+  untracked_hits="$(git -c core.quotepath=false ls-files --others --exclude-standard 2>/dev/null | grep -E "$private_regex" || true)"
+
+  if [ -n "$tracked_hits" ] || [ -n "$staged_hits" ] || [ -n "$untracked_hits" ]; then
+    echo "🛑 安全拦截：检测到隐私文件处于 Git 跟踪、暂存或未忽略状态，已中止操作！"
+    printf '%s\n%s\n%s\n' "$tracked_hits" "$staged_hits" "$untracked_hits" | sed '/^$/d' | sort -u | sed 's/^/   - /'
+    return 1
   fi
+  return 0
 }
 
 read_working_package_version() {
@@ -151,7 +163,8 @@ bump_project_version() {
     const level = process.argv[1] || "patch";
     const pkgPath = "package.json";
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-    const parts = String(pkg.version || "1.0.0").split(".").map((n) => parseInt(n, 10) || 0);
+    const rawVersion = String(pkg.version || "1.0.0").replace(/[-+].*$/, "");
+    const parts = rawVersion.split(".").map((n) => parseInt(n, 10) || 0);
     while (parts.length < 3) parts.push(0);
     if (level === "major") {
       parts[0] += 1; parts[1] = 0; parts[2] = 0;
@@ -193,16 +206,28 @@ sync_to_github() {
   fi
 
   local branch
-  branch="$(git symbolic-ref --short HEAD 2>/dev/null || echo main)"
+  if ! branch="$(git symbolic-ref --short HEAD 2>/dev/null)" || [ -z "$branch" ]; then
+    echo "❌ 当前处于 Detached HEAD（游离提交状态），请先切换到具体分支（如 git checkout main）后再同步。"
+    exit 1
+  fi
 
   echo "🔍 正在检查工作区变更（分支：${branch}）..."
+  assert_no_private_files_tracked || exit 1
+
   local status_output
   status_output="$(git -c core.quotepath=false status --short)"
 
   local has_remote_branch=0
-  if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+  local ls_remote_rc=0
+  git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1 || ls_remote_rc=$?
+  if [ "$ls_remote_rc" -eq 0 ]; then
     has_remote_branch=1
     git fetch origin "$branch" --quiet || true
+  elif [ "$ls_remote_rc" -eq 2 ]; then
+    has_remote_branch=0
+  else
+    echo "❌ 无法连接远程仓库 origin（git ls-remote 失败），请检查网络或 Git 鉴权。"
+    exit 1
   fi
 
   local ahead_count=0
@@ -212,7 +237,7 @@ sync_to_github() {
     behind_count="$(git rev-list --count "HEAD..origin/${branch}" 2>/dev/null || echo 0)"
   fi
 
-  if [ -z "$status_output" ] && [ "$ahead_count" -eq 0 ]; then
+  if [ "$has_remote_branch" -eq 1 ] && [ -z "$status_output" ] && [ "$ahead_count" -eq 0 ]; then
     if [ "$behind_count" -gt 0 ]; then
       echo "⬇️  本地无新改动，远端有 ${behind_count} 条更新，正在同步拉取..."
       git pull --rebase origin "$branch"
@@ -223,7 +248,13 @@ sync_to_github() {
     exit 0
   fi
 
+  if [ "$has_remote_branch" -eq 0 ] && [ -z "$status_output" ] && ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+    echo "❌ 仓库尚无任何提交且工作区为空，无需同步。"
+    exit 0
+  fi
+
   local bumped_version=""
+  local auto_bumped=0
   if [ -n "$status_output" ]; then
     echo "📝 检测到以下文件变更："
     printf '%s\n' "$status_output"
@@ -246,13 +277,20 @@ sync_to_github() {
         echo "🏷️  检测到工作区已变更版本号（v${head_version} → v${working_version}），沿用当前版本不重复递增"
       else
         bumped_version="$(bump_project_version "$bump_level")"
+        auto_bumped=1
         echo "🏷️  自动递增版本号至：v${bumped_version}"
       fi
     fi
 
-    echo "📦 正在暂存变更（数字桩.md、sync.json、sync-media.json、backups/ 等隐私文件由 .gitignore 自动忽略）..."
+    echo "📦 正在暂存变更（数字桩.md、sync.json、sync-core.json、sync-media.json、backups/ 等隐私文件由 .gitignore 自动忽略）..."
     git add -A
-    assert_no_private_files_tracked
+    if ! assert_no_private_files_tracked; then
+      git reset --quiet || true
+      if [ "$auto_bumped" -eq 1 ]; then
+        git checkout -- package.json package-lock.json 2>/dev/null || true
+      fi
+      exit 1
+    fi
 
     if ! git diff --cached --quiet; then
       local staged_files file_count first_file second_file timestamp commit_msg version_tag
@@ -280,14 +318,32 @@ sync_to_github() {
       git commit -m "$commit_msg"
     fi
   else
-    echo "📤 工作区无新修改，但有 ${ahead_count} 个未推送提交，直接同步到 GitHub..."
+    if [ "$has_remote_branch" -eq 0 ]; then
+      echo "📤 远端尚无分支 ${branch}，将推送本地已有提交到 GitHub..."
+    else
+      echo "📤 工作区无新修改，但有 ${ahead_count} 个未推送提交，直接同步到 GitHub..."
+    fi
   fi
 
-  assert_no_private_files_tracked
+  assert_no_private_files_tracked || exit 1
 
   if [ "$has_remote_branch" -eq 1 ]; then
+    local pre_rebase_head
+    pre_rebase_head="$(git rev-parse HEAD)"
     echo "⬇️  正在拉取并变基远端更新（git pull --rebase origin ${branch}）..."
-    git pull --rebase origin "$branch"
+    if ! git pull --rebase origin "$branch"; then
+      echo "⚠️  变基合并冲突，已自动中止 rebase 以保持仓库干净，请手动解决远端差异后重试。"
+      git rebase --abort 2>/dev/null || true
+      exit 1
+    fi
+    if [ "$(git rev-parse HEAD)" != "$pre_rebase_head" ] && [ "$behind_count" -gt 0 ]; then
+      ensure_node_env
+      echo "🧪 变基合入了远端更新，正在重跑类型检查与单元测试..."
+      if ! (npm run typecheck && npm test); then
+        echo "❌ 变基后校验未通过，已中止推送。"
+        exit 1
+      fi
+    fi
   fi
 
   echo "⬆️  正在推送到 GitHub（origin/${branch}）..."
@@ -299,7 +355,9 @@ sync_to_github() {
   else
     echo "✅ 已成功同步到 GitHub（分支：${branch}）！"
   fi
-  print_github_links "$origin_url"
+  if [ "$branch" = "main" ]; then
+    print_github_links "$origin_url"
+  fi
 }
 
 show_usage() {

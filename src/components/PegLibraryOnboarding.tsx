@@ -1,12 +1,16 @@
 import React, { useState } from 'react';
-import { CloudDownload, FileText, Flame, Lock, Smartphone } from 'lucide-react';
+import { Cloud, CloudDownload, FileText, Flame, Lock, Smartphone } from 'lucide-react';
 import { usePegStore, useSyncStore, useUiStore } from '../stores';
 
 interface PegLibraryOnboardingProps {
   onOpenWarmup: () => void;
+  onOpenGistSync: () => void;
 }
 
-export const PegLibraryOnboarding: React.FC<PegLibraryOnboardingProps> = ({ onOpenWarmup }) => {
+export const PegLibraryOnboarding: React.FC<PegLibraryOnboardingProps> = ({
+  onOpenWarmup,
+  onOpenGistSync,
+}) => {
   const importPegsMarkdownFile = usePegStore((s) => s.importPegsMarkdownFile);
   const importSyncFile = useSyncStore((s) => s.importSyncFile);
   const localBridgeAvailable = useSyncStore((s) => s.localBridge.available);
@@ -102,12 +106,21 @@ export const PegLibraryOnboarding: React.FC<PegLibraryOnboardingProps> = ({ onOp
           ) : (
             <p className="leading-relaxed">
               点击上方按钮后，可在「文件」中选择 Mac 导出的 <code className="font-mono">sync.json</code> 或{' '}
-              <code className="font-mono">数字桩.md</code>；若已在 Mac 开启「私有 GitHub Gist 云同步」，也可先点下方按钮进入后在设置页填入同一 Token 自动拉取全部词库与进度。
+              <code className="font-mono">数字桩.md</code>；若已在 Mac 开启「私有 GitHub Gist 云同步」，可直接点下方「通过 GitHub Gist 拉取词库」填入同一 Token 自动同步全部词库与进度。
             </p>
           )}
         </div>
 
-        <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800">
+        <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800 space-y-1.5">
+          <button
+            type="button"
+            onClick={onOpenGistSync}
+            className="touch-btn w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-semibold text-sky-700 dark:text-sky-300 bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-900/60 hover:bg-sky-100/80 dark:hover:bg-sky-900/40 transition-colors cursor-pointer"
+          >
+            <Cloud className="w-4 h-4" />
+            <span>通过私有 GitHub Gist 云同步拉取词库与进度</span>
+          </button>
+
           <button
             type="button"
             onClick={onOpenWarmup}

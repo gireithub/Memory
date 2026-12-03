@@ -1,6 +1,6 @@
 # 数字桩记忆训练系统（110 × 2）
 
-以本地私有 [`数字桩.md`](./数字桩.md)（110 个数字 `0～9` & `00～99` × 中文桩 & 英文 Major System 两套编码）为**本地私有数据源**，打造的跨端交互式记忆训练 PWA（`v1.0.0`）。支持 **Mac 桌面端全键盘快刷** 与 **iPhone 17 主屏幕 `100dvh` 全屏离线使用**，**代码与私有词库彻底解耦**（`数字桩.md`、`sync.json`、`sync-media.json` 与 `backups/` 均不上传 GitHub，也不打包进公开网页），并通过 **SyncBundleV2 双文件物理分离协议** + **私有 GitHub Gist 无感云同步**（支持 `ETag 304` 零流量跳过）或 Mac 本地异步桥接实现跨端词库、进度、笔记与配图的无冲突私有同步。
+以本地私有 [`数字桩.md`](./数字桩.md)（110 个数字 `0～9` & `00～99` × 中文桩 & 英文 Major System 两套编码）为**本地私有数据源**，打造的跨端交互式记忆训练 PWA（版本与 [`package.json`](./package.json) 同步）。支持 **Mac 桌面端全键盘快刷** 与 **iPhone 17 主屏幕 `100dvh` 全屏离线使用**，**代码与私有词库彻底解耦**（`数字桩.md`、`sync.json`、`sync-core.json`、`sync-media.json` 与 `backups/` 均不上传 GitHub，也不打包进公开网页），并通过 **SyncBundleV2 双文件物理分离协议** + **私有 GitHub Gist 无感云同步**（支持 `ETag 304` 零流量跳过）或 Mac 本地异步桥接实现跨端词库、进度、笔记与配图的无冲突私有同步。
 
 ---
 
@@ -20,7 +20,7 @@
    - 支持随机 8/12/20/40 位数字、内置圆周率 π 前 100 位小数、自定义数字（手机号/日期等）。
    - 自动两位拆桩（奇数长度末位自动落到 `0～9` 单位数桩），提供「拆桩编故事 → 盲测逐段回忆 → 复盘并把卡壳数字一键标为弱桩」闭环。
 
-### v1.0.0 架构亮点与性能特性
+### 架构亮点与性能特性
 - **Zustand 四领域 Store + 路由按需懒加载**：状态按领域拆分为 `usePegStore` / `useProgressStore` / `useSyncStore` / `useUiStore`，搭配独立叶组件计时器 `<LiveElapsedTimer />`、`O(1)` 掌握度索引（`buildCardLogIndex` / `updateCardLogIndex`）、`React.lazy` 分视图按需加载与 `ErrorBoundary` 隔离自救。
 - **SyncBundleV2 双文件物理分离（100% 兼容 V1 无损迁移）**：核心学习进度（`sync.json` / Gist `memory-peg-sync.json`）与重型配图资产（`sync-media.json` / Gist `memory-peg-media.json`）物理拆分，仅在配图哈希变更时才读写传输媒体文件；新增 `progressResetAt` 全局重置水位线，根治清空进度后跨端同步复活的问题。
 - **统一串行 SyncCoordinator + 多标签页协同**：单队列互斥引擎按序调度 Mac 本地同步与 GitHub Gist 同步，支持 Gist `ETag` (`If-None-Match` 304) 零流量跳过、超时重试、`pagehide` 轻量 `beacon` 直写保底与 `BroadcastChannel` 多标签页状态同步。
@@ -31,10 +31,10 @@
   - **Major 规则热身**仅出现在英文 Major System 体系（英文已学 `<30` 桩保留 3 关，`≥30` 桩自动收敛为 1 关「双辅音解码」开机热身），中文与双语直入桩词训练零重复；
   - **FSRS 闪卡 + 反射竞速**：新学 10 题 + 到期复习每 10 题切关 + 正/反向竞速与易混桩对抗辨析；
   - **阶梯式数字串实战**：前期仅用已学单位数/两位桩拼短串（绝不混入未学数字），已学 `≥10` 两位桩解锁满 20 位随机串，`≥50` 两位桩解锁圆周率 π 20 位；
-  - 点击导航栏「训练」自动直达当前体系下一未完成闯关，同体系通关后清爽返回路线页而不强制切入未开启的新体系。
+  - 点击导航栏「训练」自动直达当前体系下一未完成闯关，同体系通关后自动提示并顺延轮转至下一体系（`zh → en → both`），三套体系全部通关后回到路线总览页。
 - **学习记录与复盘**：内置独立「记录」页，展示连续打卡天数、近 91 天打卡热力图、有效训练时长、分体系错题本、高密度等宽复习流水以及支持跨端同步的「每日复盘笔记」。
-- **多端 GFS 分层备份与时间点恢复**：Mac 端在 `backups/` 采用 5 层 GFS + 安全保险箱自动留存（`recent` ≥10 分钟节流留 12 份、`daily` 14 天、`weekly` 8 周、`monthly` 12 个月、`safety` 10 份，且 `corrupted-*.json` 自动裁剪留 5 份）；浏览器 / iPhone IndexedDB v4 采用元数据与核心载荷分离存储（不含配图），同步维护轻量 GFS（`recent` 6 份、`daily` 14 天、`weekly` 4 周、`monthly` 6 个月、`safety` 5 份）。检测到 `sync.json` 损坏或误操作时可一键回滚，开启 Gist 自动云同步时回滚将同步覆盖云端防止旧态回流。
-- **v1.0.0 智能语义化版本号**：以 `package.json` 为单一版本源，通过 `start.sh 2` 发布更新时自动对比工作区版本与 `HEAD`——若本次已手动调整版本号（如 `0.2.3 → 1.0.0`）则直接沿用不重复递增，后续日常发布自动递增修订号（默认 `patch`：`1.0.0 → 1.0.1 → …`，也支持 `start.sh 2 minor` / `start.sh 2 major`）。
+- **多端 GFS 分层备份与时间点恢复**：Mac 端在 `backups/` 对 `sync.json` 采用 5 层 GFS + 安全保险箱自动留存（`recent` ≥10 分钟节流留 12 份、`daily` 14 天、`weekly` 8 周、`monthly` 12 个月、`safety` 手动与自动安全快照各留 10 份，且 `corrupted-*.json` 留 5 份；此外配图数量减少或写回 `数字桩.md` 前亦在 `backups/safety/` 分别留存最多 5 份安全快照）；浏览器 / iPhone IndexedDB v4 采用元数据与核心载荷分离存储（不含配图），同步维护轻量 GFS（`recent` 6 份、`daily` 14 天、`weekly` 4 周、`monthly` 6 个月、`safety` 5 份）。检测到 `sync.json` 损坏或误操作时可一键回滚，开启 Gist 自动云同步时回滚将同步覆盖云端防止旧态回流。
+- **智能语义化版本号**：以 `package.json` 为单一版本源，通过 `start.sh 2` 发布更新时自动对比工作区版本与 `HEAD`——若本次已手动调整版本号（如 `0.2.3 → 1.0.0`）则直接沿用不重复递增，后续日常发布自动递增修订号（默认 `patch`，也支持 `start.sh 2 minor` / `start.sh 2 major`）。
 
 ### 稳健 21 天学习计划（通关标准：110 桩正确率 ≥ 95% 且中位反应时 ≤ 1.5s）
 
@@ -146,8 +146,8 @@ git push -u origin main
 ### 为什么不会冲突、不卡顿也不互相覆盖？
 - **物理分离 + 按需传输**：日常刷卡仅读写数 KB 的核心包；`mediaIndex` 仅记录每个桩配图的短哈希与删除墓碑（`deleted: true`），配图未变时完全跳过 `sync-media.json` / `memory-peg-media.json` 的磁盘与网络传输。
 - **复习记录（`reviewLogs`）与全局重置水位线（`progressResetAt`）**：复习记录采用不可变事件日志，按集合并集 + 时间序确定性重放 FSRS-5 状态；清空进度会写入 CRDT `progressResetAt` 水位线，防止旧端数据同步后“复活”。
-- **个人笔记 / 配图 / 弱桩修改（`overrides`）与设置（`settings`）**：按字段级 `updatedAt` 时间戳自动保留最新修改。
-- **隐私保护**：`数字桩.md`、`sync.json`、`sync-media.json` 与 `backups/` 均已列入 `.gitignore` 与 `start.sh` 防误传护栏，且不会打进前端构建包，不会随 `git push` 上传到 GitHub 公开仓库。
+- **个人笔记 / 弱桩 / 设置与撤回墓碑**：单桩修改（`overrides`，含笔记、弱桩标记与还原默认墓碑）、设置（`settings`）按记录级 `updatedAt` 时间戳 LWW 保留最新修改；配图哈希与删除墓碑由独立的 `mediaIndex` + `sync-media.json` 管理；撤回复习（`deletedReviewLogIds`）与清空进度（`progressResetAt`）均带同步墓碑防止跨端复活。
+- **隐私保护**：`数字桩.md`、`sync.json`、`sync-core.json`、`sync-media.json`、`sync *.json`、`backups/` 与 `.env*` 等均已列入 `.gitignore` 与 `start.sh` 防误传护栏，且不会打进前端构建包，不会随 `git push` 上传到 GitHub 公开仓库。
 
 ### 日常同步方式
 - **方式一（推荐）：私有 GitHub Gist 无感自动云同步**

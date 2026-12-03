@@ -22,6 +22,7 @@ import {
   saveCardAndLog,
   saveDailyNote,
   saveDailyQuest,
+  saveDeletedReviewLogIds,
   saveOverride,
   savePegResetAt,
   saveReviewLogOnly,
@@ -54,6 +55,7 @@ export interface ProgressStoreState {
   dailyQuests: Record<string, DailyQuestCompletion>;
   pegResetAt: Record<string, number>;
   progressResetAt: number;
+  deletedReviewLogIds: string[];
   hydrate: (data: {
     cards: Record<CardKey, StoredCardState>;
     reviewLogs: ReviewLogEvent[];
@@ -62,6 +64,7 @@ export interface ProgressStoreState {
     dailyQuests: Record<string, DailyQuestCompletion>;
     pegResetAt: Record<string, number>;
     progressResetAt: number;
+    deletedReviewLogIds?: string[];
   }) => void;
   recordReview: (params: {
     num: string;
@@ -109,6 +112,7 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
   dailyQuests: {},
   pegResetAt: {},
   progressResetAt: 0,
+  deletedReviewLogIds: [],
 
   hydrate: (data) => {
     const cardLogIndex = buildCardLogIndex(
@@ -125,6 +129,7 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
       dailyQuests: data.dailyQuests,
       pegResetAt: data.pegResetAt,
       progressResetAt: data.progressResetAt,
+      deletedReviewLogIds: data.deletedReviewLogIds ?? [],
     });
   },
 
@@ -159,7 +164,9 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
       ? { ...prev.cards, [cardKey]: updatedCard }
       : prev.cards;
     const nextLogs = [...prev.reviewLogs, log];
-    const nextCardLogIndex = updateCardLogIndex(prev.cardLogIndex, log);
+    const nextCardLogIndex = shouldSkipCardWrite
+      ? prev.cardLogIndex
+      : updateCardLogIndex(prev.cardLogIndex, log);
 
     set({
       cards: nextCards,
@@ -210,13 +217,21 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
       nextCardLogIndex.delete(cardKey);
     }
 
+    const nextDeletedIds = prev.deletedReviewLogIds.includes(logId)
+      ? prev.deletedReviewLogIds
+      : [...prev.deletedReviewLogIds, logId];
+
     set({
       cards: nextCards,
       reviewLogs: nextLogs,
       cardLogIndex: nextCardLogIndex,
+      deletedReviewLogIds: nextDeletedIds,
     });
 
-    await revertCardAndLog(cardKey, rebuiltCard, logId);
+    await Promise.all([
+      revertCardAndLog(cardKey, rebuiltCard, logId),
+      saveDeletedReviewLogIds(nextDeletedIds),
+    ]);
     syncCoordinator.broadcastStateUpdated();
     syncCoordinator.scheduleAfterMutation();
     return true;
@@ -282,7 +297,26 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
     let correctItems = stats.correctItems;
     let medianMs = stats.medianMs ?? null;
 
-    if (stats.isMistakeRetry && existing) {
+    if (stats.isMistakeRetry) {
+      if (!existing) {
+        // Cross-midnight mistake retry: do not falsely mark the new day's stage as completed
+        const retryAcc = totalItems > 0 ? Math.round((correctItems / totalItems) * 100) : 100;
+        return {
+          key,
+          date,
+          track: stage.track,
+          questId: stage.id,
+          mode: stage.category,
+          ...(stage.direction ? { direction: stage.direction } : {}),
+          title: stage.title,
+          completedAt: now,
+          totalItems,
+          correctItems,
+          accuracy: retryAcc,
+          medianMs,
+          stars: computeQuestStars(retryAcc, medianMs, settings.targetResponseMs),
+        };
+      }
       totalItems = Math.max(existing.totalItems, stage.questionCount);
       correctItems = Math.min(totalItems, existing.correctItems + stats.correctItems);
       medianMs = existing.medianMs ?? medianMs;
@@ -328,7 +362,8 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
 
     for (const ch of changes) {
       for (const t of ch.tracks) {
-        nextResetAt[makeResetKey(ch.num, t)] = now;
+        const rKey = makeResetKey(ch.num, t);
+        nextResetAt[rKey] = Math.max(now, (nextResetAt[rKey] ?? 0) + 1);
       }
       const existingOv = nextOverrides[ch.num];
       if (existingOv) {
@@ -344,7 +379,7 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
           const cleaned = cleanCoreOverride({
             ...existingOv,
             flaggedWeakTracks: wt,
-            updatedAt: now,
+            updatedAt: Math.max(now, (existingOv.updatedAt ?? 0) + 1),
           });
           nextOverrides[ch.num] = cleaned;
           changedOverrides.push(cleaned);
@@ -394,6 +429,7 @@ export const useProgressStore = create<ProgressStoreState>((set, get) => ({
       studySessions: [],
       dailyQuests: {},
       progressResetAt: now,
+      deletedReviewLogIds: [],
     });
 
     void useSyncStore.getState().refreshBackups();

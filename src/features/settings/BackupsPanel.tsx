@@ -75,13 +75,15 @@ export const BackupsPanel: React.FC = () => {
   const [creatingBackup, setCreatingBackup] = useState(false);
 
   useEffect(() => {
-    void refreshBackups();
+    void refreshBackups().catch(() => {});
   }, [refreshBackups]);
 
   const handleRefreshBackups = async () => {
     setLoadingBackups(true);
     try {
       await refreshBackups();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '刷新备份列表失败', 'error');
     } finally {
       setLoadingBackups(false);
     }

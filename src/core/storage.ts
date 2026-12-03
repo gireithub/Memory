@@ -92,12 +92,13 @@ export const MAX_LOCAL_SAFETY_SNAPSHOTS = 5;
 let dbPromise: Promise<IDBPDatabase<MemoryPegDB>> | null = null;
 
 export function formatLocalIsoWeek(date: Date): string {
-  const localDate = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-  const dayNum = localDate.getDay() || 7;
-  localDate.setDate(localDate.getDate() + 4 - dayNum);
-  const yearStart = new Date(localDate.getFullYear(), 0, 1);
-  const weekNo = Math.ceil(((localDate.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
-  return `${localDate.getFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+  // Use UTC calendar arithmetic to eliminate DST 23h/25h day-length skew
+  const utcDate = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  const dayNum = utcDate.getUTCDay() || 7;
+  utcDate.setUTCDate(utcDate.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(utcDate.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((utcDate.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${utcDate.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
 }
 
 export function formatLocalMonth(date: Date): string {
@@ -148,6 +149,17 @@ function buildSnapshotMeta(
 function getDb(): Promise<IDBPDatabase<MemoryPegDB>> {
   if (!dbPromise) {
     dbPromise = openDB<MemoryPegDB>(DB_NAME, DB_VERSION, {
+      blocking(_currentVersion, _blockedVersion, event) {
+        try {
+          (event.target as IDBDatabase | null)?.close();
+        } catch {
+          // Ignore close error
+        }
+        dbPromise = null;
+      },
+      terminated() {
+        dbPromise = null;
+      },
       async upgrade(db, oldVersion, _newVersion, tx) {
         if (!db.objectStoreNames.contains('cards')) {
           db.createObjectStore('cards', { keyPath: 'cardKey' });
@@ -320,6 +332,8 @@ export async function loadAllLocalData(): Promise<{
   dailyQuests: Record<string, DailyQuestCompletion>;
   pegResetAt: Record<string, number>;
   progressResetAt: number;
+  deletedReviewLogIds: string[];
+  gistDirtyFlags: { core: boolean; media: boolean };
   gistConfig: GistSyncConfig;
   gistEtag: string | null;
 }> {
@@ -340,6 +354,8 @@ export async function loadAllLocalData(): Promise<{
     allQuests,
     savedPegResetAt,
     savedProgressResetAt,
+    savedDeletedReviewLogIds,
+    savedGistDirtyFlags,
     savedGistConfig,
     savedGistEtag,
   ] = await Promise.all([
@@ -358,6 +374,8 @@ export async function loadAllLocalData(): Promise<{
     db.getAll('dailyQuests'),
     db.get('meta', 'pegResetAt') as Promise<Record<string, number> | undefined>,
     db.get('meta', 'progressResetAt') as Promise<number | undefined>,
+    db.get('meta', 'deletedReviewLogIds') as Promise<string[] | undefined>,
+    db.get('meta', 'gistDirtyFlags') as Promise<{ core?: boolean; media?: boolean } | undefined>,
     db.get('meta', 'gistSyncConfig') as Promise<GistSyncConfig | undefined>,
     db.get('meta', 'gistEtag') as Promise<string | null | undefined>,
   ]);
@@ -429,6 +447,13 @@ export async function loadAllLocalData(): Promise<{
   };
 
   const gistEtag = typeof savedGistEtag === 'string' && savedGistEtag ? savedGistEtag : null;
+  const deletedReviewLogIds = Array.isArray(savedDeletedReviewLogIds)
+    ? savedDeletedReviewLogIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : [];
+  const gistDirtyFlags = {
+    core: Boolean(savedGistDirtyFlags?.core),
+    media: Boolean(savedGistDirtyFlags?.media),
+  };
 
   return {
     deviceId,
@@ -446,6 +471,8 @@ export async function loadAllLocalData(): Promise<{
     dailyQuests,
     pegResetAt,
     progressResetAt,
+    deletedReviewLogIds,
+    gistDirtyFlags,
     gistConfig,
     gistEtag,
   };
@@ -568,6 +595,16 @@ export async function saveProgressResetAt(ts: number): Promise<void> {
   await db.put('meta', ts, 'progressResetAt');
 }
 
+export async function saveDeletedReviewLogIds(ids: string[]): Promise<void> {
+  const db = await getDb();
+  await db.put('meta', ids, 'deletedReviewLogIds');
+}
+
+export async function saveGistDirtyFlags(flags: { core: boolean; media: boolean }): Promise<void> {
+  const db = await getDb();
+  await db.put('meta', flags, 'gistDirtyFlags');
+}
+
 export async function saveGistSyncConfig(config: GistSyncConfig): Promise<void> {
   const db = await getDb();
   await db.put('meta', config, 'gistSyncConfig');
@@ -620,6 +657,13 @@ export async function saveLocalSnapshot(record: LocalSnapshotRecord): Promise<vo
   await tx.done;
 }
 
+function isQuotaExceededError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED')
+  );
+}
+
 /**
  * Saves lightweight GFS tiers (`daily`, `weekly`, `monthly`, plus 10-min throttled `recent`)
  * inside a single IndexedDB transaction and prunes expired snapshots using metadata only.
@@ -632,41 +676,80 @@ export async function saveLocalGfsSnapshots(
   const { core } = normalizeIncomingSyncBundle(bundle);
   const date = new Date(savedAt);
 
-  const tx = db.transaction(['snapshotMeta', 'snapshotPayloads'], 'readwrite');
-  const metaStore = tx.objectStore('snapshotMeta');
-  const payloadStore = tx.objectStore('snapshotPayloads');
+  const writeOnce = async (skipRecent: boolean) => {
+    const tx = db.transaction(['snapshotMeta', 'snapshotPayloads'], 'readwrite');
+    const metaStore = tx.objectStore('snapshotMeta');
+    const payloadStore = tx.objectStore('snapshotPayloads');
 
-  const existingMetas = await metaStore.getAll();
-  const newestRecent = existingMetas
-    .filter((s) => s.kind === 'recent')
-    .sort((a, b) => b.savedAt - a.savedAt)[0];
+    const existingMetas = await metaStore.getAll();
+    const newestRecent = existingMetas
+      .filter((s) => s.kind === 'recent')
+      .sort((a, b) => b.savedAt - a.savedAt)[0];
 
-  const entries: Array<{ id: string; kind: BackupTierKind }> = [
-    { id: `daily-${formatLocalDate(date)}`, kind: 'daily' },
-    { id: `weekly-${formatLocalIsoWeek(date)}`, kind: 'weekly' },
-    { id: `monthly-${formatLocalMonth(date)}`, kind: 'monthly' },
-  ];
+    const entries: Array<{ id: string; kind: BackupTierKind }> = [
+      { id: `daily-${formatLocalDate(date)}`, kind: 'daily' },
+      { id: `weekly-${formatLocalIsoWeek(date)}`, kind: 'weekly' },
+      { id: `monthly-${formatLocalMonth(date)}`, kind: 'monthly' },
+    ];
 
-  if (!newestRecent || savedAt - newestRecent.savedAt >= LOCAL_RECENT_INTERVAL_MS) {
-    entries.push({ id: `recent-${savedAt}`, kind: 'recent' });
-  }
+    const nextMetaSample = buildSnapshotMeta('probe', 'recent', savedAt, core);
+    const sameStatsAsNewestRecent =
+      newestRecent &&
+      newestRecent.reviewLogsCount === nextMetaSample.reviewLogsCount &&
+      newestRecent.overridesCount === nextMetaSample.overridesCount &&
+      newestRecent.sessionsCount === nextMetaSample.sessionsCount &&
+      newestRecent.dailyNotesCount === nextMetaSample.dailyNotesCount &&
+      newestRecent.hasPegsMarkdown === nextMetaSample.hasPegsMarkdown;
 
-  await Promise.all(
-    entries.flatMap(({ id, kind }) => [
-      metaStore.put(buildSnapshotMeta(id, kind, savedAt, core)),
-      payloadStore.put({ id, bundle: core }),
-    ])
-  );
+    if (
+      !skipRecent &&
+      (!newestRecent ||
+        (savedAt - newestRecent.savedAt >= LOCAL_RECENT_INTERVAL_MS && !sameStatsAsNewestRecent))
+    ) {
+      entries.push({ id: `recent-${savedAt}`, kind: 'recent' });
+    }
 
-  const allMetas = await metaStore.getAll();
-  const toDelete = selectSnapshotIdsToPrune(allMetas);
-  if (toDelete.length > 0) {
     await Promise.all(
-      toDelete.flatMap((id) => [metaStore.delete(id), payloadStore.delete(id)])
+      entries.flatMap(({ id, kind }) => [
+        metaStore.put(buildSnapshotMeta(id, kind, savedAt, core)),
+        payloadStore.put({ id, bundle: core }),
+      ])
     );
-  }
 
-  await tx.done;
+    const allMetas = await metaStore.getAll();
+    const toDelete = selectSnapshotIdsToPrune(allMetas);
+    if (toDelete.length > 0) {
+      await Promise.all(
+        toDelete.flatMap((id) => [metaStore.delete(id), payloadStore.delete(id)])
+      );
+    }
+
+    await tx.done;
+  };
+
+  try {
+    await writeOnce(false);
+  } catch (err) {
+    if (!isQuotaExceededError(err)) throw err;
+    // Quota recovery: purge old recent/daily snapshots and retry without creating a new recent copy
+    const tx = db.transaction(['snapshotMeta', 'snapshotPayloads'], 'readwrite');
+    const metas = await tx.objectStore('snapshotMeta').getAll();
+    const purgeIds = metas
+      .filter((m) => m.kind === 'recent' || m.kind === 'daily')
+      .sort((a, b) => a.savedAt - b.savedAt)
+      .slice(0, Math.max(2, Math.ceil(metas.length / 2)))
+      .map((m) => m.id);
+    if (purgeIds.length > 0) {
+      await Promise.all(
+        purgeIds.flatMap((id) => [
+          tx.objectStore('snapshotMeta').delete(id),
+          tx.objectStore('snapshotPayloads').delete(id),
+        ])
+      );
+    }
+    await tx.done;
+    await writeOnce(true);
+  }
 }
 
 /**
@@ -737,6 +820,7 @@ export async function replaceAllAfterMerge(params: {
   dailyQuests?: Record<string, DailyQuestCompletion>;
   pegResetAt?: Record<string, number>;
   progressResetAt?: number;
+  deletedReviewLogIds?: string[];
   gistEtag?: string | null;
 }): Promise<void> {
   const db = await getDb();
@@ -802,6 +886,9 @@ export async function replaceAllAfterMerge(params: {
   if (params.progressResetAt !== undefined) {
     putOps.push(metaStore.put(params.progressResetAt, 'progressResetAt'));
   }
+  if (params.deletedReviewLogIds !== undefined) {
+    putOps.push(metaStore.put(params.deletedReviewLogIds, 'deletedReviewLogIds'));
+  }
   if (params.gistEtag !== undefined) {
     putOps.push(
       params.gistEtag ? metaStore.put(params.gistEtag, 'gistEtag') : metaStore.delete('gistEtag')
@@ -828,6 +915,7 @@ export async function clearAllProgress(progressResetAt?: number): Promise<void> 
     tx.objectStore('reviewLogs').clear(),
     tx.objectStore('studySessions').clear(),
     tx.objectStore('dailyQuests').clear(),
+    tx.objectStore('meta').put([], 'deletedReviewLogIds'),
   ];
   if (typeof progressResetAt === 'number' && Number.isFinite(progressResetAt) && progressResetAt > 0) {
     ops.push(tx.objectStore('meta').put(progressResetAt, 'progressResetAt'));

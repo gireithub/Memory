@@ -1,18 +1,19 @@
 import React, { Suspense, useEffect, useState } from 'react';
 import { ArrowLeft, BookOpen, Brain, Hash, Zap } from 'lucide-react';
 import { ErrorBoundary } from '../../components/ErrorBoundary';
+import { lazyWithRetry } from '../../core/lazyWithRetry';
 import { useUiStore, type TrainSubTab } from '../../stores';
 
-const WarmupView = React.lazy(() =>
+const WarmupView = lazyWithRetry(() =>
   import('../warmup/WarmupView').then((m) => ({ default: m.WarmupView }))
 );
-const FlashcardView = React.lazy(() =>
+const FlashcardView = lazyWithRetry(() =>
   import('../flashcard/FlashcardView').then((m) => ({ default: m.FlashcardView }))
 );
-const SpeedDrillView = React.lazy(() =>
+const SpeedDrillView = lazyWithRetry(() =>
   import('../speed/SpeedDrillView').then((m) => ({ default: m.SpeedDrillView }))
 );
-const DigitPracticeView = React.lazy(() =>
+const DigitPracticeView = lazyWithRetry(() =>
   import('../practice/DigitPracticeView').then((m) => ({ default: m.DigitPracticeView }))
 );
 

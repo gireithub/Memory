@@ -46,6 +46,7 @@ export const ActivityCalendar: React.FC<ActivityCalendarProps> = ({
                 key={cell.date}
                 type="button"
                 onClick={() => onSelectDate(cell.date)}
+                aria-label={`${cell.date}：${cell.count} 次训练${cell.hasNote ? '（有复盘笔记）' : ''}`}
                 title={`${cell.date}：${cell.count} 次训练${cell.hasNote ? '（有复盘笔记）' : ''}`}
                 className={`touch-btn relative w-4 h-4 sm:w-4.5 sm:h-4.5 rounded-sm transition cursor-pointer ${LEVEL_COLORS[cell.level]} ${
                   isSelected

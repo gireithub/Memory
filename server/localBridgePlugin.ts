@@ -16,7 +16,28 @@ const DEFAULT_MAX_WEEKLY_BACKUPS = 8;
 const DEFAULT_MAX_MONTHLY_BACKUPS = 12;
 const DEFAULT_MAX_SAFETY_BACKUPS = 10;
 const DEFAULT_MAX_CORRUPTED_BACKUPS = 5;
+const DEFAULT_MAX_AUX_SAFETY_BACKUPS = 5;
 const MAX_REQUEST_BYTES = 25 * 1024 * 1024; // 25MB limit for bundles with images
+const REQUEST_BODY_TIMEOUT_MS = 30_000;
+
+const PROTECTED_PROJECT_JSON_FILES = new Set([
+  'package.json',
+  'package-lock.json',
+  'npm-shrinkwrap.json',
+  'tsconfig.json',
+  'manifest.webmanifest',
+]);
+const PROTECTED_PROJECT_DIRS = new Set([
+  'backups',
+  'dist',
+  'node_modules',
+  '.git',
+  'src',
+  'server',
+  'public',
+  'data',
+]);
+const VALID_BACKUP_TIERS = new Set(['safety', 'recent', 'daily', 'weekly', 'monthly']);
 
 const DUPLICATE_SYNC_REGEX = /^sync\s+\d+\.json$/i;
 const STRAY_IOS_TEXT_REGEX = /^文本(?:\s+\d+)?\.txt$/;
@@ -46,6 +67,7 @@ export interface LocalBridgeOptions {
   icloudRoot?: string;
   pegsMdPath?: string;
   defaultSyncPath?: string;
+  allowRemote?: boolean;
   maxRecentBackups?: number;
   recentIntervalMs?: number;
   maxDailyBackups?: number;
@@ -182,12 +204,13 @@ function formatLocalDatePart(ts: number): string {
 
 export function formatLocalIsoWeekPart(ts: number): string {
   const d = new Date(ts);
-  const localDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  const dayNum = localDate.getDay() || 7; // Mon=1 .. Sun=7
-  localDate.setDate(localDate.getDate() + 4 - dayNum);
-  const yearStart = new Date(localDate.getFullYear(), 0, 1);
-  const weekNo = Math.ceil(((localDate.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
-  return `${localDate.getFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+  // Use UTC calendar arithmetic to eliminate DST 23h/25h day-length skew
+  const utcDate = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  const dayNum = utcDate.getUTCDay() || 7; // Mon=1 .. Sun=7
+  utcDate.setUTCDate(utcDate.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(utcDate.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((utcDate.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${utcDate.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
 }
 
 export function formatLocalMonthPart(ts: number): string {
@@ -291,7 +314,13 @@ async function atomicWriteFile(filePath: string, content: string): Promise<void>
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tmpFile = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
-    await fs.writeFile(tmpFile, content, 'utf8');
+    const fh = await fs.open(tmpFile, 'w');
+    try {
+      await fh.writeFile(content, 'utf8');
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
     await fs.rename(tmpFile, filePath);
   } catch (err) {
     await fs.unlink(tmpFile).catch(() => {});
@@ -319,32 +348,113 @@ async function pruneDirectory(
   );
 }
 
+function isLoopbackAddress(addr: string | undefined): boolean {
+  if (!addr) return true; // Synthetic unit-test IncomingMessage without socket
+  const normalized = addr.trim().toLowerCase();
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '::ffff:127.0.0.1'
+  );
+}
+
+function extractHostHostname(hostHeader: string | undefined): string {
+  if (!hostHeader) return '';
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    return end > 0 ? trimmed.slice(1, end) : trimmed;
+  }
+  const colonIdx = trimmed.indexOf(':');
+  return colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
+function assertLocalSecurityPolicy(req: IncomingMessage, allowRemote: boolean): void {
+  if (!allowRemote && !isLoopbackAddress(req.socket?.remoteAddress)) {
+    throw new HttpError(403, '本地文件桥接接口仅允许本机回环访问');
+  }
+
+  const secFetchSiteHeader = req.headers['sec-fetch-site'];
+  const secFetchSite = Array.isArray(secFetchSiteHeader)
+    ? secFetchSiteHeader[0]
+    : secFetchSiteHeader;
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    throw new HttpError(403, '已拦截跨站本地桥接请求（Sec-Fetch-Site）');
+  }
+
+  const originHeader = req.headers.origin;
+  const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+  if (origin) {
+    let originHost = '';
+    try {
+      originHost = new URL(origin).hostname.toLowerCase();
+    } catch {
+      throw new HttpError(403, '无效的请求 Origin');
+    }
+    const hostHeader = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+    const reqHost = extractHostHostname(hostHeader);
+    const bothLoopback = isLoopbackHostname(originHost) && (!reqHost || isLoopbackHostname(reqHost));
+    if (originHost !== reqHost && !bothLoopback) {
+      throw new HttpError(403, '已拦截跨源本地桥接请求（Origin 不匹配）');
+    }
+  }
+
+  if (req.method === 'POST') {
+    const ctHeader = req.headers['content-type'];
+    const ct = (Array.isArray(ctHeader) ? ctHeader[0] : ctHeader ?? '').trim().toLowerCase();
+    if (!ct.startsWith('application/json')) {
+      throw new HttpError(415, 'POST 请求必须使用 application/json');
+    }
+  }
+}
+
 function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
+    let overflow = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+    };
 
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      cleanup();
       reject(err);
     };
 
+    const timer = setTimeout(() => {
+      fail(new HttpError(408, '请求体读取超时'));
+    }, REQUEST_BODY_TIMEOUT_MS);
+
     req.on('data', (chunk: Buffer) => {
-      if (settled) return;
+      if (overflow) return;
       total += chunk.length;
       if (total > MAX_REQUEST_BYTES) {
+        overflow = true;
+        chunks.length = 0;
+        // Drain without destroying socket immediately so HTTP 413 JSON flushes cleanly
+        req.resume();
         fail(new HttpError(413, '请求体过大（超过 25MB）'));
-        req.destroy();
         return;
       }
-      chunks.push(chunk);
+      if (!settled) {
+        chunks.push(chunk);
+      }
     });
 
     req.on('end', () => {
-      if (settled) return;
+      if (settled || overflow) return;
       settled = true;
+      cleanup();
       try {
         const text = Buffer.concat(chunks).toString('utf8');
         resolve(text ? JSON.parse(text) : {});
@@ -361,6 +471,9 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   if (res.writableEnded) return;
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (status === 413 || status === 408) {
+    res.setHeader('Connection', 'close');
+  }
   res.end(JSON.stringify(payload));
 }
 
@@ -393,32 +506,101 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
   const maxMonthlyBackups = options.maxMonthlyBackups ?? DEFAULT_MAX_MONTHLY_BACKUPS;
   const maxSafetyBackups = options.maxSafetyBackups ?? DEFAULT_MAX_SAFETY_BACKUPS;
   const maxCorruptedBackups = options.maxCorruptedBackups ?? DEFAULT_MAX_CORRUPTED_BACKUPS;
+  const allowRemote = options.allowRemote ?? false;
 
   const allowedRoots = [projectRoot, icloudRoot];
+  let writeLockPromise: Promise<void> = Promise.resolve();
+  let lastSafetyStampMs = 0;
+
+  function withWriteLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = writeLockPromise.catch(() => undefined).then(task);
+    writeLockPromise = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  async function resolveNearestRealDir(dirPath: string): Promise<string> {
+    let cur = path.resolve(dirPath);
+    while (true) {
+      try {
+        return await fs.realpath(cur);
+      } catch {
+        const parent = path.dirname(cur);
+        if (parent === cur) {
+          return cur;
+        }
+        cur = parent;
+      }
+    }
+  }
+
+  async function assertRealPathWithin(targetPath: string, rootPath: string): Promise<void> {
+    const [realRoot, realNearestDir] = await Promise.all([
+      resolveNearestRealDir(rootPath),
+      resolveNearestRealDir(path.dirname(targetPath)),
+    ]);
+    if (realNearestDir !== realRoot && !realNearestDir.startsWith(realRoot + path.sep)) {
+      throw new HttpError(403, '禁止通过符号链接访问允许目录之外的路径');
+    }
+    try {
+      const realTarget = await fs.realpath(targetPath);
+      if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+        throw new HttpError(403, '禁止通过符号链接访问允许目录之外的文件');
+      }
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      // Target does not exist yet; directory realpath check above suffices
+    }
+  }
 
   // In-memory backup metadata cache keyed by fullPath, validated by mtimeMs + size
   const backupMetaCache = new Map<string, { mtimeMs: number; size: number; meta: BackupMetadata }>();
 
-  function resolveAllowedSyncPath(requested?: string): string {
+  async function resolveAllowedSyncPath(requested?: string): Promise<string> {
     const trimmed = requested?.trim();
     const expanded = trimmed ? expandHome(trimmed) : defaultSyncPath;
     const resolved = path.isAbsolute(expanded)
       ? path.resolve(expanded)
       : path.resolve(projectRoot, expanded);
-    const isAllowed = allowedRoots.some(
+    const matchedRoot = allowedRoots.find(
       (root) => resolved === root || resolved.startsWith(root + path.sep)
     );
-    if (!isAllowed) {
+    if (!matchedRoot) {
       throw new HttpError(403, '仅允许读写当前 Memory 项目目录或 iCloud Drive 目录下的同步文件');
     }
     if (!resolved.endsWith('.json')) {
       throw new HttpError(400, '同步文件必须是 .json 格式');
     }
+    const baseLower = path.basename(resolved).toLowerCase();
+    if (baseLower.endsWith('-media.json')) {
+      throw new HttpError(400, '核心同步文件路径不能以 -media.json 结尾');
+    }
+    if (matchedRoot === projectRoot) {
+      const rel = path.relative(projectRoot, resolved);
+      const firstSeg = rel.split(path.sep)[0]?.toLowerCase() ?? '';
+      if (PROTECTED_PROJECT_DIRS.has(firstSeg)) {
+        throw new HttpError(403, '禁止读写项目内部或备份目录下的同步文件');
+      }
+      if (
+        rel.indexOf(path.sep) === -1 &&
+        (PROTECTED_PROJECT_JSON_FILES.has(baseLower) ||
+          /^tsconfig\..+\.json$/.test(baseLower))
+      ) {
+        throw new HttpError(403, '禁止覆写项目配置文件');
+      }
+    }
+    await assertRealPathWithin(resolved, matchedRoot);
     return resolved;
   }
 
   async function resolveBackupId(id: string): Promise<string> {
     const normalized = id.replace(/\\/g, '/').trim();
+    const firstSeg = normalized.split('/')[0] ?? '';
+    if (!VALID_BACKUP_TIERS.has(firstSeg)) {
+      throw new HttpError(403, '无效的备份文件标识');
+    }
     const resolved = path.resolve(backupsRoot, normalized);
     const rootWithSep = backupsRoot + path.sep;
     if (!resolved.startsWith(rootWithSep)) {
@@ -427,6 +609,7 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
     if (!resolved.endsWith('.json')) {
       throw new HttpError(400, '无效的备份文件标识');
     }
+    await assertRealPathWithin(resolved, backupsRoot);
     const stat = await statOrNull(resolved);
     if (!stat || !stat.isFile()) {
       throw new HttpError(404, '指定的备份文件不存在');
@@ -564,16 +747,62 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
     if (!parsed) return null;
 
     await fs.mkdir(safetyBackupsDir, { recursive: true });
-    const filename = `sync-${formatLocalStampForFile(timestampMs)}-${reason}.json`;
+    const stampMs = Math.max(timestampMs, lastSafetyStampMs + 1);
+    lastSafetyStampMs = stampMs;
+    const filename = `sync-${formatLocalStampForFile(stampMs)}-${reason}.json`;
     const safetyFile = path.join(safetyBackupsDir, filename);
     await atomicWriteFile(safetyFile, rawContent);
-    await pruneDirectory(safetyBackupsDir, maxSafetyBackups);
+    if (reason === 'manual') {
+      await pruneDirectory(
+        safetyBackupsDir,
+        maxSafetyBackups,
+        (f) => f.startsWith('sync-') && f.endsWith('-manual.json')
+      );
+    } else {
+      await pruneDirectory(
+        safetyBackupsDir,
+        maxSafetyBackups,
+        (f) => f.startsWith('sync-') && f.endsWith('.json') && !f.endsWith('-manual.json')
+      );
+    }
 
     const stat = await statOrNull(safetyFile);
     if (!stat) return null;
     const meta = buildBackupMetaFromParsed('safety', filename, parsed, stat);
     backupMetaCache.set(safetyFile, { mtimeMs: stat.mtimeMs, size: stat.size, meta });
     return meta;
+  }
+
+  async function archiveAuxMediaSafety(rawContent: string): Promise<void> {
+    await fs.mkdir(safetyBackupsDir, { recursive: true });
+    const stampMs = Math.max(Date.now(), lastSafetyStampMs + 1);
+    lastSafetyStampMs = stampMs;
+    const mediaSafetyFile = path.join(
+      safetyBackupsDir,
+      `media-safety-${formatLocalStampForFile(stampMs)}.json`
+    );
+    await atomicWriteFile(mediaSafetyFile, rawContent);
+    await pruneDirectory(
+      safetyBackupsDir,
+      DEFAULT_MAX_AUX_SAFETY_BACKUPS,
+      (f) => f.startsWith('media-safety-') && f.endsWith('.json')
+    );
+  }
+
+  async function archiveAuxPegsMdSafety(rawContent: string): Promise<void> {
+    await fs.mkdir(safetyBackupsDir, { recursive: true });
+    const stampMs = Math.max(Date.now(), lastSafetyStampMs + 1);
+    lastSafetyStampMs = stampMs;
+    const mdSafetyFile = path.join(
+      safetyBackupsDir,
+      `pegs-md-${formatLocalStampForFile(stampMs)}.md`
+    );
+    await atomicWriteFile(mdSafetyFile, rawContent);
+    await pruneDirectory(
+      safetyBackupsDir,
+      DEFAULT_MAX_AUX_SAFETY_BACKUPS,
+      (f) => f.startsWith('pegs-md-') && f.endsWith('.md')
+    );
   }
 
   async function archiveValidSyncContent(
@@ -601,7 +830,9 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
     const results: BackupMetadata[] = [];
 
     for (const { kind, dir } of groups) {
-      const files = (await readdirOrEmpty(dir)).filter((f) => f.endsWith('.json'));
+      const files = (await readdirOrEmpty(dir)).filter((f) =>
+        kind === 'safety' ? f.startsWith('sync-') && f.endsWith('.json') : f.endsWith('.json')
+      );
       const metas = await Promise.all(
         files.map(async (filename): Promise<BackupMetadata | null> => {
           const fullPath = path.join(dir, filename);
@@ -704,7 +935,7 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
         if (!stat || !stat.isFile()) continue;
         try {
           const raw = await fs.readFile(full, 'utf8');
-          await archiveSafetySnapshot(raw, stat.mtimeMs, 'duplicate-absorb');
+          await archiveSafetySnapshot(raw, Date.now(), 'duplicate-absorb');
           await fs.unlink(full);
         } catch {
           // Ignore cleanup errors
@@ -736,6 +967,7 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
 
   return async (req: IncomingMessage, res: ServerResponse, next?: () => void): Promise<void> => {
     try {
+      assertLocalSecurityPolicy(req, allowRemote);
       const { url, pathname } = normalizePathname(req.url);
 
       if (pathname === '/status' && req.method === 'GET') {
@@ -743,7 +975,7 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
         let resolvedSyncPath = defaultSyncPath;
         let pathError: string | null = null;
         try {
-          resolvedSyncPath = resolveAllowedSyncPath(reqPath);
+          resolvedSyncPath = await resolveAllowedSyncPath(reqPath);
         } catch (e) {
           pathError = e instanceof Error ? e.message : String(e);
         }
@@ -803,7 +1035,7 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
 
       if (pathname === '/icloud-sync' && req.method === 'GET') {
         const reqPath = url.searchParams.get('syncPath') || undefined;
-        const resolved = resolveAllowedSyncPath(reqPath);
+        const resolved = await resolveAllowedSyncPath(reqPath);
         const [stat, extraBundles] = await Promise.all([
           statOrNull(resolved),
           scanDuplicateSyncFiles(resolved),
@@ -867,63 +1099,97 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
           bundle?: unknown;
           absorbedDuplicates?: string[];
           mode?: 'normal' | 'beacon';
+          expectedMtimeMs?: number;
         };
         if (!isPlainObject(body) || !isValidSyncBundleObject(body.bundle)) {
           sendJson(res, 400, { error: '同步包数据校验失败，已拒绝写入以保护现有 sync.json' });
           return;
         }
-        const resolved = resolveAllowedSyncPath(body.syncPath);
+        const resolved = await resolveAllowedSyncPath(body.syncPath);
+        const validBundle = body.bundle;
         const isBeacon = body.mode === 'beacon';
 
-        if (isBeacon) {
-          // Lightweight fast atomic write for pagehide / keepalive flushes
-          const serialized = JSON.stringify(body.bundle);
+        await withWriteLock(async () => {
+          const prevStat = await statOrNull(resolved);
+          let regressionReason: 'pre-reset' | 'data-drop' | null = null;
+
+          if (isBeacon) {
+            if (
+              prevStat &&
+              prevStat.isFile() &&
+              typeof body.expectedMtimeMs === 'number' &&
+              Number.isFinite(body.expectedMtimeMs) &&
+              Math.abs(prevStat.mtimeMs - body.expectedMtimeMs) > 1
+            ) {
+              sendJson(res, 409, {
+                error: '检测到外部已更新 sync.json，已跳过 beacon 覆盖以防丢失外部更改',
+                mtimeMs: prevStat.mtimeMs,
+              });
+              return;
+            }
+            if (prevStat && prevStat.isFile()) {
+              try {
+                const prevRaw = await fs.readFile(resolved, 'utf8');
+                const prevParsed = parseValidSyncContent(prevRaw);
+                if (prevParsed) {
+                  regressionReason = detectBundleRegression(prevParsed, validBundle);
+                  if (regressionReason) {
+                    await archiveSafetySnapshot(prevRaw, Date.now(), regressionReason);
+                  }
+                }
+              } catch {
+                // Best-effort beacon safety guard
+              }
+            }
+            const serialized = JSON.stringify(validBundle);
+            await atomicWriteFile(resolved, serialized);
+            const stat = await fs.stat(resolved);
+            sendJson(res, 200, {
+              ok: true,
+              savedPath: resolved,
+              mtimeMs: stat.mtimeMs,
+              mode: 'beacon',
+            });
+            return;
+          }
+
+          // Archive previous healthy sync.json before overwriting (with regression safety guard)
+          if (prevStat && prevStat.isFile()) {
+            try {
+              const prevRaw = await fs.readFile(resolved, 'utf8');
+              const prevParsed = parseValidSyncContent(prevRaw);
+              if (prevParsed) {
+                regressionReason = detectBundleRegression(prevParsed, validBundle);
+                if (regressionReason) {
+                  await archiveSafetySnapshot(prevRaw, Date.now(), regressionReason);
+                }
+                await archiveValidSyncContent(prevRaw, prevStat.mtimeMs, true);
+              }
+            } catch {
+              // Previous file unreadable; proceed safely with new valid bundle
+            }
+          }
+
+          const serialized = JSON.stringify(validBundle, null, 2);
           await atomicWriteFile(resolved, serialized);
           const stat = await fs.stat(resolved);
-          sendJson(res, 200, {
-            ok: true,
-            savedPath: resolved,
-            mtimeMs: stat.mtimeMs,
-            mode: 'beacon',
-          });
-          return;
-        }
 
-        // Archive previous healthy sync.json before overwriting (with regression safety guard)
-        const prevStat = await statOrNull(resolved);
-        if (prevStat && prevStat.isFile()) {
-          try {
-            const prevRaw = await fs.readFile(resolved, 'utf8');
-            const prevParsed = parseValidSyncContent(prevRaw);
-            if (prevParsed) {
-              const regressionReason = detectBundleRegression(prevParsed, body.bundle);
-              if (regressionReason) {
-                await archiveSafetySnapshot(prevRaw, Date.now(), regressionReason);
-              }
-              await archiveValidSyncContent(prevRaw, prevStat.mtimeMs, true);
-            }
-          } catch {
-            // Previous file unreadable; proceed safely with new valid bundle
+          // Archive & clean absorbed iOS duplicate sync files (e.g. "sync 2.json")
+          await cleanupAbsorbedSyncDuplicates(resolved, body.absorbedDuplicates);
+
+          // Avoid overwriting today's periodic snapshots with a regressed bundle
+          if (!regressionReason) {
+            await archiveValidSyncContent(serialized, stat.mtimeMs, false);
           }
-        }
 
-        const serialized = JSON.stringify(body.bundle, null, 2);
-        await atomicWriteFile(resolved, serialized);
-        const stat = await fs.stat(resolved);
-
-        // Archive & clean absorbed iOS duplicate sync files (e.g. "sync 2.json")
-        await cleanupAbsorbedSyncDuplicates(resolved, body.absorbedDuplicates);
-
-        // Ensure today's daily / weekly / monthly snapshots reflect latest healthy write
-        await archiveValidSyncContent(serialized, stat.mtimeMs, false);
-
-        sendJson(res, 200, { ok: true, savedPath: resolved, mtimeMs: stat.mtimeMs });
+          sendJson(res, 200, { ok: true, savedPath: resolved, mtimeMs: stat.mtimeMs });
+        });
         return;
       }
 
       if (pathname === '/icloud-media' && req.method === 'GET') {
         const reqPath = url.searchParams.get('syncPath') || undefined;
-        const resolvedSync = resolveAllowedSyncPath(reqPath);
+        const resolvedSync = await resolveAllowedSyncPath(reqPath);
         const mediaPath = deriveMediaSyncPath(resolvedSync);
         const stat = await statOrNull(mediaPath);
 
@@ -982,15 +1248,34 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
           });
           return;
         }
-        const resolvedSync = resolveAllowedSyncPath(body.syncPath);
+        const resolvedSync = await resolveAllowedSyncPath(body.syncPath);
         const mediaPath = deriveMediaSyncPath(resolvedSync);
+        const nextMediaBundle = body.bundle;
 
-        // Compact serialization keeps large base64 payloads fast & small
-        const serialized = JSON.stringify(body.bundle);
-        await atomicWriteFile(mediaPath, serialized);
-        const stat = await fs.stat(mediaPath);
+        await withWriteLock(async () => {
+          const prevStat = await statOrNull(mediaPath);
+          if (prevStat && prevStat.isFile()) {
+            try {
+              const prevRaw = await fs.readFile(mediaPath, 'utf8');
+              const prevParsed: unknown = JSON.parse(prevRaw);
+              if (
+                isValidSyncMediaBundleObject(prevParsed) &&
+                Object.keys(nextMediaBundle.assets).length < Object.keys(prevParsed.assets).length
+              ) {
+                await archiveAuxMediaSafety(prevRaw);
+              }
+            } catch {
+              // Ignore unreadable previous media file
+            }
+          }
 
-        sendJson(res, 200, { ok: true, savedPath: mediaPath, mtimeMs: stat.mtimeMs });
+          // Compact serialization keeps large base64 payloads fast & small
+          const serialized = JSON.stringify(nextMediaBundle);
+          await atomicWriteFile(mediaPath, serialized);
+          const stat = await fs.stat(mediaPath);
+
+          sendJson(res, 200, { ok: true, savedPath: mediaPath, mtimeMs: stat.mtimeMs });
+        });
         return;
       }
 
@@ -1015,32 +1300,34 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
           return;
         }
 
-        let rawToArchive: string | null = null;
-        if (body.bundle !== undefined) {
-          if (!isValidSyncBundleObject(body.bundle)) {
-            sendJson(res, 400, { error: '同步包数据校验失败，无法创建手动备份' });
-            return;
+        await withWriteLock(async () => {
+          let rawToArchive: string | null = null;
+          if (body.bundle !== undefined) {
+            if (!isValidSyncBundleObject(body.bundle)) {
+              sendJson(res, 400, { error: '同步包数据校验失败，无法创建手动备份' });
+              return;
+            }
+            rawToArchive = JSON.stringify(body.bundle, null, 2);
+          } else {
+            const resolvedSync = await resolveAllowedSyncPath(body.syncPath);
+            const stat = await statOrNull(resolvedSync);
+            if (!stat || !stat.isFile()) {
+              sendJson(res, 404, { error: '当前没有可备份的 sync.json 文件' });
+              return;
+            }
+            const diskRaw = await fs.readFile(resolvedSync, 'utf8');
+            if (!parseValidSyncContent(diskRaw)) {
+              sendJson(res, 400, { error: '当前 sync.json 内容损坏，无法创建手动备份' });
+              return;
+            }
+            rawToArchive = diskRaw;
           }
-          rawToArchive = JSON.stringify(body.bundle, null, 2);
-        } else {
-          const resolvedSync = resolveAllowedSyncPath(body.syncPath);
-          const stat = await statOrNull(resolvedSync);
-          if (!stat || !stat.isFile()) {
-            sendJson(res, 404, { error: '当前没有可备份的 sync.json 文件' });
-            return;
-          }
-          const diskRaw = await fs.readFile(resolvedSync, 'utf8');
-          if (!parseValidSyncContent(diskRaw)) {
-            sendJson(res, 400, { error: '当前 sync.json 内容损坏，无法创建手动备份' });
-            return;
-          }
-          rawToArchive = diskRaw;
-        }
 
-        const now = Date.now();
-        const meta = await archiveSafetySnapshot(rawToArchive, now, 'manual');
-        await archivePeriodicSnapshots(rawToArchive, now);
-        sendJson(res, 200, { ok: true, backup: meta });
+          const now = Date.now();
+          const meta = await archiveSafetySnapshot(rawToArchive, now, 'manual');
+          await archivePeriodicSnapshots(rawToArchive, now);
+          sendJson(res, 200, { ok: true, backup: meta });
+        });
         return;
       }
 
@@ -1050,58 +1337,62 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
           sendJson(res, 400, { error: '缺少备份 ID' });
           return;
         }
-        const backupPath = await resolveBackupId(body.id);
-        const backupRaw = await fs.readFile(backupPath, 'utf8');
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(backupRaw);
-        } catch {
-          sendJson(res, 400, { error: '选中的备份文件 JSON 解析失败，无法恢复' });
-          return;
-        }
-        if (!isValidSyncBundleObject(parsed)) {
-          sendJson(res, 400, { error: '选中的备份文件本身格式无效，无法恢复' });
-          return;
-        }
+        const backupId = body.id;
+        const backupPath = await resolveBackupId(backupId);
+        const resolvedSync = await resolveAllowedSyncPath(body.syncPath);
 
-        const resolvedSync = resolveAllowedSyncPath(body.syncPath);
-        const prevStat = await statOrNull(resolvedSync);
-        if (prevStat && prevStat.isFile()) {
+        await withWriteLock(async () => {
+          const backupRaw = await fs.readFile(backupPath, 'utf8');
+          let parsed: unknown;
           try {
-            const prevRaw = await fs.readFile(resolvedSync, 'utf8');
-            let prevValid = false;
+            parsed = JSON.parse(backupRaw);
+          } catch {
+            sendJson(res, 400, { error: '选中的备份文件 JSON 解析失败，无法恢复' });
+            return;
+          }
+          if (!isValidSyncBundleObject(parsed)) {
+            sendJson(res, 400, { error: '选中的备份文件本身格式无效，无法恢复' });
+            return;
+          }
+
+          const prevStat = await statOrNull(resolvedSync);
+          if (prevStat && prevStat.isFile()) {
             try {
-              const prevParsed: unknown = JSON.parse(prevRaw);
-              if (isValidSyncBundleObject(prevParsed)) {
-                prevValid = true;
-                await archiveSafetySnapshot(prevRaw, Date.now(), 'pre-restore');
+              const prevRaw = await fs.readFile(resolvedSync, 'utf8');
+              let prevValid = false;
+              try {
+                const prevParsed: unknown = JSON.parse(prevRaw);
+                if (isValidSyncBundleObject(prevParsed)) {
+                  prevValid = true;
+                  await archiveSafetySnapshot(prevRaw, Date.now(), 'pre-restore');
+                }
+              } catch {
+                prevValid = false;
+              }
+              if (!prevValid) {
+                await atomicWriteFile(
+                  path.join(backupsRoot, `corrupted-${formatLocalStampForFile(Date.now())}.json`),
+                  prevRaw
+                );
+                await pruneDirectory(
+                  backupsRoot,
+                  maxCorruptedBackups,
+                  (f) => f.startsWith('corrupted-') && f.endsWith('.json')
+                );
               }
             } catch {
-              prevValid = false;
+              // Best-effort pre-restore archive
             }
-            if (!prevValid) {
-              await atomicWriteFile(
-                path.join(backupsRoot, `corrupted-${formatLocalStampForFile(prevStat.mtimeMs)}.json`),
-                prevRaw
-              );
-              await pruneDirectory(
-                backupsRoot,
-                maxCorruptedBackups,
-                (f) => f.startsWith('corrupted-') && f.endsWith('.json')
-              );
-            }
-          } catch {
-            // Best-effort pre-restore archive
           }
-        }
 
-        await atomicWriteFile(resolvedSync, backupRaw);
-        const stat = await fs.stat(resolvedSync);
-        sendJson(res, 200, {
-          ok: true,
-          bundle: parsed,
-          mtimeMs: stat.mtimeMs,
-          restoredFrom: body.id,
+          await atomicWriteFile(resolvedSync, backupRaw);
+          const stat = await fs.stat(resolvedSync);
+          sendJson(res, 200, {
+            ok: true,
+            bundle: parsed,
+            mtimeMs: stat.mtimeMs,
+            restoredFrom: backupId,
+          });
         });
         return;
       }
@@ -1112,20 +1403,40 @@ export function createLocalBridgeMiddleware(options: LocalBridgeOptions = {}): L
           sendJson(res, 400, { error: '缺少 Markdown 内容' });
           return;
         }
-        const entryMatches = body.content.match(/^- \d{1,2}--.+--.+$/gm) || [];
-        if (entryMatches.length !== 110) {
+        const mdContent = body.content;
+        const entryMatches = mdContent.match(/^- \d{1,2}--.+--.+$/gm) || [];
+        const uniqueNums = new Set<string>();
+        for (const line of entryMatches) {
+          const m = /^- (\d{1,2})--/.exec(line);
+          if (m) uniqueNums.add(m[1]);
+        }
+        if (entryMatches.length !== 110 || uniqueNums.size !== 110) {
           sendJson(res, 400, {
-            error: `安全校验失败：期望 110 条数字桩，当前仅匹配到 ${entryMatches.length} 条`,
+            error: `安全校验失败：期望 110 条数字桩（且桩号唯一），当前匹配到 ${entryMatches.length} 条（去重 ${uniqueNums.size} 条）`,
           });
           return;
         }
-        await atomicWriteFile(pegsMdPath, body.content);
-        const stat = await fs.stat(pegsMdPath);
-        sendJson(res, 200, {
-          ok: true,
-          count: entryMatches.length,
-          path: pegsMdPath,
-          mtimeMs: stat.mtimeMs,
+
+        await withWriteLock(async () => {
+          const prevStat = await statOrNull(pegsMdPath);
+          if (prevStat && prevStat.isFile()) {
+            try {
+              const prevMd = await fs.readFile(pegsMdPath, 'utf8');
+              if (prevMd !== mdContent) {
+                await archiveAuxPegsMdSafety(prevMd);
+              }
+            } catch {
+              // Best-effort pre-write backup
+            }
+          }
+          await atomicWriteFile(pegsMdPath, mdContent);
+          const stat = await fs.stat(pegsMdPath);
+          sendJson(res, 200, {
+            ok: true,
+            count: uniqueNums.size,
+            path: pegsMdPath,
+            mtimeMs: stat.mtimeMs,
+          });
         });
         return;
       }

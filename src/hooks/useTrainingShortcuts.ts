@@ -13,6 +13,14 @@ export interface UseTrainingShortcutsOptions {
   onEdit?: () => void;
 }
 
+function isInteractiveControlTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as { tagName?: string; getAttribute?: (name: string) => string | null };
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag === 'BUTTON' || tag === 'A') return true;
+  if (typeof el.getAttribute === 'function' && el.getAttribute('role') === 'button') return true;
+  return false;
+}
 function isEditableEventTarget(target: EventTarget | null): boolean {
   if (!target || typeof target !== 'object') return false;
   if (typeof HTMLInputElement !== 'undefined' && target instanceof HTMLInputElement) return true;
@@ -34,8 +42,8 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
 /**
  * Shared modal-aware desktop keyboard shortcut hook for training views
  * (Flashcard, SpeedDrill, Warmup, DigitPractice).
- * Automatically suppresses shortcuts when `editingPegNum !== null`, when modifier keys
- * are held, or when focus is inside an editable form control.
+ * Automatically suppresses shortcuts when `editingPegNum !== null`, during IME composition,
+ * when modifier keys are held, or when focus is inside an editable form control.
  */
 export function useTrainingShortcuts(options: UseTrainingShortcutsOptions): void {
   const optionsRef = useRef(options);
@@ -49,6 +57,7 @@ export function useTrainingShortcuts(options: UseTrainingShortcutsOptions): void
     if (typeof window === 'undefined') return;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       const current = optionsRef.current;
       if ((current.enabled ?? true) === false || current.finished) return;
       if (useUiStore.getState().editingPegNum !== null) return;
@@ -67,6 +76,7 @@ export function useTrainingShortcuts(options: UseTrainingShortcutsOptions): void
 
       const isSpace = e.code === 'Space' || e.key === ' ';
       if (isSpace) {
+        if (isInteractiveControlTarget(e.target)) return;
         e.preventDefault();
         if (e.repeat) return;
         if (!current.revealed) {

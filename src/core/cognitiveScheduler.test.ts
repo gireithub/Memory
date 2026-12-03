@@ -222,4 +222,30 @@ describe('cognitiveScheduler', () => {
     expect(built.slice(10, 15).map((x) => x.peg.num)).toEqual(['35', '36', '37', '38', '39']);
     expect(built[15].peg.num).not.toBe('39');
   });
+
+  it('never places confusion partners back-to-back even for odd maxPairs=5 or minPairs=3', () => {
+    const pegPool = ['17', '71', '28', '82', '39', '93', '46', '64', '07', '70'].map((num) =>
+      makePeg(num)
+    );
+    const metrics = new Map<string, PegMasteryMetrics>(
+      pegPool.map((p) => [p.num, makeMetrics(p.num, { status: 'weak', reps: 1 })])
+    );
+
+    for (const maxPairs of [3, 5]) {
+      const res = pickConfusionDrillNums({
+        pegs: pegPool,
+        metricsByNum: metrics,
+        track: 'zh',
+        maxPairs,
+        minPairs: 3,
+      });
+      expect(res.pairs).toHaveLength(maxPairs);
+      expect(res.nums).toHaveLength(maxPairs * 2);
+      for (const pair of res.pairs) {
+        const idxA = res.nums.indexOf(pair.a);
+        const idxB = res.nums.indexOf(pair.b);
+        expect(Math.abs(idxA - idxB)).toBeGreaterThanOrEqual(2);
+      }
+    }
+  });
 });

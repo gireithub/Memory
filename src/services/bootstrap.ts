@@ -83,66 +83,70 @@ export function initAppRuntime(): () => void {
         if (!active) return;
         useSyncStore.getState().setLocalBridge(status);
 
-        // Check if 数字桩.md changed externally on disk
+        // Check if 数字桩.md changed externally on disk (serialized through syncCoordinator queue)
         if (
           status.available &&
           status.pegsMdExists &&
           status.pegsMdMtimeMs &&
           status.pegsMdMtimeMs !== syncCoordinator.getLastKnownPegsMdMtime()
         ) {
-          const diskMd = await fetchPegsMdFromProject();
-          if (!active) return;
-          syncCoordinator.setLastKnownPegsMdMtime(diskMd.mtimeMs ?? status.pegsMdMtimeMs);
+          await syncCoordinator.enqueue(async () => {
+            if (!active) return;
+            const diskMd = await fetchPegsMdFromProject();
+            if (!active) return;
+            syncCoordinator.setLastKnownPegsMdMtime(diskMd.mtimeMs ?? status.pegsMdMtimeMs ?? null);
 
-          const pegState = usePegStore.getState();
-          if (diskMd.exists && diskMd.content) {
-            const parsed = parsePegsMarkdown(diskMd.content);
-            if (parsed.length === 110) {
-              const diskTs = Math.round(diskMd.mtimeMs ?? status.pegsMdMtimeMs ?? Date.now());
-              if (diskMd.content !== pegState.rawMarkdown) {
-                const updatedAt = Math.max(Date.now(), diskTs, pegState.pegsMarkdownUpdatedAt + 1);
-                const reconciled = reconcileDiskMarkdownWithOverrides({
-                  prevMarkdown: pegState.rawMarkdown,
-                  diskMarkdown: diskMd.content,
-                  diskMtimeMs: diskTs,
-                  overrides: pegState.overrides,
-                  now: updatedAt,
-                });
-                await Promise.all([
-                  savePegsMarkdown(diskMd.content, updatedAt),
-                  ...reconciled.clearedOverrideNums.map((num) =>
-                    saveOverride(reconciled.overrides[num])
-                  ),
-                ]);
-                usePegStore.getState().hydrate({
-                  rawMarkdown: diskMd.content,
-                  pegsMarkdownUpdatedAt: updatedAt,
-                  overrides: reconciled.overrides,
-                  mediaAssets: pegState.mediaAssets,
-                  mediaIndex: pegState.mediaIndex,
-                  diskMarkdown: diskMd.content,
-                });
+            const pegState = usePegStore.getState();
+            if (diskMd.exists && diskMd.content) {
+              const parsed = parsePegsMarkdown(diskMd.content);
+              if (parsed.length === 110) {
+                const diskTs = Math.round(diskMd.mtimeMs ?? status.pegsMdMtimeMs ?? Date.now());
+                if (diskMd.content !== pegState.rawMarkdown) {
+                  const updatedAt = Math.max(Date.now(), diskTs, pegState.pegsMarkdownUpdatedAt + 1);
+                  const reconciled = reconcileDiskMarkdownWithOverrides({
+                    prevMarkdown: pegState.rawMarkdown,
+                    diskMarkdown: diskMd.content,
+                    diskMtimeMs: diskTs,
+                    overrides: pegState.overrides,
+                    now: updatedAt,
+                  });
+                  await Promise.all([
+                    savePegsMarkdown(diskMd.content, updatedAt),
+                    ...reconciled.clearedOverrideNums.map((num) =>
+                      saveOverride(reconciled.overrides[num])
+                    ),
+                  ]);
+                  const latestPeg = usePegStore.getState();
+                  usePegStore.getState().hydrate({
+                    rawMarkdown: diskMd.content,
+                    pegsMarkdownUpdatedAt: updatedAt,
+                    overrides: reconciled.overrides,
+                    mediaAssets: latestPeg.mediaAssets,
+                    mediaIndex: latestPeg.mediaIndex,
+                    diskMarkdown: diskMd.content,
+                  });
 
-                if (reconciled.effectiveTrackChanges.length > 0) {
-                  await useProgressStore
-                    .getState()
-                    .applyPegTrackResets(reconciled.effectiveTrackChanges, updatedAt);
-                  useUiStore
-                    .getState()
-                    .toast(
-                      `检测到 数字桩.md 修改，已自动归零重新记忆：${formatPegNumList(
-                        reconciled.effectiveTrackChanges.map((c) => c.num)
-                      )}`,
-                      'info'
-                    );
+                  if (reconciled.effectiveTrackChanges.length > 0) {
+                    await useProgressStore
+                      .getState()
+                      .applyPegTrackResets(reconciled.effectiveTrackChanges, updatedAt);
+                    useUiStore
+                      .getState()
+                      .toast(
+                        `检测到 数字桩.md 修改，已自动归零重新记忆：${formatPegNumList(
+                          reconciled.effectiveTrackChanges.map((c) => c.num)
+                        )}`,
+                        'info'
+                      );
+                  }
+                  syncCoordinator.broadcastStateUpdated();
+                  syncCoordinator.scheduleAfterMutation();
+                } else {
+                  usePegStore.getState().setDiskMarkdown(diskMd.content);
                 }
-                syncCoordinator.broadcastStateUpdated();
-                syncCoordinator.scheduleAfterMutation();
-              } else {
-                usePegStore.getState().setDiskMarkdown(diskMd.content);
               }
             }
-          }
+          });
         }
 
         // Pull Mac sync.json if mtime changed (serialized with Gist via runFocusSync)
@@ -195,12 +199,17 @@ export function initAppRuntime(): () => void {
     syncCoordinator.flushOnPageHide();
   };
 
+  const handleOnline = () => {
+    void syncCoordinator.runFocusSync().catch(() => {});
+  };
+
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', handleVisibilityChange);
   }
   if (typeof window !== 'undefined') {
     window.addEventListener('focus', handleWindowFocus);
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('online', handleOnline);
   }
 
   syncCoordinator.startBroadcastListener();
@@ -244,6 +253,7 @@ export function initAppRuntime(): () => void {
 
       let startupAutoResetNums: string[] = [];
       let initialDiskMd: string | null = null;
+      let startupDiskChanged = false;
 
       if (status.available && status.pegsMdExists) {
         try {
@@ -256,14 +266,16 @@ export function initAppRuntime(): () => void {
                 diskMd.mtimeMs ?? syncCoordinator.getLastKnownPegsMdMtime()
               );
               if (!initialMd || diskMd.content !== initialMd) {
+                startupDiskChanged = true;
                 const diskTs = Math.round(diskMd.mtimeMs ?? Date.now());
                 const resetNow = Date.now();
+                const nextMdTs = Math.max(resetNow, diskTs, initialMdTs + 1);
                 const reconciled = reconcileDiskMarkdownWithOverrides({
                   prevMarkdown: initialMd,
                   diskMarkdown: diskMd.content,
                   diskMtimeMs: diskTs,
                   overrides: initialOverrides,
-                  now: resetNow,
+                  now: nextMdTs,
                 });
 
                 const ovUpdatesMap = new Map<string, CorePegOverride>();
@@ -277,7 +289,8 @@ export function initAppRuntime(): () => void {
                 if (reconciled.effectiveTrackChanges.length > 0) {
                   for (const ch of reconciled.effectiveTrackChanges) {
                     for (const t of ch.tracks) {
-                      initialPegResetAt[makeResetKey(ch.num, t)] = resetNow;
+                      const rKey = makeResetKey(ch.num, t);
+                      initialPegResetAt[rKey] = Math.max(nextMdTs, (initialPegResetAt[rKey] ?? 0) + 1);
                     }
                     const existingOv = initialOverrides[ch.num];
                     if (existingOv) {
@@ -286,7 +299,7 @@ export function initAppRuntime(): () => void {
                       const cleaned = cleanCoreOverride({
                         ...existingOv,
                         flaggedWeakTracks: wt,
-                        updatedAt: Math.max(resetNow, (existingOv.updatedAt ?? 0) + 1),
+                        updatedAt: Math.max(nextMdTs, (existingOv.updatedAt ?? 0) + 1),
                       });
                       initialOverrides[ch.num] = cleaned;
                       ovUpdatesMap.set(ch.num, cleaned);
@@ -306,7 +319,7 @@ export function initAppRuntime(): () => void {
                 }
 
                 initialMd = diskMd.content;
-                initialMdTs = Math.max(diskTs, initialMdTs + 1);
+                initialMdTs = nextMdTs;
                 await Promise.all([
                   savePegsMarkdown(initialMd, initialMdTs),
                   ...Array.from(ovUpdatesMap.values()).map((ov) => saveOverride(ov)),
@@ -349,6 +362,7 @@ export function initAppRuntime(): () => void {
         dailyQuests: data.dailyQuests,
         pegResetAt: initialPegResetAt,
         progressResetAt: data.progressResetAt,
+        deletedReviewLogIds: data.deletedReviewLogIds,
       });
 
       useSyncStore.getState().hydrate({
@@ -360,7 +374,13 @@ export function initAppRuntime(): () => void {
         localBridge: status,
       });
 
+      syncCoordinator.initDirtyFlags(data.gistDirtyFlags);
+      if (startupDiskChanged) {
+        syncCoordinator.markDirtyForSync();
+      }
+
       applyThemeToDocument(data.settings.theme);
+      useSyncStore.getState().setInitError(null);
       useSyncStore.getState().setReady(true);
 
       if (startupAutoResetNums.length > 0) {
@@ -375,6 +395,8 @@ export function initAppRuntime(): () => void {
     } catch (err) {
       console.error('Failed to load IndexedDB:', err);
       if (active) {
+        const msg = err instanceof Error ? err.message : '本机离线存储（IndexedDB）初始化失败';
+        useSyncStore.getState().setInitError(msg);
         useSyncStore.getState().setReady(true);
       }
     }
@@ -390,6 +412,7 @@ export function initAppRuntime(): () => void {
     if (typeof window !== 'undefined') {
       window.removeEventListener('focus', handleWindowFocus);
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('online', handleOnline);
     }
     syncCoordinator.stopBroadcastListener();
   };

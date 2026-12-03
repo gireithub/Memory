@@ -182,6 +182,8 @@ export interface SyncBundleV2 {
   pegResetAt?: Record<string, number>;
   /** Global progress reset watermark (CRDT max-register); logs/sessions/quests older than this are ignored */
   progressResetAt?: number;
+  /** Tombstones for undone review logs so undoReview never resurrects across devices */
+  deletedReviewLogIds?: string[];
   /** Optional inline media for single-file manual export (e.g. for iPhone import) */
   embeddedMedia?: Record<string, MediaAssetRecord>;
 }

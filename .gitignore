@@ -3,8 +3,14 @@ dist/
 data/
 backups/
 sync.json
+sync-core.json
 sync-media.json
 sync-media*.json
+sync *.json
+*.tmp-*
 数字桩.md
+文本.txt
+.env
+.env.*
 .DS_Store
 *.local

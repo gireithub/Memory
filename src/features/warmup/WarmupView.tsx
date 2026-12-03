@@ -5,6 +5,7 @@ import type { DailyQuestStage, WarmupSubMode } from '../../core/dailyQuests';
 import { formatPegSequenceIndex, MAJOR_SYSTEM_RULES } from '../../core/pegParser';
 import { shuffleArray } from '../../core/shuffle';
 import { useCardTapZones } from '../../hooks/useCardTapZones';
+import { usePauseableTimer } from '../../hooks/usePauseableTimer';
 import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
 import { useProgressStore, useUiStore } from '../../stores';
 import type { DailyQuestCompletion } from '../../types/peg';
@@ -160,6 +161,8 @@ export const WarmupView: React.FC = () => {
   const launchNextDailyQuest = useUiStore((s) => s.launchNextDailyQuest);
   const returnToDashboardFromQuest = useUiStore((s) => s.returnToDashboardFromQuest);
   const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
+  const editingPegNum = useUiStore((s) => s.editingPegNum);
+  const toast = useUiStore((s) => s.toast);
 
   const recordStudySession = useProgressStore((s) => s.recordStudySession);
   const completeDailyQuest = useProgressStore((s) => s.completeDailyQuest);
@@ -178,41 +181,55 @@ export const WarmupView: React.FC = () => {
   const [showTable, setShowTable] = useState(false);
   const [undoStack, setUndoStack] = useState<WarmupUndoEntry[]>([]);
 
-  const startedAtRef = useRef<number>(Date.now());
+  const {
+    resetTimer: resetWarmupTimer,
+    readElapsedMs: readWarmupElapsedMs,
+  } = usePauseableTimer(idx < deck.length && Boolean(deck[idx]) && editingPegNum === null);
   const sessionLoggedRef = useRef<boolean>(false);
   const handledNonceRef = useRef<number>(0);
   const isMistakeRetryRef = useRef<boolean>(false);
+  const submittingRef = useRef<boolean>(false);
+  const roundIdRef = useRef<number>(0);
 
   const current = deck[idx];
   const finished = idx >= deck.length;
+
+  useEffect(() => {
+    submittingRef.current = false;
+  }, [idx, revealed, deck.length]);
 
   useEffect(() => {
     setMobileTrainingActive(!finished && Boolean(current));
     return () => setMobileTrainingActive(false);
   }, [current, finished, setMobileTrainingActive]);
 
-  const startQuestDeck = useCallback((stage: DailyQuestStage, customCards?: WarmupCard[]) => {
-    const subMode = stage.warmupSubMode ?? 'digit-to-sound';
-    const nextDeck = (customCards ?? buildWarmupDeck(subMode, stage.questionCount)).map((c) => ({
-      ...c,
-      isRetry: false,
-    }));
-    isMistakeRetryRef.current = Boolean(customCards);
-    setActiveQuest(stage);
-    setQuestResult(null);
-    setMode(subMode);
-    setDeck(nextDeck);
-    setMissedCards([]);
-    setIdx(0);
-    setRevealed(false);
-    setFirstPassed(0);
-    setFirstMissed(0);
-    setRetryCount(0);
-    setRequeueHint(null);
-    setUndoStack([]);
-    startedAtRef.current = Date.now();
-    sessionLoggedRef.current = false;
-  }, []);
+  const startQuestDeck = useCallback(
+    (stage: DailyQuestStage, customCards?: WarmupCard[]) => {
+      roundIdRef.current += 1;
+      const subMode = stage.warmupSubMode ?? 'digit-to-sound';
+      const nextDeck = (customCards ?? buildWarmupDeck(subMode, stage.questionCount)).map((c) => ({
+        ...c,
+        isRetry: false,
+      }));
+      isMistakeRetryRef.current = Boolean(customCards);
+      submittingRef.current = false;
+      setActiveQuest(stage);
+      setQuestResult(null);
+      setMode(subMode);
+      setDeck(nextDeck);
+      setMissedCards([]);
+      setIdx(0);
+      setRevealed(false);
+      setFirstPassed(0);
+      setFirstMissed(0);
+      setRetryCount(0);
+      setRequeueHint(null);
+      setUndoStack([]);
+      resetWarmupTimer();
+      sessionLoggedRef.current = false;
+    },
+    [resetWarmupTimer]
+  );
 
   useEffect(() => {
     if (trainIntent.subTab !== 'warmup') return;
@@ -229,46 +246,74 @@ export const WarmupView: React.FC = () => {
   useEffect(() => {
     if (finished && !sessionLoggedRef.current && firstPassed + firstMissed > 0) {
       sessionLoggedRef.current = true;
+      const capturedRoundId = roundIdRef.current;
       const total = firstPassed + firstMissed;
       void recordStudySession({
         mode: 'warmup',
         track: activeQuest?.track ?? 'en',
-        durationMs: Date.now() - startedAtRef.current,
+        durationMs: readWarmupElapsedMs(),
         totalItems: total,
         correctItems: firstPassed,
         detail: WARMUP_MODE_LABELS[mode],
+      }).catch((err) => {
+        toast(err instanceof Error ? err.message : '热身训练记录保存失败', 'error');
       });
       if (activeQuest) {
         void completeDailyQuest(activeQuest, {
           totalItems: total,
           correctItems: firstPassed,
           isMistakeRetry: isMistakeRetryRef.current,
-        }).then((res) => setQuestResult(res));
+        })
+          .then((res) => {
+            if (roundIdRef.current === capturedRoundId) {
+              setQuestResult(res);
+            }
+          })
+          .catch((err) => {
+            toast(err instanceof Error ? err.message : '热身闯关成绩保存失败', 'error');
+          });
       }
     }
-  }, [activeQuest, completeDailyQuest, finished, firstMissed, firstPassed, mode, recordStudySession]);
+  }, [
+    activeQuest,
+    completeDailyQuest,
+    finished,
+    firstMissed,
+    firstPassed,
+    mode,
+    readWarmupElapsedMs,
+    recordStudySession,
+    toast,
+  ]);
 
-  const restart = useCallback((nextMode: WarmupSubMode) => {
-    const nextDeck = buildWarmupDeck(nextMode);
-    setActiveQuest(null);
-    setQuestResult(null);
-    setMode(nextMode);
-    setDeck(nextDeck);
-    setMissedCards([]);
-    setIdx(0);
-    setRevealed(false);
-    setFirstPassed(0);
-    setFirstMissed(0);
-    setRetryCount(0);
-    setRequeueHint(null);
-    setUndoStack([]);
-    startedAtRef.current = Date.now();
-    sessionLoggedRef.current = false;
-  }, []);
+  const restart = useCallback(
+    (nextMode: WarmupSubMode) => {
+      roundIdRef.current += 1;
+      const nextDeck = buildWarmupDeck(nextMode);
+      isMistakeRetryRef.current = false;
+      submittingRef.current = false;
+      setActiveQuest(null);
+      setQuestResult(null);
+      setMode(nextMode);
+      setDeck(nextDeck);
+      setMissedCards([]);
+      setIdx(0);
+      setRevealed(false);
+      setFirstPassed(0);
+      setFirstMissed(0);
+      setRetryCount(0);
+      setRequeueHint(null);
+      setUndoStack([]);
+      resetWarmupTimer();
+      sessionLoggedRef.current = false;
+    },
+    [resetWarmupTimer]
+  );
 
   const handleJudge = useCallback(
     (ok: boolean) => {
-      if (!revealed || finished || !current) return;
+      if (!revealed || finished || !current || submittingRef.current) return;
+      submittingRef.current = true;
       const snapshot: WarmupUndoEntry = {
         idx,
         deck,

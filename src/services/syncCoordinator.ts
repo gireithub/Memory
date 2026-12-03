@@ -20,6 +20,7 @@ import {
   replaceAllAfterMerge,
   saveGistEtag,
   saveGistSyncConfig,
+  saveGistDirtyFlags,
   saveLastSyncedAt,
   saveLocalGfsSnapshots,
   saveLocalSnapshot,
@@ -90,6 +91,7 @@ export interface CoordinatorSnapshot {
   dailyQuests: Record<string, DailyQuestCompletion>;
   pegResetAt: Record<string, number>;
   progressResetAt: number;
+  deletedReviewLogIds?: string[];
   gistConfig: GistSyncConfig;
   gistEtag: string | null;
   localBridge: LocalBridgeStatus;
@@ -110,6 +112,7 @@ export interface AppliedSyncState {
   dailyQuests: Record<string, DailyQuestCompletion>;
   pegResetAt: Record<string, number>;
   progressResetAt: number;
+  deletedReviewLogIds?: string[];
 }
 
 export interface SyncCoordinatorDeps {
@@ -119,6 +122,7 @@ export interface SyncCoordinatorDeps {
   saveLastSyncedAt: typeof saveLastSyncedAt;
   saveGistSyncConfig: typeof saveGistSyncConfig;
   saveGistEtag: typeof saveGistEtag;
+  saveGistDirtyFlags?: typeof saveGistDirtyFlags;
   saveLocalSnapshot: typeof saveLocalSnapshot;
   saveLocalGfsSnapshots?: typeof saveLocalGfsSnapshots;
   getLocalSnapshotPayload: typeof getLocalSnapshotPayload;
@@ -154,6 +158,8 @@ export type SyncReason = 'manual' | 'startup' | 'focus' | 'mutation';
 export interface SyncCoordinator {
   enqueue: <T>(task: () => Promise<T>) => Promise<T>;
   scheduleAfterMutation: (options?: { mediaChanged?: boolean }) => void;
+  initDirtyFlags: (flags: { core: boolean; media: boolean }) => void;
+  markDirtyForSync: (options?: { mediaChanged?: boolean }) => void;
   scheduleLocalDailySnapshot: () => void;
   cancelPendingMacAutoSave: () => void;
   runStartupSync: () => Promise<void>;
@@ -197,6 +203,7 @@ function defaultGetSnapshot(): CoordinatorSnapshot {
     dailyQuests: prog.dailyQuests,
     pegResetAt: prog.pegResetAt,
     progressResetAt: prog.progressResetAt,
+    deletedReviewLogIds: prog.deletedReviewLogIds,
     gistConfig: sync.gistConfig,
     gistEtag: sync.gistEtag,
     localBridge: sync.localBridge,
@@ -220,6 +227,7 @@ function defaultApplyMergedState(next: AppliedSyncState): void {
     dailyQuests: next.dailyQuests,
     pegResetAt: next.pegResetAt,
     progressResetAt: next.progressResetAt,
+    deletedReviewLogIds: next.deletedReviewLogIds,
   });
   const sync = useSyncStore.getState();
   sync.hydrate({
@@ -245,6 +253,10 @@ function buildCoreBundleFromSnapshot(snap: CoordinatorSnapshot): SyncBundleV2 {
     dailyQuests: snap.dailyQuests,
     pegResetAt: snap.pegResetAt,
     progressResetAt: snap.progressResetAt || undefined,
+    deletedReviewLogIds:
+      snap.deletedReviewLogIds && snap.deletedReviewLogIds.length > 0
+        ? snap.deletedReviewLogIds
+        : undefined,
   });
 }
 
@@ -291,6 +303,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     saveLastSyncedAt,
     saveGistSyncConfig,
     saveGistEtag,
+    saveGistDirtyFlags,
     saveLocalSnapshot,
     saveLocalGfsSnapshots,
     getLocalSnapshotPayload,
@@ -327,8 +340,37 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
   let pendingMac = false;
   let pendingGist = false;
   let localDirtyForMac = false;
+  let localMediaDirtyForMac = false;
   let localDirtyForGist = false;
   let localMediaDirtyForGist = false;
+  let mutationEpoch = 0;
+  let mediaMutationEpoch = 0;
+
+  function persistGistDirtyFlags(): void {
+    if (deps.saveGistDirtyFlags) {
+      void deps.saveGistDirtyFlags({
+        core: localDirtyForGist,
+        media: localMediaDirtyForGist,
+      }).catch(() => {});
+    }
+  }
+
+  function initDirtyFlags(flags: { core: boolean; media: boolean }): void {
+    localDirtyForGist = Boolean(flags.core);
+    localMediaDirtyForGist = Boolean(flags.media);
+  }
+
+  function markDirtyForSync(options?: { mediaChanged?: boolean }): void {
+    mutationEpoch += 1;
+    localDirtyForMac = true;
+    localDirtyForGist = true;
+    if (options?.mediaChanged) {
+      mediaMutationEpoch += 1;
+      localMediaDirtyForMac = true;
+      localMediaDirtyForGist = true;
+    }
+    persistGistDirtyFlags();
+  }
 
   let lastKnownSyncMtime: number | null = null;
   let lastKnownPegsMdMtime: number | null = null;
@@ -584,30 +626,41 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     }
   }
 
+  function hasMissingActiveMedia(
+    mediaIndex: Record<string, MediaIndexEntry>,
+    mediaAssets: Record<string, MediaAssetRecord>
+  ): boolean {
+    for (const [num, entry] of Object.entries(mediaIndex)) {
+      if (!entry.deleted && entry.hash && !mediaAssets[num]?.dataUrl) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async function executeMacSync(options: {
     reason: SyncReason;
     silent: boolean;
   }): Promise<{ summary: MergeSummary; remoteChanged: boolean }> {
-    const snap = deps.getSnapshot();
-    if (!snap.localBridge.available) {
+    const initialSnap = deps.getSnapshot();
+    if (!initialSnap.localBridge.available) {
       if (!options.silent) {
         throw new Error('当前未连接到 Mac 本地同步服务');
       }
-      return { summary: makeEmptySummary(snap), remoteChanged: false };
+      return { summary: makeEmptySummary(initialSnap), remoteChanged: false };
     }
-    if (snap.localBridge.pathError) {
+    if (initialSnap.localBridge.pathError) {
       if (!options.silent) {
-        throw new Error(snap.localBridge.pathError);
+        throw new Error(initialSnap.localBridge.pathError);
       }
-      return { summary: makeEmptySummary(snap), remoteChanged: false };
+      return { summary: makeEmptySummary(initialSnap), remoteChanged: false };
     }
 
     pendingMac = false;
     deps.setAutoSaveState({ status: 'saving', errorMessage: null });
 
     try {
-      const localBundle = buildCoreBundleFromSnapshot(snap);
-      const syncPath = snap.settings.icloudSyncPath;
+      const syncPath = initialSnap.settings.icloudSyncPath;
       const remote = await deps.pullFromMacICloud(syncPath);
 
       if (remote.corrupted) {
@@ -624,11 +677,8 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
 
       deps.setCorruptedSyncInfo(null);
 
-      let finalBundle: SyncBundleV2 = localBundle;
-      let finalMediaAssets: Record<string, MediaAssetRecord> = snap.mediaAssets;
-      let rebuiltCards: Record<CardKey, StoredCardState> = snap.cards;
-      let summary: MergeSummary = makeEmptySummary(snap);
-      let mediaChanged = false;
+      let incomingMedia: Record<string, MediaAssetRecord> = {};
+      let pulledMacMedia = false;
       let remoteNormCore: SyncBundleV2 | null = null;
       let remoteMigratedFromV1 = false;
 
@@ -636,19 +686,39 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
         const remoteNorm = normalizeIncomingSyncBundle(remote.bundle);
         remoteNormCore = remoteNorm.core;
         remoteMigratedFromV1 = remoteNorm.migratedFromV1;
+        incomingMedia = { ...remoteNorm.extractedMedia };
 
-        const diff = computeMediaDiff(localBundle.mediaIndex, remoteNorm.core.mediaIndex);
-        let incomingMedia: Record<string, MediaAssetRecord> = { ...remoteNorm.extractedMedia };
+        const preSnap = deps.getSnapshot();
+        const diff = computeMediaDiff(
+          preSnap.mediaIndex,
+          remoteNorm.core.mediaIndex,
+          preSnap.mediaAssets
+        );
 
-        // Media diff discipline: ONLY fetch sync-media.json when remote has newer/missing images not already extracted
+        // Media diff discipline: ONLY fetch sync-media.json when remote has newer/missing images
         const missingPullNums = diff.needPull.filter((num) => !incomingMedia[num]);
         if (missingPullNums.length > 0) {
           const pulledMedia = await deps.pullMacMedia(syncPath);
+          pulledMacMedia = true;
           if (pulledMedia.exists && pulledMedia.bundle) {
             incomingMedia = { ...incomingMedia, ...pulledMedia.bundle.assets };
           }
         }
+      }
 
+      // Re-read latest snapshot AFTER async remote I/O so concurrent local mutations are never clobbered
+      let snap = deps.getSnapshot();
+      let mergeEpoch = mutationEpoch;
+      let mergeMediaEpoch = mediaMutationEpoch;
+      const localBundle = buildCoreBundleFromSnapshot(snap);
+
+      let finalBundle: SyncBundleV2 = localBundle;
+      let finalMediaAssets: Record<string, MediaAssetRecord> = snap.mediaAssets;
+      let rebuiltCards: Record<CardKey, StoredCardState> = snap.cards;
+      let summary: MergeSummary = makeEmptySummary(snap);
+      let mediaChanged = false;
+
+      if (remote.exists && remote.bundle && isValidSyncBundle(remote.bundle)) {
         const merged = mergeSyncBundles(
           localBundle,
           remote.bundle,
@@ -698,13 +768,47 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
           };
           absorbedDuplicates.push(extra.filename);
         }
+
+        if (!pulledMacMedia && hasMissingActiveMedia(finalBundle.mediaIndex, finalMediaAssets)) {
+          const pulledMedia = await deps.pullMacMedia(syncPath);
+          pulledMacMedia = true;
+          if (pulledMedia.exists && pulledMedia.bundle) {
+            const reMergedMedia = mergeSyncBundles(
+              finalBundle,
+              finalBundle,
+              finalMediaAssets,
+              pulledMedia.bundle.assets
+            );
+            finalMediaAssets = reMergedMedia.mergedMediaAssets;
+            mediaChanged = mediaChanged || Object.keys(pulledMedia.bundle.assets).length > 0;
+          }
+        }
       }
 
       const now = Date.now();
       const mdWrite = await maybeAutoWritePegsMarkdown({ snap, bundle: finalBundle, now });
       finalBundle = mdWrite.bundle;
 
-      const localCoreChanged = !coreBundlesEqual(localBundle, finalBundle);
+      // If local mutations occurred while maybeAutoWritePegsMarkdown awaited, merge them in before persisting
+      if (mutationEpoch !== mergeEpoch) {
+        snap = deps.getSnapshot();
+        mergeEpoch = mutationEpoch;
+        mergeMediaEpoch = mediaMutationEpoch;
+        const latestLocal = buildCoreBundleFromSnapshot(snap);
+        const reMerged = mergeSyncBundles(
+          latestLocal,
+          finalBundle,
+          snap.mediaAssets,
+          finalMediaAssets
+        );
+        finalBundle = reMerged.mergedBundle;
+        finalMediaAssets = reMerged.mergedMediaAssets;
+        rebuiltCards = reMerged.rebuiltCards;
+        mediaChanged = mediaChanged || reMerged.mediaChanged;
+      }
+
+      const currentLocalBundle = buildCoreBundleFromSnapshot(snap);
+      const localCoreChanged = !coreBundlesEqual(currentLocalBundle, finalBundle);
       const localStateChanged = localCoreChanged || mediaChanged || mdWrite.wrote;
 
       if (localStateChanged) {
@@ -715,6 +819,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
         const mergedQuests = finalBundle.dailyQuests ?? {};
         const mergedResets = finalBundle.pegResetAt ?? {};
         const mergedProgressResetAt = finalBundle.progressResetAt ?? 0;
+        const mergedDeletedIds = finalBundle.deletedReviewLogIds ?? [];
 
         await deps.persistMergedState({
           cards: rebuiltCards,
@@ -731,6 +836,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
           dailyQuests: mergedQuests,
           pegResetAt: mergedResets,
           progressResetAt: mergedProgressResetAt,
+          deletedReviewLogIds: mergedDeletedIds,
         });
 
         deps.applyMergedState({
@@ -748,6 +854,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
           dailyQuests: mergedQuests,
           pegResetAt: mergedResets,
           progressResetAt: mergedProgressResetAt,
+          deletedReviewLogIds: mergedDeletedIds,
         });
         broadcastStateUpdated();
       } else {
@@ -772,27 +879,61 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       }
 
       // Media diff discipline: ONLY push sync-media.json if remote media actually needs updating
-      const postDiff = computeMediaDiff(
+      let postDiff = computeMediaDiff(
         finalBundle.mediaIndex,
-        remoteNormCore?.mediaIndex ?? {}
+        remoteNormCore?.mediaIndex ?? {},
+        finalMediaAssets
       );
+      if (
+        postDiff.hasPush &&
+        !pulledMacMedia &&
+        hasMissingActiveMedia(finalBundle.mediaIndex, finalMediaAssets)
+      ) {
+        const pulledMedia = await deps.pullMacMedia(syncPath);
+        if (pulledMedia.exists && pulledMedia.bundle) {
+          const filled = mergeSyncBundles(
+            finalBundle,
+            finalBundle,
+            finalMediaAssets,
+            pulledMedia.bundle.assets
+          );
+          finalMediaAssets = filled.mergedMediaAssets;
+          postDiff = computeMediaDiff(
+            finalBundle.mediaIndex,
+            remoteNormCore?.mediaIndex ?? {},
+            finalMediaAssets
+          );
+        }
+      }
       const hasAnyFinalMedia = Object.keys(finalMediaAssets).length > 0;
+      const safeToPushMedia =
+        !remote.exists ||
+        !hasMissingActiveMedia(remoteNormCore?.mediaIndex ?? {}, finalMediaAssets);
       const needMediaPush =
-        postDiff.hasPush ||
-        (remoteMigratedFromV1 && hasAnyFinalMedia) ||
-        (!remote.exists && hasAnyFinalMedia);
+        safeToPushMedia &&
+        (postDiff.hasPush ||
+          (remoteMigratedFromV1 && hasAnyFinalMedia) ||
+          (!remote.exists && hasAnyFinalMedia));
 
       if (needMediaPush) {
         await deps.pushMacMedia(createSyncMediaBundle(finalMediaAssets, now), syncPath);
       }
 
-      localDirtyForMac = false;
+      if (mutationEpoch === mergeEpoch) {
+        localDirtyForMac = false;
+        if (mediaMutationEpoch === mergeMediaEpoch) {
+          localMediaDirtyForMac = false;
+        }
+      } else {
+        localDirtyForMac = true;
+      }
       deps.setLastSyncedAt(now);
       deps.setAutoSaveState({ status: 'saved', lastSavedAt: now, errorMessage: null });
 
       if (localStateChanged) {
         localDirtyForGist = true;
         if (mediaChanged) localMediaDirtyForGist = true;
+        persistGistDirtyFlags();
       }
 
       if (!options.silent) {
@@ -814,81 +955,93 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     reason: SyncReason;
     silent: boolean;
   }): Promise<{ summary: MergeSummary; remoteChanged: boolean; skippedNotModified?: boolean }> {
-    const snap = deps.getSnapshot();
-    if (!snap.gistConfig.token.trim()) {
+    const initialSnap = deps.getSnapshot();
+    if (!initialSnap.gistConfig.token.trim()) {
       if (!options.silent) {
         throw new Error('请先填写 GitHub Personal Access Token（仅需勾选 gist 权限）');
       }
-      return { summary: makeEmptySummary(snap), remoteChanged: false };
+      return { summary: makeEmptySummary(initialSnap), remoteChanged: false };
     }
 
     pendingGist = false;
     deps.setGistSyncState({ status: 'syncing', errorMessage: null });
 
     try {
-      const localBundle = buildCoreBundleFromSnapshot(snap);
-      const pulled = await deps.pullFromGitHubGist(snap.gistConfig, {
-        etag: snap.gistEtag ?? undefined,
+      const pulled = await deps.pullFromGitHubGist(initialSnap.gistConfig, {
+        etag: initialSnap.gistEtag ?? undefined,
       });
 
       const now = Date.now();
 
       // ETag 304 Not Modified fast path
       if (pulled.notModified) {
-        if (pulled.etag && pulled.etag !== snap.gistEtag) {
+        if (pulled.etag && pulled.etag !== initialSnap.gistEtag) {
           deps.setGistEtag(pulled.etag);
           await deps.saveGistEtag(pulled.etag);
         }
 
         const shouldPushLocalChanges = localDirtyForGist || options.reason === 'mutation';
+        const latestSnap = deps.getSnapshot();
         if (!shouldPushLocalChanges) {
           deps.setGistSyncState({ status: 'synced', lastSyncedAt: now, errorMessage: null });
           if (!options.silent) {
             deps.toast('云端 Gist 已是最新（304 无变更）', 'success');
           }
           return {
-            summary: makeEmptySummary(snap),
+            summary: makeEmptySummary(latestSnap),
             remoteChanged: false,
             skippedNotModified: true,
           };
         }
 
+        const pushEpoch = mutationEpoch;
+        const pushMediaEpoch = mediaMutationEpoch;
+        const latestBundle = buildCoreBundleFromSnapshot(latestSnap);
+        const includeMediaBundle =
+          localMediaDirtyForGist && !hasMissingActiveMedia(latestBundle.mediaIndex, latestSnap.mediaAssets);
+
         // Remote unchanged, push only local mutations (media file only if media was mutated locally)
         const pushed = await deps.pushToGitHubGist(
-          snap.gistConfig,
-          localBundle,
-          localMediaDirtyForGist
-            ? { mediaBundle: createSyncMediaBundle(snap.mediaAssets, now) }
+          latestSnap.gistConfig,
+          latestBundle,
+          includeMediaBundle
+            ? { mediaBundle: createSyncMediaBundle(latestSnap.mediaAssets, now) }
             : undefined
         );
-        if (pushed.etag) {
-          deps.setGistEtag(pushed.etag);
-          await deps.saveGistEtag(pushed.etag);
-        }
+        const nextEtag304 = pushed.etag ?? null;
+        deps.setGistEtag(nextEtag304);
+        await deps.saveGistEtag(nextEtag304);
         await deps.saveLastSyncedAt(now);
-        localDirtyForGist = false;
-        localMediaDirtyForGist = false;
+        if (mutationEpoch === pushEpoch) {
+          localDirtyForGist = false;
+        }
+        if (mediaMutationEpoch === pushMediaEpoch && includeMediaBundle) {
+          localMediaDirtyForGist = false;
+        }
+        persistGistDirtyFlags();
         deps.setLastSyncedAt(now);
         deps.setGistSyncState({ status: 'synced', lastSyncedAt: now, errorMessage: null });
 
         if (!options.silent) {
           deps.toast('私有 Gist 云同步成功：已推送本地最新变更', 'success');
         }
-        return { summary: makeEmptySummary(snap), remoteChanged: false };
+        return { summary: makeEmptySummary(latestSnap), remoteChanged: false };
       }
 
-      let effectiveGistConfig = snap.gistConfig;
-      if (pulled.gistId && pulled.gistId !== snap.gistConfig.gistId) {
-        effectiveGistConfig = { ...snap.gistConfig, gistId: pulled.gistId };
+      let effectiveGistConfig = initialSnap.gistConfig;
+      if (pulled.gistId && pulled.gistId !== initialSnap.gistConfig.gistId) {
+        effectiveGistConfig = { ...initialSnap.gistConfig, gistId: pulled.gistId };
+        deps.setGistConfig(effectiveGistConfig);
+        await deps.saveGistSyncConfig(effectiveGistConfig);
+      } else if (!pulled.exists && !pulled.gistId && initialSnap.gistConfig.gistId) {
+        // Configured Gist was deleted (404) and no replacement found -> clear stale ID so push creates a new one
+        effectiveGistConfig = { ...initialSnap.gistConfig, gistId: '' };
         deps.setGistConfig(effectiveGistConfig);
         await deps.saveGistSyncConfig(effectiveGistConfig);
       }
 
-      let finalBundle: SyncBundleV2 = localBundle;
-      let finalMediaAssets: Record<string, MediaAssetRecord> = snap.mediaAssets;
-      let rebuiltCards: Record<CardKey, StoredCardState> = snap.cards;
-      let summary: MergeSummary = makeEmptySummary(snap);
-      let mediaChanged = false;
+      let incomingMedia: Record<string, MediaAssetRecord> = {};
+      let fetchedGistMedia = false;
       let remoteNormCore: SyncBundleV2 | null = null;
       let remoteMigratedFromV1 = false;
 
@@ -896,9 +1049,14 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
         const remoteNorm = normalizeIncomingSyncBundle(pulled.bundle);
         remoteNormCore = remoteNorm.core;
         remoteMigratedFromV1 = remoteNorm.migratedFromV1;
+        incomingMedia = { ...remoteNorm.extractedMedia };
 
-        const diff = computeMediaDiff(localBundle.mediaIndex, remoteNorm.core.mediaIndex);
-        let incomingMedia: Record<string, MediaAssetRecord> = { ...remoteNorm.extractedMedia };
+        const preSnap = deps.getSnapshot();
+        const diff = computeMediaDiff(
+          preSnap.mediaIndex,
+          remoteNorm.core.mediaIndex,
+          preSnap.mediaAssets
+        );
 
         // Media diff discipline: ONLY fetch/parse memory-peg-media.json when diff.needPull is non-empty!
         const missingPullNums = diff.needPull.filter((num) => !incomingMedia[num]);
@@ -908,11 +1066,26 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
             inlineContent: pulled.remoteMediaInlineContent,
             truncated: pulled.remoteMediaTruncated,
           });
+          fetchedGistMedia = true;
           if (remoteMedia) {
             incomingMedia = { ...incomingMedia, ...remoteMedia.assets };
           }
         }
+      }
 
+      // Re-read latest snapshot AFTER async remote fetch so concurrent edits are never lost
+      let snap = deps.getSnapshot();
+      let mergeEpoch = mutationEpoch;
+      let mergeMediaEpoch = mediaMutationEpoch;
+      const localBundle = buildCoreBundleFromSnapshot(snap);
+
+      let finalBundle: SyncBundleV2 = localBundle;
+      let finalMediaAssets: Record<string, MediaAssetRecord> = snap.mediaAssets;
+      let rebuiltCards: Record<CardKey, StoredCardState> = snap.cards;
+      let summary: MergeSummary = makeEmptySummary(snap);
+      let mediaChanged = false;
+
+      if (pulled.exists && pulled.bundle && isValidSyncBundle(pulled.bundle)) {
         const merged = mergeSyncBundles(
           localBundle,
           pulled.bundle,
@@ -929,45 +1102,29 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       const mdWrite = await maybeAutoWritePegsMarkdown({ snap, bundle: finalBundle, now });
       finalBundle = mdWrite.bundle;
 
-      const localCoreChanged = !coreBundlesEqual(localBundle, finalBundle);
-      const localStateChanged = localCoreChanged || mediaChanged || mdWrite.wrote;
-
-      const needCorePush =
-        !pulled.exists ||
-        !remoteNormCore ||
-        remoteMigratedFromV1 ||
-        !coreBundlesEqual(finalBundle, remoteNormCore);
-
-      const postDiff = computeMediaDiff(
-        finalBundle.mediaIndex,
-        remoteNormCore?.mediaIndex ?? {}
-      );
-      const hasAnyFinalMedia = Object.keys(finalMediaAssets).length > 0;
-      const needMediaPush =
-        postDiff.hasPush ||
-        (remoteMigratedFromV1 && hasAnyFinalMedia) ||
-        (!pulled.hasRemoteMedia && hasAnyFinalMedia);
-
-      let nextEtag: string | null = pulled.etag ?? snap.gistEtag;
-
-      if (needCorePush || needMediaPush) {
-        const pushed = await deps.pushToGitHubGist(
-          effectiveGistConfig,
+      if (mutationEpoch !== mergeEpoch) {
+        snap = deps.getSnapshot();
+        mergeEpoch = mutationEpoch;
+        mergeMediaEpoch = mediaMutationEpoch;
+        const latestLocal = buildCoreBundleFromSnapshot(snap);
+        const reMerged = mergeSyncBundles(
+          latestLocal,
           finalBundle,
-          needMediaPush
-            ? { mediaBundle: createSyncMediaBundle(finalMediaAssets, now) }
-            : undefined
+          snap.mediaAssets,
+          finalMediaAssets
         );
-        if (pushed.gistId && pushed.gistId !== effectiveGistConfig.gistId) {
-          effectiveGistConfig = { ...effectiveGistConfig, gistId: pushed.gistId };
-          deps.setGistConfig(effectiveGistConfig);
-          await deps.saveGistSyncConfig(effectiveGistConfig);
-        }
-        if (pushed.etag) {
-          nextEtag = pushed.etag;
-        }
+        finalBundle = reMerged.mergedBundle;
+        finalMediaAssets = reMerged.mergedMediaAssets;
+        rebuiltCards = reMerged.rebuiltCards;
+        mediaChanged = mediaChanged || reMerged.mediaChanged;
       }
 
+      const currentLocalBundle = buildCoreBundleFromSnapshot(snap);
+      const localCoreChanged = !coreBundlesEqual(currentLocalBundle, finalBundle);
+      const localStateChanged = localCoreChanged || mediaChanged || mdWrite.wrote;
+      let nextEtag: string | null = pulled.etag ?? snap.gistEtag;
+
+      // Persist & apply merged remote state BEFORE pushing back so a push failure never loses pulled data
       if (localStateChanged) {
         const mergedMd = finalBundle.pegsMarkdown ?? snap.rawMarkdown;
         const mergedMdTs = finalBundle.pegsMarkdownUpdatedAt ?? snap.pegsMarkdownUpdatedAt;
@@ -976,6 +1133,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
         const mergedQuests = finalBundle.dailyQuests ?? {};
         const mergedResets = finalBundle.pegResetAt ?? {};
         const mergedProgressResetAt = finalBundle.progressResetAt ?? 0;
+        const mergedDeletedIds = finalBundle.deletedReviewLogIds ?? [];
 
         await deps.persistMergedState({
           cards: rebuiltCards,
@@ -992,6 +1150,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
           dailyQuests: mergedQuests,
           pegResetAt: mergedResets,
           progressResetAt: mergedProgressResetAt,
+          deletedReviewLogIds: mergedDeletedIds,
           gistEtag: nextEtag,
         });
 
@@ -1010,6 +1169,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
           dailyQuests: mergedQuests,
           pegResetAt: mergedResets,
           progressResetAt: mergedProgressResetAt,
+          deletedReviewLogIds: mergedDeletedIds,
         });
         broadcastStateUpdated();
       } else {
@@ -1019,12 +1179,86 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
         }
       }
 
+      const needCorePush =
+        !pulled.exists ||
+        !remoteNormCore ||
+        remoteMigratedFromV1 ||
+        !coreBundlesEqual(finalBundle, remoteNormCore);
+
+      let postDiff = computeMediaDiff(
+        finalBundle.mediaIndex,
+        remoteNormCore?.mediaIndex ?? {},
+        finalMediaAssets
+      );
+      if (
+        postDiff.hasPush &&
+        !fetchedGistMedia &&
+        pulled.hasRemoteMedia &&
+        hasMissingActiveMedia(finalBundle.mediaIndex, finalMediaAssets)
+      ) {
+        const remoteMedia = await deps.fetchGistMediaFile({
+          rawUrl: pulled.remoteMediaRawUrl,
+          inlineContent: pulled.remoteMediaInlineContent,
+          truncated: pulled.remoteMediaTruncated,
+        });
+        if (remoteMedia) {
+          const filled = mergeSyncBundles(
+            finalBundle,
+            finalBundle,
+            finalMediaAssets,
+            remoteMedia.assets
+          );
+          finalMediaAssets = filled.mergedMediaAssets;
+          postDiff = computeMediaDiff(
+            finalBundle.mediaIndex,
+            remoteNormCore?.mediaIndex ?? {},
+            finalMediaAssets
+          );
+        }
+      }
+
+      const hasAnyFinalMedia = Object.keys(finalMediaAssets).length > 0;
+      const safeToPushMedia =
+        !pulled.hasRemoteMedia ||
+        !hasMissingActiveMedia(remoteNormCore?.mediaIndex ?? {}, finalMediaAssets);
+      const needMediaPush =
+        safeToPushMedia &&
+        (postDiff.hasPush ||
+          (remoteMigratedFromV1 && hasAnyFinalMedia) ||
+          (!pulled.hasRemoteMedia && hasAnyFinalMedia));
+
+      if (needCorePush || needMediaPush) {
+        const pushed = await deps.pushToGitHubGist(
+          effectiveGistConfig,
+          finalBundle,
+          needMediaPush
+            ? { mediaBundle: createSyncMediaBundle(finalMediaAssets, now) }
+            : undefined
+        );
+        if (pushed.gistId && pushed.gistId !== effectiveGistConfig.gistId) {
+          effectiveGistConfig = { ...effectiveGistConfig, gistId: pushed.gistId };
+          deps.setGistConfig(effectiveGistConfig);
+          await deps.saveGistSyncConfig(effectiveGistConfig);
+        }
+        nextEtag = pushed.etag ?? null;
+        if (nextEtag !== snap.gistEtag) {
+          await deps.saveGistEtag(nextEtag);
+        }
+      }
+
       if (nextEtag !== snap.gistEtag) {
         deps.setGistEtag(nextEtag);
       }
 
-      localDirtyForGist = false;
-      localMediaDirtyForGist = false;
+      if (mutationEpoch === mergeEpoch) {
+        localDirtyForGist = false;
+        if (mediaMutationEpoch === mergeMediaEpoch) {
+          localMediaDirtyForGist = false;
+        }
+      } else {
+        localDirtyForGist = true;
+      }
+      persistGistDirtyFlags();
       deps.setLastSyncedAt(now);
       deps.setGistSyncState({ status: 'synced', lastSyncedAt: now, errorMessage: null });
 
@@ -1090,11 +1324,15 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     scheduleLocalDailySnapshot();
 
     const snap = deps.getSnapshot();
+    mutationEpoch += 1;
     localDirtyForMac = true;
     localDirtyForGist = true;
     if (options?.mediaChanged) {
+      mediaMutationEpoch += 1;
+      localMediaDirtyForMac = true;
       localMediaDirtyForGist = true;
     }
+    persistGistDirtyFlags();
 
     if (canSyncMac(snap)) {
       pendingMac = true;
@@ -1209,11 +1447,38 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     const snap = deps.getSnapshot();
     if (!canSyncMac(snap)) return false;
     if (!localDirtyForMac && !pendingMac) return false;
+    if (localMediaDirtyForMac) return false;
+
+    const coreBundle = buildCoreBundleFromSnapshot(snap);
+    const coreOnly: SyncBundleV2 = { ...coreBundle };
+    delete coreOnly.embeddedMedia;
+    const probeBytes = new TextEncoder().encode(
+      JSON.stringify({
+        syncPath: snap.settings.icloudSyncPath,
+        bundle: coreOnly,
+        mode: 'beacon',
+        ...(typeof lastKnownSyncMtime === 'number' ? { expectedMtimeMs: lastKnownSyncMtime } : {}),
+      })
+    ).length;
+    if (probeBytes >= 60_000) {
+      return false;
+    }
 
     pendingMac = false;
     localDirtyForMac = false;
-    const coreBundle = buildCoreBundleFromSnapshot(snap);
-    void deps.sendMacKeepaliveFlush(coreBundle, snap.settings.icloudSyncPath);
+    void Promise.resolve(
+      deps.sendMacKeepaliveFlush(coreBundle, snap.settings.icloudSyncPath, lastKnownSyncMtime)
+    )
+      .then((ok) => {
+        if (!ok && !disposed) {
+          localDirtyForMac = true;
+        }
+      })
+      .catch(() => {
+        if (!disposed) {
+          localDirtyForMac = true;
+        }
+      });
     return true;
   }
 
@@ -1265,6 +1530,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
     const restoredSessions = bundle.studySessions ?? [];
     const restoredNotes = bundle.dailyNotes ?? {};
     const restoredQuests = bundle.dailyQuests ?? {};
+    const restoredDeletedIds = bundle.deletedReviewLogIds ?? [];
 
     const restoredCoreBundleInitial = buildSyncBundle({
       deviceId: snap.deviceId,
@@ -1279,6 +1545,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       dailyQuests: restoredQuests,
       pegResetAt: restoredResets,
       progressResetAt: restoredProgressResetAt || undefined,
+      deletedReviewLogIds: restoredDeletedIds.length > 0 ? restoredDeletedIds : undefined,
     });
 
     const mdWrite = await maybeAutoWritePegsMarkdown({
@@ -1306,6 +1573,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       dailyQuests: restoredQuests,
       pegResetAt: restoredResets,
       progressResetAt: restoredProgressResetAt,
+      deletedReviewLogIds: restoredDeletedIds,
     });
 
     deps.applyMergedState({
@@ -1323,6 +1591,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       dailyQuests: restoredQuests,
       pegResetAt: restoredResets,
       progressResetAt: restoredProgressResetAt,
+      deletedReviewLogIds: restoredDeletedIds,
     });
 
     let effectiveSyncMtime = mtimeMs;
@@ -1380,11 +1649,13 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
         }
         localDirtyForGist = false;
         localMediaDirtyForGist = false;
+        persistGistDirtyFlags();
         deps.setGistSyncState({ status: 'synced', lastSyncedAt: now, errorMessage: null });
         gistOverwriteStatus = 'synced';
       } catch (err) {
         gistOverwriteError = err instanceof Error ? err.message : '覆盖云端 Gist 失败';
         localDirtyForGist = true;
+        persistGistDirtyFlags();
         deps.setGistSyncState({ status: 'error', errorMessage: gistOverwriteError });
         gistOverwriteStatus = 'failed';
       }
@@ -1469,6 +1740,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       const mergedQuests = finalBundle.dailyQuests ?? {};
       const mergedResets = finalBundle.pegResetAt ?? {};
       const mergedProgressResetAt = finalBundle.progressResetAt ?? 0;
+      const mergedDeletedIds = finalBundle.deletedReviewLogIds ?? [];
 
       await deps.persistMergedState({
         cards: merged.rebuiltCards,
@@ -1485,6 +1757,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
         dailyQuests: mergedQuests,
         pegResetAt: mergedResets,
         progressResetAt: mergedProgressResetAt,
+        deletedReviewLogIds: mergedDeletedIds,
       });
 
       deps.applyMergedState({
@@ -1502,6 +1775,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
         dailyQuests: mergedQuests,
         pegResetAt: mergedResets,
         progressResetAt: mergedProgressResetAt,
+        deletedReviewLogIds: mergedDeletedIds,
       });
 
       deps.setLastSyncedAt(now);
@@ -1556,6 +1830,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
           dailyQuests: data.dailyQuests,
           pegResetAt: data.pegResetAt,
           progressResetAt: data.progressResetAt,
+          deletedReviewLogIds: data.deletedReviewLogIds,
         });
         deps.setGistConfig(data.gistConfig);
         deps.setGistEtag(data.gistEtag);
@@ -1586,6 +1861,8 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
   return {
     enqueue,
     scheduleAfterMutation,
+    initDirtyFlags,
+    markDirtyForSync,
     scheduleLocalDailySnapshot,
     cancelPendingMacAutoSave,
     runStartupSync,

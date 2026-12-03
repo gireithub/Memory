@@ -13,6 +13,7 @@ import { getPegResetTimestamp, makeCardKey } from '../../core/fsrsEngine';
 import { formatPegSequenceIndex } from '../../core/pegParser';
 import { speakEnglishWord } from '../../core/tts';
 import { useCardTapZones } from '../../hooks/useCardTapZones';
+import { usePauseableTimer } from '../../hooks/usePauseableTimer';
 import { useTrainingShortcuts } from '../../hooks/useTrainingShortcuts';
 import { usePegStore, useProgressStore, useSyncStore, useUiStore } from '../../stores';
 import type { DailyQuestCompletion, Track } from '../../types/peg';
@@ -46,7 +47,9 @@ export const DigitPracticeView: React.FC = () => {
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const returnToDashboardFromQuest = useUiStore((s) => s.returnToDashboardFromQuest);
   const setMobileTrainingActive = useUiStore((s) => s.setMobileTrainingActive);
+  const editingPegNum = useUiStore((s) => s.editingPegNum);
   const setEditingPegNum = useUiStore((s) => s.setEditingPegNum);
+  const toast = useUiStore((s) => s.toast);
 
   const [activeQuest, setActiveQuest] = useState<DailyQuestStage | null>(null);
   const [questResult, setQuestResult] = useState<DailyQuestCompletion | null>(null);
@@ -61,7 +64,6 @@ export const DigitPracticeView: React.FC = () => {
   const [phase, setPhase] = useState<PracticePhase>('setup');
   const [showPegHints, setShowPegHints] = useState<boolean>(true);
   const [storyNotes, setStoryNotes] = useState<Record<number, string>>({});
-  const [memorizeStartedAt, setMemorizeStartedAt] = useState<number>(0);
   const [memorizeElapsedSec, setMemorizeElapsedSec] = useState<number>(0);
 
   // Recall step-by-step
@@ -111,27 +113,43 @@ export const DigitPracticeView: React.FC = () => {
     [chunks.length, pegMap, track]
   );
 
+  const {
+    resetTimer: resetPracticeTimer,
+    readElapsedMs: readPracticeElapsedMs,
+  } = usePauseableTimer((phase === 'memorize' || phase === 'recall') && editingPegNum === null);
+  const submittingRef = useRef<boolean>(false);
+  const roundIdRef = useRef<number>(0);
+
+  useEffect(() => {
+    submittingRef.current = false;
+  }, [recallIdx, chunkRevealed, phase]);
+
   useEffect(() => {
     setMobileTrainingActive(phase === 'recall');
     return () => setMobileTrainingActive(false);
   }, [phase, setMobileTrainingActive]);
 
-  const startQuestPractice = useCallback((stage: DailyQuestStage) => {
-    const raw = stage.practiceDigits || generateRandomDigits(20);
-    setActiveQuest(stage);
-    setQuestResult(null);
-    setSource(stage.practiceSource ?? 'random');
-    setTrack(stage.track);
-    setLength(raw.length);
-    setDigits(raw);
-    setChunkSize(stage.practiceChunkSize ?? 2);
-    setStoryNotes({});
-    setRecallIdx(0);
-    setChunkRevealed(false);
-    setRecallMarks([]);
-    setMemorizeStartedAt(Date.now());
-    setPhase('memorize');
-  }, []);
+  const startQuestPractice = useCallback(
+    (stage: DailyQuestStage) => {
+      roundIdRef.current += 1;
+      submittingRef.current = false;
+      const raw = stage.practiceDigits || generateRandomDigits(20);
+      setActiveQuest(stage);
+      setQuestResult(null);
+      setSource(stage.practiceSource ?? 'random');
+      setTrack(stage.track);
+      setLength(raw.length);
+      setDigits(raw);
+      setChunkSize(stage.practiceChunkSize ?? 2);
+      setStoryNotes({});
+      setRecallIdx(0);
+      setChunkRevealed(false);
+      setRecallMarks([]);
+      resetPracticeTimer();
+      setPhase('memorize');
+    },
+    [resetPracticeTimer]
+  );
 
   useEffect(() => {
     if (trainIntent.subTab !== 'practice') return;
@@ -146,6 +164,8 @@ export const DigitPracticeView: React.FC = () => {
   }, [startQuestPractice, trainIntent]);
 
   const startMemorize = () => {
+    roundIdRef.current += 1;
+    submittingRef.current = false;
     setActiveQuest(null);
     setQuestResult(null);
     let raw = '';
@@ -172,12 +192,12 @@ export const DigitPracticeView: React.FC = () => {
     setRecallIdx(0);
     setChunkRevealed(false);
     setRecallMarks([]);
-    setMemorizeStartedAt(Date.now());
+    resetPracticeTimer();
     setPhase('memorize');
   };
 
   const enterRecall = () => {
-    setMemorizeElapsedSec(Math.max(1, Math.round((Date.now() - memorizeStartedAt) / 1000)));
+    setMemorizeElapsedSec(Math.max(1, Math.round(readPracticeElapsedMs() / 1000)));
     setRecallIdx(0);
     setChunkRevealed(false);
     setRecallMarks([]);
@@ -186,12 +206,14 @@ export const DigitPracticeView: React.FC = () => {
 
   const markRecall = useCallback(
     (ok: boolean) => {
-      if (phase !== 'recall' || !chunkRevealed) return;
+      if (phase !== 'recall' || !chunkRevealed || submittingRef.current) return;
+      submittingRef.current = true;
       const next = [...recallMarks, ok];
       setRecallMarks(next);
       setChunkRevealed(false);
       if (recallIdx + 1 >= chunks.length) {
         setPhase('result');
+        const capturedRoundId = roundIdRef.current;
         const correctCount = next.filter(Boolean).length;
         const sourceLabel =
           activeQuest?.practiceRangeLabel ??
@@ -199,10 +221,12 @@ export const DigitPracticeView: React.FC = () => {
         void recordStudySession({
           mode: 'practice',
           track,
-          durationMs: Date.now() - memorizeStartedAt,
+          durationMs: readPracticeElapsedMs(),
           totalItems: chunks.length,
           correctItems: correctCount,
           detail: activeQuest?.practiceRangeLabel ? sourceLabel : `${sourceLabel} ${digits.length} 位`,
+        }).catch((err) => {
+          toast(err instanceof Error ? err.message : '数字串训练记录保存失败', 'error');
         });
 
         // Gentle contextual feedback: boost review priority for missed chunks without resetting mature stability
@@ -219,7 +243,7 @@ export const DigitPracticeView: React.FC = () => {
               responseMs: settings.targetResponseMs * 2,
               mode: 'practice',
               isContextFeedback: true,
-            });
+            }).catch(() => {});
           }
         }
 
@@ -227,7 +251,15 @@ export const DigitPracticeView: React.FC = () => {
           void completeDailyQuest(activeQuest, {
             totalItems: chunks.length,
             correctItems: correctCount,
-          }).then((res) => setQuestResult(res));
+          })
+            .then((res) => {
+              if (roundIdRef.current === capturedRoundId) {
+                setQuestResult(res);
+              }
+            })
+            .catch((err) => {
+              toast(err instanceof Error ? err.message : '闯关成绩保存失败', 'error');
+            });
         }
       } else {
         setRecallIdx((i) => i + 1);
@@ -239,14 +271,15 @@ export const DigitPracticeView: React.FC = () => {
       chunks,
       completeDailyQuest,
       digits.length,
-      memorizeStartedAt,
       phase,
+      readPracticeElapsedMs,
       recallIdx,
       recallMarks,
       recordReview,
       recordStudySession,
       settings.targetResponseMs,
       source,
+      toast,
       track,
     ]
   );
@@ -342,7 +375,14 @@ export const DigitPracticeView: React.FC = () => {
                 <button
                   key={s.id}
                   type="button"
-                  onClick={() => setSource(s.id)}
+                  onClick={() => {
+                    setSource(s.id);
+                    if (s.id === 'random' && ![8, 12, 20, 40].includes(length)) {
+                      setLength(12);
+                    } else if (s.id === 'pi' && ![20, 40, 60, 100].includes(length)) {
+                      setLength(20);
+                    }
+                  }}
                   className={`touch-btn py-2 rounded-xl text-xs sm:text-sm font-semibold border transition-colors cursor-pointer ${
                     source === s.id
                       ? 'bg-indigo-600 text-white border-indigo-600'

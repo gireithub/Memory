@@ -96,18 +96,96 @@ export function isValidMediaAssetRecord(data: unknown): data is MediaAssetRecord
   return true;
 }
 
+const VALID_TRACKS = new Set(['zh', 'en', 'both']);
+const VALID_DIRECTIONS = new Set(['forward', 'reverse']);
+const VALID_MODES = new Set(['flashcard', 'speed', 'warmup', 'practice']);
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isValidReviewLogEntry(entry: unknown): boolean {
+  if (!isRecord(entry)) return false;
+  if (typeof entry.id !== 'string' || entry.id.length === 0) return false;
+  if (typeof entry.cardKey !== 'string' || entry.cardKey.length === 0) return false;
+  if (typeof entry.num !== 'string' || entry.num.length === 0) return false;
+  if (typeof entry.track !== 'string' || !VALID_TRACKS.has(entry.track)) return false;
+  if (typeof entry.direction !== 'string' || !VALID_DIRECTIONS.has(entry.direction)) return false;
+  if (entry.rating !== 1 && entry.rating !== 2 && entry.rating !== 3 && entry.rating !== 4) return false;
+  if (!isFiniteNum(entry.responseMs) || !isFiniteNum(entry.ts)) return false;
+  if (typeof entry.mode !== 'string' || !VALID_MODES.has(entry.mode)) return false;
+  return true;
+}
+
+function isValidOverrideEntry(entry: unknown): boolean {
+  if (!isRecord(entry)) return false;
+  if (typeof entry.num !== 'string' || entry.num.length === 0) return false;
+  if (entry.updatedAt !== undefined && !isFiniteNum(entry.updatedAt)) return false;
+  return true;
+}
+
+function isValidStudySessionEntry(entry: unknown): boolean {
+  if (!isRecord(entry)) return false;
+  if (typeof entry.id !== 'string' || entry.id.length === 0) return false;
+  if (!isFiniteNum(entry.ts)) return false;
+  if (!isFiniteNum(entry.durationMs)) return false;
+  if (!isFiniteNum(entry.totalItems) || !isFiniteNum(entry.correctItems)) return false;
+  return true;
+}
+
+function isValidDailyNoteEntry(entry: unknown): boolean {
+  if (!isRecord(entry)) return false;
+  if (typeof entry.date !== 'string' || entry.date.length === 0) return false;
+  if (typeof entry.content !== 'string') return false;
+  if (entry.updatedAt !== undefined && !isFiniteNum(entry.updatedAt)) return false;
+  return true;
+}
+
+function isValidDailyQuestEntry(entry: unknown): boolean {
+  if (!isRecord(entry)) return false;
+  if (typeof entry.key !== 'string' || entry.key.length === 0) return false;
+  if (!isFiniteNum(entry.completedAt)) return false;
+  return true;
+}
+
 function hasValidOptionalCoreFields(data: Record<string, unknown>): boolean {
   if (data.pegsMarkdown !== undefined && typeof data.pegsMarkdown !== 'string') return false;
   if (
     data.pegsMarkdownUpdatedAt !== undefined &&
-    (typeof data.pegsMarkdownUpdatedAt !== 'number' || !Number.isFinite(data.pegsMarkdownUpdatedAt))
+    !isFiniteNum(data.pegsMarkdownUpdatedAt)
   ) {
     return false;
   }
-  if (data.studySessions !== undefined && !Array.isArray(data.studySessions)) return false;
-  if (data.dailyNotes !== undefined && !isRecord(data.dailyNotes)) return false;
-  if (data.dailyQuests !== undefined && !isRecord(data.dailyQuests)) return false;
-  if (data.pegResetAt !== undefined && !isRecord(data.pegResetAt)) return false;
+  if (data.studySessions !== undefined) {
+    if (!Array.isArray(data.studySessions)) return false;
+    for (const s of data.studySessions) {
+      if (!isValidStudySessionEntry(s)) return false;
+    }
+  }
+  if (data.dailyNotes !== undefined) {
+    if (!isRecord(data.dailyNotes)) return false;
+    for (const n of Object.values(data.dailyNotes)) {
+      if (!isValidDailyNoteEntry(n)) return false;
+    }
+  }
+  if (data.dailyQuests !== undefined) {
+    if (!isRecord(data.dailyQuests)) return false;
+    for (const q of Object.values(data.dailyQuests)) {
+      if (!isValidDailyQuestEntry(q)) return false;
+    }
+  }
+  if (data.pegResetAt !== undefined) {
+    if (!isRecord(data.pegResetAt)) return false;
+    for (const ts of Object.values(data.pegResetAt)) {
+      if (!isFiniteNum(ts) || ts < 0) return false;
+    }
+  }
+  if (data.deletedReviewLogIds !== undefined) {
+    if (!Array.isArray(data.deletedReviewLogIds)) return false;
+    for (const id of data.deletedReviewLogIds) {
+      if (typeof id !== 'string' || id.length === 0) return false;
+    }
+  }
   return true;
 }
 
@@ -115,11 +193,17 @@ export function isValidSyncBundleV1(data: unknown): data is SyncBundleV1 {
   if (!isRecord(data)) return false;
   if (data.version !== 1) return false;
   if (!Array.isArray(data.reviewLogs)) return false;
+  for (const log of data.reviewLogs) {
+    if (!isValidReviewLogEntry(log)) return false;
+  }
   if (!isRecord(data.overrides)) return false;
+  for (const ov of Object.values(data.overrides)) {
+    if (!isValidOverrideEntry(ov)) return false;
+  }
   if (!isRecord(data.settings)) return false;
   if (
     data.exportedAt !== undefined &&
-    (typeof data.exportedAt !== 'number' || !Number.isFinite(data.exportedAt))
+    !isFiniteNum(data.exportedAt)
   ) {
     return false;
   }
@@ -130,19 +214,23 @@ export function isValidSyncBundleV1(data: unknown): data is SyncBundleV1 {
 export function isValidSyncBundleV2(data: unknown): data is SyncBundleV2 {
   if (!isRecord(data)) return false;
   if (data.version !== 2) return false;
-  if (typeof data.exportedAt !== 'number' || !Number.isFinite(data.exportedAt)) return false;
+  if (!isFiniteNum(data.exportedAt)) return false;
   if (typeof data.deviceId !== 'string') return false;
   if (!Array.isArray(data.reviewLogs)) return false;
+  for (const log of data.reviewLogs) {
+    if (!isValidReviewLogEntry(log)) return false;
+  }
   if (!isRecord(data.overrides)) return false;
+  for (const ov of Object.values(data.overrides)) {
+    if (!isValidOverrideEntry(ov)) return false;
+  }
   if (!isRecord(data.mediaIndex)) return false;
   if (!isRecord(data.settings)) return false;
   if (!hasValidOptionalCoreFields(data)) return false;
 
   if (
     data.progressResetAt !== undefined &&
-    (typeof data.progressResetAt !== 'number' ||
-      !Number.isFinite(data.progressResetAt) ||
-      data.progressResetAt < 0)
+    (!isFiniteNum(data.progressResetAt) || data.progressResetAt < 0)
   ) {
     return false;
   }
@@ -312,6 +400,10 @@ export function normalizeIncomingSyncBundle(raw: unknown): NormalizedSyncBundle 
     }
   }
 
+  const deletedReviewLogIds = Array.isArray(raw.deletedReviewLogIds)
+    ? Array.from(new Set(raw.deletedReviewLogIds.filter((id) => typeof id === 'string' && id.length > 0))).sort()
+    : undefined;
+
   const core: SyncBundleV2 = {
     version: 2,
     exportedAt: raw.exportedAt,
@@ -331,6 +423,7 @@ export function normalizeIncomingSyncBundle(raw: unknown): NormalizedSyncBundle 
     ...(typeof raw.progressResetAt === 'number' && raw.progressResetAt > 0
       ? { progressResetAt: raw.progressResetAt }
       : {}),
+    ...(deletedReviewLogIds && deletedReviewLogIds.length > 0 ? { deletedReviewLogIds } : {}),
   };
 
   return {
@@ -346,13 +439,22 @@ export function normalizeIncomingSyncBundle(raw: unknown): NormalizedSyncBundle 
  */
 export function computeMediaDiff(
   localIndex: Record<string, MediaIndexEntry> = {},
-  remoteIndex: Record<string, MediaIndexEntry> = {}
+  remoteIndex: Record<string, MediaIndexEntry> = {},
+  localAssets?: Record<string, MediaAssetRecord>
 ): MediaDiffResult {
   const allNums = new Set<string>([...Object.keys(localIndex), ...Object.keys(remoteIndex)]);
   const needPull: string[] = [];
   const needPush: string[] = [];
   const remoteDeleted: string[] = [];
   const localDeleted: string[] = [];
+
+  const hasValidLocalAsset = (num: string, expectedHash: string): boolean => {
+    if (!localAssets) return true;
+    const asset = localAssets[num];
+    if (!asset || !asset.dataUrl) return false;
+    const assetHash = asset.hash || hashDataUrl(asset.dataUrl);
+    return assetHash === expectedHash;
+  };
 
   for (const num of allNums) {
     const loc = localIndex[num];
@@ -366,7 +468,7 @@ export function computeMediaDiff(
     }
 
     if (loc && !rem) {
-      if (!loc.deleted && loc.hash) {
+      if (!loc.deleted && loc.hash && hasValidLocalAsset(num, loc.hash)) {
         needPush.push(num);
       }
       continue;
@@ -377,8 +479,11 @@ export function computeMediaDiff(
     const locDel = Boolean(loc.deleted);
     const remDel = Boolean(rem.deleted);
 
-    // Identical content/deleted state regardless of timestamp -> no binary transfer needed
+    // Identical content/deleted state -> check binary entity presence if localAssets supplied
     if (locDel === remDel && loc.hash === rem.hash) {
+      if (!locDel && loc.hash && !hasValidLocalAsset(num, loc.hash)) {
+        needPull.push(num);
+      }
       continue;
     }
 
@@ -387,7 +492,7 @@ export function computeMediaDiff(
         if (!locDel) {
           remoteDeleted.push(num);
         }
-      } else if (rem.hash && rem.hash !== loc.hash) {
+      } else if (rem.hash && (rem.hash !== loc.hash || !hasValidLocalAsset(num, rem.hash))) {
         needPull.push(num);
       }
     } else {
@@ -397,7 +502,12 @@ export function computeMediaDiff(
           localDeleted.push(num);
         }
       } else if (loc.hash && (remDel || loc.hash !== rem.hash)) {
-        needPush.push(num);
+        if (hasValidLocalAsset(num, loc.hash)) {
+          needPush.push(num);
+        } else if (!remDel && rem.hash) {
+          // Local lacks binary (e.g. imported sync-core.json); pull remote binary instead of overwriting it
+          needPull.push(num);
+        }
       }
     }
   }
@@ -518,6 +628,7 @@ export function coreBundlesEqual(a: SyncBundleV2, b: SyncBundleV2): boolean {
   if (!deepEqual(a.dailyNotes ?? {}, b.dailyNotes ?? {})) return false;
   if (!deepEqual(a.dailyQuests ?? {}, b.dailyQuests ?? {})) return false;
   if (!deepEqual(a.pegResetAt ?? {}, b.pegResetAt ?? {})) return false;
+  if (!deepEqual(a.deletedReviewLogIds ?? [], b.deletedReviewLogIds ?? [])) return false;
   if (!deepEqual(a.settings, b.settings)) return false;
 
   return true;

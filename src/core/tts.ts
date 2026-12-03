@@ -4,19 +4,41 @@ export interface VoiceOption {
   localService: boolean;
 }
 
+let cachedVoices: SpeechSynthesisVoice[] = [];
+let voicesWarmed = false;
+
+function normalizeLang(lang: string): string {
+  return lang.toLowerCase().replace(/_/g, '-');
+}
+
 export function isTtsSupported(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
 }
 
-export function listEnglishVoices(): VoiceOption[] {
+function getAvailableVoices(): SpeechSynthesisVoice[] {
   if (!isTtsSupported()) return [];
-  const voices = window.speechSynthesis.getVoices();
+  const synth = window.speechSynthesis;
+  if (!voicesWarmed && typeof synth.addEventListener === 'function') {
+    voicesWarmed = true;
+    synth.addEventListener('voiceschanged', () => {
+      cachedVoices = synth.getVoices();
+    });
+  }
+  const latest = synth.getVoices();
+  if (latest.length > 0) {
+    cachedVoices = latest;
+  }
+  return cachedVoices;
+}
+
+export function listEnglishVoices(): VoiceOption[] {
+  const voices = getAvailableVoices();
   return voices
-    .filter((v) => v.lang.toLowerCase().startsWith('en'))
+    .filter((v) => normalizeLang(v.lang).startsWith('en'))
     .sort((a, b) => {
       // Prefer en-US voices first
-      const aUs = a.lang.toLowerCase().startsWith('en-us') ? 0 : 1;
-      const bUs = b.lang.toLowerCase().startsWith('en-us') ? 0 : 1;
+      const aUs = normalizeLang(a.lang).startsWith('en-us') ? 0 : 1;
+      const bUs = normalizeLang(b.lang).startsWith('en-us') ? 0 : 1;
       if (aUs !== bUs) return aUs - bUs;
       return a.name.localeCompare(b.name);
     })
@@ -31,15 +53,19 @@ export function speakEnglishWord(text: string, opts?: { rate?: number; voiceName
     utterance.lang = 'en-US';
     utterance.rate = opts?.rate ?? 0.95;
 
-    const voices = window.speechSynthesis.getVoices();
-    if (opts?.voiceName) {
-      const exact = voices.find((v) => v.name === opts.voiceName);
-      if (exact) utterance.voice = exact;
+    const voices = getAvailableVoices();
+    const exact = opts?.voiceName ? voices.find((v) => v.name === opts.voiceName) : undefined;
+    if (exact) {
+      utterance.voice = exact;
     } else {
       const preferred =
-        voices.find((v) => v.lang === 'en-US' && /Samantha|Alex|Ava|Allison|Google US English/i.test(v.name)) ||
-        voices.find((v) => v.lang === 'en-US') ||
-        voices.find((v) => v.lang.startsWith('en'));
+        voices.find(
+          (v) =>
+            normalizeLang(v.lang).startsWith('en-us') &&
+            /Samantha|Alex|Ava|Allison|Google US English/i.test(v.name)
+        ) ||
+        voices.find((v) => normalizeLang(v.lang).startsWith('en-us')) ||
+        voices.find((v) => normalizeLang(v.lang).startsWith('en'));
       if (preferred) utterance.voice = preferred;
     }
 

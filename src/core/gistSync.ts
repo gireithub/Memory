@@ -113,11 +113,14 @@ function throwForGistHttpError(res: Response, actionLabel: string): never {
   if (res.status === 429) {
     throw new Error('GitHub API 触发限流（HTTP 429），请稍后再试');
   }
-  if (res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0') {
-    throw new Error('GitHub API 配额已用尽，请稍后再试');
-  }
-  if (res.status === 401 || res.status === 403) {
+  if (res.status === 403) {
+    if (res.headers.get('x-ratelimit-remaining') === '0' || res.headers.get('retry-after')) {
+      throw new Error('GitHub API 配额已用尽或触发二级限流，请稍后再试');
+    }
     throw new Error('GitHub Token 无效或缺少 gist 权限');
+  }
+  if (res.status === 401) {
+    throw new Error('GitHub Token 无效或已过期');
   }
   throw new Error(`${actionLabel}（HTTP ${res.status}）`);
 }
@@ -126,24 +129,30 @@ export async function findExistingSyncGist(
   token: string,
   options?: GistRequestOptions
 ): Promise<string | null> {
-  const res = await fetchWithRetry(
-    `${GIST_API_BASE}/gists?per_page=50`,
-    {
-      headers: authHeaders(token),
-    },
-    options
-  );
-  if (!res.ok) {
-    throwForGistHttpError(res, '查询 GitHub Gist 列表失败');
+  const perPage = 100;
+  const maxPages = 10;
+  for (let page = 1; page <= maxPages; page += 1) {
+    const res = await fetchWithRetry(
+      `${GIST_API_BASE}/gists?per_page=${perPage}&page=${page}`,
+      {
+        headers: authHeaders(token),
+      },
+      options
+    );
+    if (!res.ok) {
+      throwForGistHttpError(res, '查询 GitHub Gist 列表失败');
+    }
+    const list = (await res.json()) as GitHubGistResponse[];
+    const found = list.find((g) => Boolean(g.files && g.files[GIST_SYNC_FILENAME]));
+    if (found) return found.id;
+    if (list.length < perPage) break;
   }
-  const list = (await res.json()) as GitHubGistResponse[];
-  const found = list.find((g) => Boolean(g.files && g.files[GIST_SYNC_FILENAME]));
-  return found ? found.id : null;
+  return null;
 }
 
 export async function pullFromGitHubGist(
   config: GistSyncConfig,
-  options?: GistRequestOptions & { etag?: string }
+  options?: GistRequestOptions & { etag?: string; allowRetry404?: boolean }
 ): Promise<GistPullResult> {
   const token = config.token.trim();
   if (!token) {
@@ -184,14 +193,17 @@ export async function pullFromGitHubGist(
   }
 
   if (res.status === 404) {
+    if (options?.allowRetry404 === false) {
+      return { exists: false, gistId: '', bundle: null };
+    }
     // Gist deleted or wrong ID -> try searching by filename once (without stale ETag)
     const existing = await findExistingSyncGist(token, options);
-    if (!existing) {
+    if (!existing || existing === gistId) {
       return { exists: false, gistId: '', bundle: null };
     }
     return pullFromGitHubGist(
       { ...config, gistId: existing },
-      { timeoutMs: options?.timeoutMs, retryDelayMs: options?.retryDelayMs }
+      { timeoutMs: options?.timeoutMs, retryDelayMs: options?.retryDelayMs, allowRetry404: false }
     );
   }
 

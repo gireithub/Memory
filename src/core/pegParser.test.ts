@@ -346,6 +346,28 @@ describe('pegParser (synthetic fixtures for CI without private pegs file)', () =
     expect(formatPegSequenceNum(100, 110)).toBe('100');
     expect(formatPegSequenceNum(110, 110)).toBe('110');
   });
+
+  it('preserves CRLF line endings, handles special punctuation round-trip, and highlights scow cleanly', () => {
+    const crlfMd = '# header\r\n- 07--示例零七(提示(内))--cat\'s (猫, 猫咪,/kæts/,s-k)\r\n';
+    const parsed = parsePegsMarkdown(crlfMd);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toMatchObject({
+      num: '07',
+      zhWord: '示例零七',
+      zhHint: '提示(内)',
+      enWord: "cat's",
+      enMeaning: '猫, 猫咪',
+      enKK: 'kæts',
+      enCode: 's-k',
+    });
+
+    const out = serializePegsMarkdown(crlfMd, parsed);
+    expect(out).toBe(crlfMd);
+
+    const scowSegs = highlightMajorWord('scow', '07', 's-k');
+    const scowDigits = scowSegs.filter((s) => s.highlighted).map((s) => `${s.digit}:${s.text}`);
+    expect(scowDigits).toEqual(['0:s', '7:c']);
+  });
 });
 
 describe.runIf(hasLocalRealMd)('local private 数字桩.md integrity check', () => {

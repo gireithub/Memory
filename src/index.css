@@ -64,12 +64,23 @@
     border-color: var(--border-hairline-strong);
   }
 
-  /* Viewport locking for mobile training screens (iPhone 17 safe-area cockpit) */
+  /* Viewport locking for mobile training screens (iPhone 17 safe-area cockpit; scrollable on short landscape screens) */
   .dvh-stage {
     min-height: 100dvh;
     height: 100dvh;
     display: flex;
     flex-direction: column;
+  }
+
+  .training-stage-lock {
+    min-height: 100dvh;
+  }
+
+  @media (min-height: 540px) {
+    .training-stage-lock {
+      height: 100dvh;
+      overflow: hidden;
+    }
   }
 }
 

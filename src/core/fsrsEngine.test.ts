@@ -4,6 +4,7 @@ import {
   buildCardLogIndex,
   computePegMastery,
   makeCardKey,
+  normalizeFsrsCard,
   replayLogsToCardStates,
   updateCardLogIndex,
 } from './fsrsEngine';
@@ -428,5 +429,70 @@ describe('fsrsEngine', () => {
     const r88 = applyReviewToCard(undefined, logs[0], 0.88);
     const r95 = applyReviewToCard(undefined, logs[0], 0.95);
     expect(r95.card.due.getTime()).toBeLessThan(r88.card.due.getTime());
+  });
+
+  it('normalizeFsrsCard keeps nullish last_review undefined instead of epoch 0', () => {
+    const raw = {
+      due: '2026-12-01T00:00:00.000Z',
+      stability: 0,
+      difficulty: 0,
+      elapsed_days: 0,
+      scheduled_days: 0,
+      reps: 0,
+      lapses: 0,
+      state: 0,
+      last_review: null,
+    } as unknown as Parameters<typeof normalizeFsrsCard>[0];
+    const normalized = normalizeFsrsCard(raw);
+    expect(normalized.last_review).toBeUndefined();
+  });
+
+  it('ignores contextFeedback on unseen cards and sorts out-of-order logs in buildCardLogIndex', () => {
+    const kUnseen = makeCardKey('12', 'zh', 'forward');
+    const kSeen = makeCardKey('13', 'zh', 'forward');
+    const t0 = new Date('2026-12-01T08:00:00Z').getTime();
+
+    const idx = buildCardLogIndex([
+      {
+        id: 'ctx-unseen',
+        cardKey: kUnseen,
+        num: '12',
+        track: 'zh',
+        direction: 'forward',
+        rating: 1,
+        responseMs: 900,
+        mode: 'speed',
+        ts: t0,
+        isContextFeedback: true,
+      },
+      // Later timestamp appears BEFORE earlier timestamp in array
+      {
+        id: 'seen-2',
+        cardKey: kSeen,
+        num: '13',
+        track: 'zh',
+        direction: 'forward',
+        rating: 4,
+        responseMs: 800,
+        mode: 'flashcard',
+        ts: t0 + 2000,
+      },
+      {
+        id: 'seen-1',
+        cardKey: kSeen,
+        num: '13',
+        track: 'zh',
+        direction: 'forward',
+        rating: 1,
+        responseMs: 1200,
+        mode: 'flashcard',
+        ts: t0 + 1000,
+      },
+    ]);
+
+    expect(idx.has(kUnseen)).toBe(false);
+    const seen = idx.get(kSeen);
+    expect(seen?.lastRating).toBe(4);
+    expect(seen?.recentRatings).toEqual([1, 4]);
   });
 });

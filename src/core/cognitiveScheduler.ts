@@ -166,33 +166,43 @@ export function prioritizeDueQueue<T extends PrioritizedDueCandidate>(params: {
   critical.sort((a, b) => {
     const aCtx = a.metrics.contextMissAt !== null && nowMs - a.metrics.contextMissAt <= 7 * DAY_MS ? 0.04 : 0;
     const bCtx = b.metrics.contextMissAt !== null && nowMs - b.metrics.contextMissAt <= 7 * DAY_MS ? 0.04 : 0;
-    const aScore = (a.metrics.retrievability ?? 0.85) + aCtx + deterministicUnitJitter(`${seedKey}:c:${a.num}`) * 0.01;
-    const bScore = (b.metrics.retrievability ?? 0.85) + bCtx + deterministicUnitJitter(`${seedKey}:c:${b.num}`) * 0.01;
+    const aScore = (a.metrics.retrievability ?? 0.85) + aCtx + deterministicUnitJitter(`${seedKey}:c:${a.num}:${a.direction}`) * 0.01;
+    const bScore = (b.metrics.retrievability ?? 0.85) + bCtx + deterministicUnitJitter(`${seedKey}:c:${b.num}:${b.direction}`) * 0.01;
     return bScore - aScore;
   });
 
   // Deep decay band: descending R (closest to recoverable first)
   deepDecay.sort((a, b) => {
-    const aScore = (a.metrics.retrievability ?? 0.5) + deterministicUnitJitter(`${seedKey}:d:${a.num}`) * 0.01;
-    const bScore = (b.metrics.retrievability ?? 0.5) + deterministicUnitJitter(`${seedKey}:d:${b.num}`) * 0.01;
+    const aScore = (a.metrics.retrievability ?? 0.5) + deterministicUnitJitter(`${seedKey}:d:${a.num}:${a.direction}`) * 0.01;
+    const bScore = (b.metrics.retrievability ?? 0.5) + deterministicUnitJitter(`${seedKey}:d:${b.num}:${b.direction}`) * 0.01;
     return bScore - aScore;
   });
 
   const spreadCritical = spreadSameGroupAdjacent(critical);
   const spreadDeepDecay = spreadSameGroupAdjacent(deepDecay);
 
-  // Interleave 4 critical : 1 deep-decay
-  const interleaved: T[] = [];
-  let ci = 0;
-  let di = 0;
-  while (ci < spreadCritical.length || di < spreadDeepDecay.length) {
-    for (let k = 0; k < 4 && ci < spreadCritical.length; k += 1) {
-      interleaved.push(spreadCritical[ci]);
-      ci += 1;
+  // Interleave 4 critical : 1 deep-decay while avoiding same-group collisions at splice boundaries
+  const critPool = [...spreadCritical];
+  const deepPool = [...spreadDeepDecay];
+  const pullNonClumping = (pool: T[], prevGroup: string | undefined): T | undefined => {
+    if (pool.length === 0) return undefined;
+    if (!prevGroup) return pool.shift();
+    const idx = pool.findIndex((item) => item.group !== prevGroup);
+    if (idx > 0) {
+      return pool.splice(idx, 1)[0];
     }
-    if (di < spreadDeepDecay.length) {
-      interleaved.push(spreadDeepDecay[di]);
-      di += 1;
+    return pool.shift();
+  };
+
+  const interleaved: T[] = [];
+  while (critPool.length > 0 || deepPool.length > 0) {
+    for (let k = 0; k < 4 && critPool.length > 0; k += 1) {
+      const picked = pullNonClumping(critPool, interleaved[interleaved.length - 1]?.group);
+      if (picked) interleaved.push(picked);
+    }
+    if (deepPool.length > 0) {
+      const picked = pullNonClumping(deepPool, interleaved[interleaved.length - 1]?.group);
+      if (picked) interleaved.push(picked);
     }
   }
 
@@ -419,16 +429,25 @@ export function pickConfusionDrillNums(params: {
     return { nums: [], pairs: [] };
   }
 
-  // Interleave pairs in blocks of 2 so partners appear 1-2 cards apart (A1, B1, A2, B2)
-  // rather than back-to-back, maximizing discriminative retrieval without immediate echo.
+  // Interleave pairs in blocks of 2 (or 3 for odd tail >= 3) so partners always appear 1-2 cards apart
+  // (never back-to-back), maximizing discriminative retrieval without immediate echo.
   const nums: string[] = [];
-  for (let i = 0; i < pickedPairs.length; i += 2) {
+  for (let i = 0; i < pickedPairs.length; ) {
+    if (pickedPairs.length - i === 3) {
+      const p1 = pickedPairs[i];
+      const p2 = pickedPairs[i + 1];
+      const p3 = pickedPairs[i + 2];
+      nums.push(p1.a, p2.a, p3.a, p1.b, p2.b, p3.b);
+      break;
+    }
     const p1 = pickedPairs[i];
     const p2 = pickedPairs[i + 1];
     if (p2) {
       nums.push(p1.a, p2.a, p1.b, p2.b);
+      i += 2;
     } else {
       nums.push(p1.a, p1.b);
+      i += 1;
     }
   }
 

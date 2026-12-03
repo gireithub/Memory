@@ -889,4 +889,110 @@ describe('Mac local bridge media & keepalive clients', () => {
     expect(flushBody.bundle.embeddedMedia).toBeUndefined();
     expect(fetchMock.mock.calls[2][1].keepalive).toBe(true);
   });
+
+  it('respects deletedReviewLogIds tombstones so undone logs are not resurrected', () => {
+    const key = makeCardKey('01', 'zh', 'forward');
+    const log = {
+      id: 'log-undone',
+      cardKey: key,
+      num: '01',
+      track: 'zh' as const,
+      direction: 'forward' as const,
+      rating: 4 as const,
+      responseMs: 900,
+      mode: 'flashcard' as const,
+      ts: 1000,
+    };
+    const localWithTombstone = buildSyncBundle({
+      deviceId: 'mac',
+      reviewLogs: [],
+      deletedReviewLogIds: ['log-undone'],
+      overrides: {},
+      settings: createDefaultSettings(),
+    });
+    const remoteStillHasLog = buildSyncBundle({
+      deviceId: 'iphone',
+      reviewLogs: [log],
+      overrides: {},
+      settings: createDefaultSettings(),
+    });
+
+    const merged = mergeSyncBundles(localWithTombstone, remoteStillHasLog);
+    expect(merged.mergedBundle.deletedReviewLogIds).toEqual(['log-undone']);
+    expect(merged.mergedBundle.reviewLogs).toHaveLength(0);
+    expect(merged.rebuiltCards[key]).toBeUndefined();
+  });
+
+  it('preserves post-edit reviews when Mac auto-writes markdown without Date.now wipe', () => {
+    const key = makeCardKey('01', 'zh', 'forward');
+    const logAfterMdEdit = {
+      id: 'log-post-md',
+      cardKey: key,
+      num: '01',
+      track: 'zh' as const,
+      direction: 'forward' as const,
+      rating: 4 as const,
+      responseMs: 850,
+      mode: 'flashcard' as const,
+      ts: 5000,
+    };
+    const localOldMd = buildSyncBundle({
+      deviceId: 'iphone',
+      reviewLogs: [],
+      overrides: {},
+      settings: createDefaultSettings(),
+      pegsMarkdown: '- 01--苹果--tie (领带,/taɪ/,t)\n',
+      pegsMarkdownUpdatedAt: 1000,
+      pegResetAt: { '01:zh': 1500 },
+    });
+    const incomingNewMd = buildSyncBundle({
+      deviceId: 'mac',
+      reviewLogs: [logAfterMdEdit],
+      overrides: {},
+      settings: createDefaultSettings(),
+      pegsMarkdown: '- 01--红苹果--tie (领带,/taɪ/,t)\n',
+      pegsMarkdownUpdatedAt: 2000,
+      pegResetAt: {},
+    });
+
+    const merged = mergeSyncBundles(localOldMd, incomingNewMd);
+    expect(merged.mergedBundle.pegResetAt?.['01:zh']).toBe(2000);
+    expect(merged.mergedBundle.reviewLogs.map((l) => l.id)).toEqual(['log-post-md']);
+  });
+
+  it('breaks settings tie deterministically by planStartDate when both updatedAt === 0', () => {
+    const bEarlier = buildSyncBundle({
+      deviceId: 'dev-a',
+      reviewLogs: [],
+      overrides: {},
+      settings: { ...createDefaultSettings(), planStartDate: '2026-11-01', updatedAt: 0 },
+    });
+    const bLater = buildSyncBundle({
+      deviceId: 'dev-b',
+      reviewLogs: [],
+      overrides: {},
+      settings: { ...createDefaultSettings(), planStartDate: '2026-12-01', updatedAt: 0 },
+    });
+
+    const m1 = mergeSyncBundles(bEarlier, bLater);
+    const m2 = mergeSyncBundles(bLater, bEarlier);
+    expect(m1.mergedBundle.settings.planStartDate).toBe('2026-11-01');
+    expect(m2.mergedBundle.settings.planStartDate).toBe('2026-11-01');
+  });
+
+  it('sendMacKeepaliveFlush returns false when UTF-8 payload is >= 60_000 bytes', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const hugeNote = '字'.repeat(25_000); // ~75KB UTF-8
+    const hugeBundle = buildSyncBundle({
+      deviceId: 'mac',
+      reviewLogs: [],
+      overrides: { '01': { num: '01', personalNote: hugeNote, updatedAt: 1000 } },
+      settings: createDefaultSettings(),
+    });
+
+    const ok = await sendMacKeepaliveFlush(hugeBundle, '~/Downloads/Code/Memory/sync.json');
+    expect(ok).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

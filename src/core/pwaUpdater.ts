@@ -26,6 +26,7 @@ let state: PwaUpdateState = {
 let updateSwAction: ((reloadPage?: boolean) => Promise<void>) | null = null;
 let swRegistration: ServiceWorkerRegistration | null = null;
 let lastAutoCheckAt = 0;
+let initializedCleanup: (() => void) | null = null;
 const listeners = new Set<Listener>();
 
 function emit(): void {
@@ -59,9 +60,12 @@ export function getAppBuildTime(): string {
   return typeof __APP_BUILD_TIME__ === 'string' ? __APP_BUILD_TIME__ : '';
 }
 
-export function initPwaUpdater(registerSw: RegisterSwFn): void {
+export function initPwaUpdater(registerSw: RegisterSwFn): () => void {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
-    return;
+    return () => {};
+  }
+  if (initializedCleanup) {
+    return initializedCleanup;
   }
 
   setState({ supported: true });
@@ -95,6 +99,13 @@ export function initPwaUpdater(registerSw: RegisterSwFn): void {
 
   document.addEventListener('visibilitychange', triggerQuietCheck);
   window.addEventListener('online', triggerQuietCheck);
+
+  initializedCleanup = () => {
+    document.removeEventListener('visibilitychange', triggerQuietCheck);
+    window.removeEventListener('online', triggerQuietCheck);
+    initializedCleanup = null;
+  };
+  return initializedCleanup;
 }
 
 export async function checkForPwaUpdate(): Promise<'update-available' | 'up-to-date' | 'unsupported'> {
@@ -112,17 +123,26 @@ export async function checkForPwaUpdate(): Promise<'update-available' | 'up-to-d
 
     // If a new worker started installing during update(), wait briefly for it to reach waiting/installed
     const installing = swRegistration.installing;
-    if (installing) {
+    if (installing && installing.state !== 'installed' && installing.state !== 'redundant') {
       await new Promise<void>((resolve) => {
-        const timeout = window.setTimeout(resolve, 6000);
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          window.clearTimeout(timeout);
+          installing.removeEventListener('statechange', handleChange);
+          resolve();
+        };
+        const timeout = window.setTimeout(finish, 6000);
         const handleChange = () => {
           if (installing.state === 'installed' || installing.state === 'redundant') {
-            window.clearTimeout(timeout);
-            installing.removeEventListener('statechange', handleChange);
-            resolve();
+            finish();
           }
         };
         installing.addEventListener('statechange', handleChange);
+        if (installing.state === 'installed' || installing.state === 'redundant') {
+          finish();
+        }
       });
     }
 
@@ -147,7 +167,14 @@ export async function applyPwaUpdate(): Promise<void> {
   setState({ updating: true });
   try {
     await updateSwAction(true);
+    // Fallback if controllerchange does not fire within 4s (e.g. another tab already activated waiting SW)
+    window.setTimeout(() => {
+      if (state.updating) {
+        window.location.reload();
+      }
+    }, 4000);
   } catch {
+    setState({ updating: false });
     window.location.reload();
   }
 }

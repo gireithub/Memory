@@ -929,4 +929,37 @@ describe('dailyQuests generator', () => {
     expect(largeStages[9].orderLabel).toBe('10');
     expect(largeStages[10].orderLabel).toBe('11');
   });
+
+  it('preserves completed speed-confusion stage even if confusion pairs drop below threshold', () => {
+    const pegs = makeSynthetic110Pegs();
+    const now = Date.now();
+    const date = '2026-12-15';
+    const settings = { ...createDefaultSettings(), primaryTrack: 'zh' as const };
+    const stages = generateDailyQuests({
+      date,
+      track: 'zh',
+      pegs,
+      cards: {},
+      reviewLogs: [],
+      settings,
+      dailyQuests: {
+        [`${date}:zh:speed-confusion`]: {
+          key: `${date}:zh:speed-confusion`,
+          date,
+          track: 'zh',
+          questId: 'speed-confusion',
+          mode: 'speed',
+          direction: 'forward',
+          title: '竞速 3：易混桩对抗辨析',
+          completedAt: now,
+          totalItems: 6,
+          correctItems: 6,
+          accuracy: 100,
+          stars: 3,
+        },
+      },
+      now,
+    });
+    expect(stages.some((s) => s.id === 'speed-confusion')).toBe(true);
+  });
 });

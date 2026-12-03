@@ -25,11 +25,22 @@ interface HttpJsonResponse {
   text: string;
 }
 
+interface RawRequestOptions {
+  headers?: Record<string, string>;
+  rawBody?: string | Buffer;
+  remoteAddress?: string;
+}
+
 interface TestHarness {
   request: (
     method: string,
     urlPath: string,
     body?: unknown
+  ) => Promise<HttpJsonResponse>;
+  rawRequest: (
+    method: string,
+    urlPath: string,
+    opts?: RawRequestOptions
   ) => Promise<HttpJsonResponse>;
   tempRoot: string;
   projectRoot: string;
@@ -182,8 +193,71 @@ async function createHarness(options: Partial<LocalBridgeOptions> = {}): Promise
     });
   };
 
+  const rawRequest = (
+    method: string,
+    urlPath: string,
+    opts: RawRequestOptions = {}
+  ): Promise<HttpJsonResponse> => {
+    return new Promise((resolve, reject) => {
+      const payload = opts.rawBody;
+      const { clientSocket, serverSocket } = createSocketPair();
+      if (opts.remoteAddress) {
+        (serverSocket as unknown as { remoteAddress: string }).remoteAddress = opts.remoteAddress;
+      }
+      server.emit('connection', serverSocket);
+
+      const byteLen =
+        payload === undefined
+          ? undefined
+          : typeof payload === 'string'
+            ? Buffer.byteLength(payload)
+            : payload.length;
+
+      const req = http.request(
+        {
+          method,
+          path: urlPath,
+          hostname: '127.0.0.1',
+          headers: {
+            connection: 'close',
+            ...(byteLen !== undefined ? { 'content-length': byteLen } : {}),
+            ...(opts.headers ?? {}),
+          },
+          createConnection: () => clientSocket,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            let parsed: unknown = null;
+            try {
+              parsed = text ? JSON.parse(text) : null;
+            } catch {
+              parsed = null;
+            }
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              json: parsed,
+              text,
+            });
+          });
+          res.on('error', reject);
+        }
+      );
+
+      req.on('error', reject);
+      if (payload !== undefined) {
+        req.write(payload);
+      }
+      req.end();
+    });
+  };
+
   return {
     request,
+    rawRequest,
     tempRoot,
     projectRoot,
     icloudRoot,
@@ -700,5 +774,196 @@ describe('localBridgePlugin HTTP integration', () => {
     } finally {
       await gfsHarness.close();
     }
+  });
+
+  it('enforces loopback, CSRF headers, Content-Type, protected paths, and symlink boundaries', async () => {
+    // 1. Non-loopback remoteAddress rejected when allowRemote is false
+    const nonLoopback = await harness.rawRequest('GET', '/api/local/status', {
+      remoteAddress: '192.168.1.88',
+    });
+    expect(nonLoopback.status).toBe(403);
+
+    // 2. Cross-site Sec-Fetch-Site rejected
+    const crossSite = await harness.rawRequest('GET', '/api/local/status', {
+      headers: { 'sec-fetch-site': 'cross-site' },
+    });
+    expect(crossSite.status).toBe(403);
+
+    // 3. Mismatched Origin rejected
+    const badOrigin = await harness.rawRequest('POST', '/api/local/icloud-sync', {
+      headers: {
+        origin: 'https://evil.example',
+        'content-type': 'application/json',
+      },
+      rawBody: JSON.stringify({ bundle: makeV1Bundle() }),
+    });
+    expect(badOrigin.status).toBe(403);
+
+    // 4. Non-JSON Content-Type on POST rejected with 415
+    const wrongCt = await harness.rawRequest('POST', '/api/local/icloud-sync', {
+      headers: { 'content-type': 'text/plain' },
+      rawBody: JSON.stringify({ bundle: makeV1Bundle() }),
+    });
+    expect(wrongCt.status).toBe(415);
+
+    // 5. Protected package.json target rejected with 403
+    const pkgPath = path.join(harness.projectRoot, 'package.json');
+    const pkgWrite = await harness.request('POST', '/api/local/icloud-sync', {
+      syncPath: pkgPath,
+      bundle: makeV1Bundle(),
+    });
+    expect(pkgWrite.status).toBe(403);
+
+    // 6. Media companion file (*-media.json) rejected as core syncPath with 400
+    const mediaPathWrite = await harness.request('POST', '/api/local/icloud-sync', {
+      syncPath: path.join(harness.projectRoot, 'sync-media.json'),
+      bundle: makeV1Bundle(),
+    });
+    expect(mediaPathWrite.status).toBe(400);
+
+    // 7. Symlink escaping allowed roots rejected with 403
+    const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'memory-outside-'));
+    try {
+      const symlinkDir = path.join(harness.projectRoot, 'escape-link');
+      await fs.symlink(outsideDir, symlinkDir);
+      const escapeRes = await harness.request('POST', '/api/local/icloud-sync', {
+        syncPath: path.join(symlinkDir, 'sync.json'),
+        bundle: makeV1Bundle(),
+      });
+      expect(escapeRes.status).toBe(403);
+    } finally {
+      await fs.rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns 400 for malformed JSON and clean JSON 413 for >25MB body', async () => {
+    const badJson = await harness.rawRequest('POST', '/api/local/icloud-sync', {
+      headers: { 'content-type': 'application/json' },
+      rawBody: '{"broken":',
+    });
+    expect(badJson.status).toBe(400);
+
+    const oversize = Buffer.alloc(25 * 1024 * 1024 + 512, 97);
+    const tooLarge = await harness.rawRequest('POST', '/api/local/icloud-sync', {
+      headers: { 'content-type': 'application/json' },
+      rawBody: oversize,
+    });
+    expect(tooLarge.status).toBe(413);
+    expect(tooLarge.json.error).toContain('25MB');
+  });
+
+  it('serializes concurrent writes with withWriteLock without corrupting JSON', async () => {
+    const bundles = Array.from({ length: 6 }, (_, i) =>
+      makeV1Bundle({ exportedAt: 1000 + i, deviceId: `dev-${i}` })
+    );
+    const responses = await Promise.all(
+      bundles.map((bundle) => harness.request('POST', '/api/local/icloud-sync', { bundle }))
+    );
+    expect(responses.every((r) => r.status === 200)).toBe(true);
+
+    const finalRaw = await fs.readFile(path.join(harness.projectRoot, 'sync.json'), 'utf8');
+    const parsed = JSON.parse(finalRaw) as { version: number; deviceId: string };
+    expect(parsed.version).toBe(1);
+    expect(parsed.deviceId).toMatch(/^dev-\d$/);
+  });
+
+  it('handles beacon expectedMtimeMs 409 conflict, regression safety backup, media drop backup, write-pegs-md uniqueness, safety split pruning, and DST ISO weeks', async () => {
+    // 1. Seed initial bundle with 3 logs + mtime
+    const logSeeds = [1, 2, 3].map((i) => ({ id: `l-${i}`, ts: 1000 + i }));
+    const seedRes = await harness.request('POST', '/api/local/icloud-sync', {
+      bundle: makeV1Bundle({ reviewLogs: logSeeds }),
+    });
+    expect(seedRes.status).toBe(200);
+    const realMtimeMs = seedRes.json.mtimeMs as number;
+
+    // 2. Beacon with stale expectedMtimeMs returns 409 Conflict
+    const conflictRes = await harness.request('POST', '/api/local/icloud-sync', {
+      mode: 'beacon',
+      expectedMtimeMs: realMtimeMs - 5000,
+      bundle: makeV1Bundle({ reviewLogs: [] }),
+    });
+    expect(conflictRes.status).toBe(409);
+
+    // 3. Beacon with matching mtimeMs but fewer logs still archives safety data-drop snapshot
+    const regressedBeacon = await harness.request('POST', '/api/local/icloud-sync', {
+      mode: 'beacon',
+      expectedMtimeMs: realMtimeMs,
+      bundle: makeV1Bundle({ reviewLogs: [] }),
+    });
+    expect(regressedBeacon.status).toBe(200);
+    const safetyDir = path.join(harness.backupsRoot, 'safety');
+    const safetyFilesAfterBeacon = await fs.readdir(safetyDir);
+    expect(safetyFilesAfterBeacon.some((f) => f.includes('-data-drop.json'))).toBe(true);
+
+    // 4. Media asset drop archives aux media-safety-*.json before overwrite
+    const m1 = await harness.request('POST', '/api/local/icloud-media', {
+      bundle: {
+        version: 2,
+        type: 'media',
+        updatedAt: 1000,
+        assets: {
+          '01': { num: '01', dataUrl: 'data:image/png;base64,AAA', hash: 'h1', updatedAt: 1000 },
+          '02': { num: '02', dataUrl: 'data:image/png;base64,BBB', hash: 'h2', updatedAt: 1000 },
+        },
+      },
+    });
+    expect(m1.status).toBe(200);
+    const m2 = await harness.request('POST', '/api/local/icloud-media', {
+      bundle: {
+        version: 2,
+        type: 'media',
+        updatedAt: 2000,
+        assets: {},
+      },
+    });
+    expect(m2.status).toBe(200);
+    const safetyAfterMediaDrop = await fs.readdir(safetyDir);
+    expect(safetyAfterMediaDrop.some((f) => f.startsWith('media-safety-') && f.endsWith('.json'))).toBe(
+      true
+    );
+
+    // 5. write-pegs-md rejects 110 duplicate peg nums and archives existing file before overwrite
+    const duplicateLines = Array.from({ length: 110 }, () => '- 00--零零--saw (锯,/sɔ/,s)').join('\n');
+    const dupRes = await harness.request('POST', '/api/local/write-pegs-md', {
+      content: duplicateLines,
+    });
+    expect(dupRes.status).toBe(400);
+    expect(dupRes.json.error).toContain('去重 1 条');
+
+    const valid110 = [
+      ...Array.from({ length: 10 }, (_, i) => `- ${i}--桩${i}--word${i} (意${i},/w${i}/,w)`),
+      ...Array.from({ length: 100 }, (_, i) => {
+        const n = String(i).padStart(2, '0');
+        return `- ${n}--桩${n}--word${n} (意${n},/w${n}/,w)`;
+      }),
+    ].join('\n');
+    await fs.writeFile(path.join(harness.projectRoot, '数字桩.md'), '# old pegs\n', 'utf8');
+    const mdRes = await harness.request('POST', '/api/local/write-pegs-md', { content: valid110 });
+    expect(mdRes.status).toBe(200);
+    const safetyAfterMd = await fs.readdir(safetyDir);
+    expect(safetyAfterMd.some((f) => f.startsWith('pegs-md-') && f.endsWith('.md'))).toBe(true);
+
+    // 6. Safety manual vs auto pruning keeps manual snapshots even when auto safety count > limit
+    const pruneHarness = await createHarness({ maxSafetyBackups: 2 });
+    try {
+      const rich = makeV1Bundle({ reviewLogs: [{ id: '1' }, { id: '2' }, { id: '3' }] });
+      await pruneHarness.request('POST', '/api/local/backups/manual', { bundle: rich });
+      await pruneHarness.request('POST', '/api/local/backups/manual', { bundle: rich });
+      await pruneHarness.request('POST', '/api/local/icloud-sync', { bundle: rich });
+      for (let i = 1; i <= 3; i += 1) {
+        await pruneHarness.request('POST', '/api/local/icloud-sync', {
+          bundle: makeV1Bundle({ reviewLogs: [], progressResetAt: i * 1000 }),
+        });
+      }
+      const files = await fs.readdir(path.join(pruneHarness.backupsRoot, 'safety'));
+      expect(files.filter((f) => f.endsWith('-manual.json'))).toHaveLength(2);
+      expect(files.filter((f) => !f.endsWith('-manual.json'))).toHaveLength(2);
+    } finally {
+      await pruneHarness.close();
+    }
+
+    // 7. ISO week formatting with Date.UTC avoids DST drift across year-end and spring dates
+    expect(formatLocalIsoWeekPart(new Date(2026, 11, 31).getTime())).toBe('2026-W53');
+    expect(formatLocalIsoWeekPart(new Date(2027, 3, 8).getTime())).toBe('2027-W14');
   });
 });

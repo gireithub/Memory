@@ -109,8 +109,10 @@ export function buildDailyHistory(
 
     for (const log of sortedLogs) {
       modeCounts[log.mode] += 1;
-      totalChecked += 1;
-      if (log.rating >= 2) passed += 1;
+      if (!log.isRetry) {
+        totalChecked += 1;
+        if (log.rating >= 2) passed += 1;
+      }
     }
 
     let sessionItems = 0;

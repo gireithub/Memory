@@ -9,6 +9,16 @@ export const TrainingPrefsPanel: React.FC = () => {
   const updateSettings = useSyncStore((s) => s.updateSettings);
 
   const [voices, setVoices] = useState<VoiceOption[]>([]);
+  const [draftDailyLimit, setDraftDailyLimit] = useState<number>(settings.dailyNewLimit);
+  const [draftTtsRate, setDraftTtsRate] = useState<number>(settings.ttsRate);
+
+  useEffect(() => {
+    setDraftDailyLimit(settings.dailyNewLimit);
+  }, [settings.dailyNewLimit]);
+
+  useEffect(() => {
+    setDraftTtsRate(settings.ttsRate);
+  }, [settings.ttsRate]);
 
   // Properly subscribe & unsubscribe voiceschanged listener on unmount
   useEffect(() => {
@@ -70,15 +80,30 @@ export const TrainingPrefsPanel: React.FC = () => {
 
           <div>
             <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5 tabular-nums">
-              每日新学数字桩上限：<strong>{settings.dailyNewLimit}</strong> 个
+              每日新学数字桩上限：<strong>{draftDailyLimit}</strong> 个
             </label>
             <input
               type="range"
               min={5}
               max={30}
               step={5}
-              value={settings.dailyNewLimit}
-              onChange={(e) => void updateSettings({ dailyNewLimit: Number(e.target.value) })}
+              value={draftDailyLimit}
+              onChange={(e) => setDraftDailyLimit(Number(e.target.value))}
+              onPointerUp={() => {
+                if (draftDailyLimit !== settings.dailyNewLimit) {
+                  void updateSettings({ dailyNewLimit: draftDailyLimit });
+                }
+              }}
+              onKeyUp={() => {
+                if (draftDailyLimit !== settings.dailyNewLimit) {
+                  void updateSettings({ dailyNewLimit: draftDailyLimit });
+                }
+              }}
+              onBlur={() => {
+                if (draftDailyLimit !== settings.dailyNewLimit) {
+                  void updateSettings({ dailyNewLimit: draftDailyLimit });
+                }
+              }}
               className="w-full accent-indigo-600"
             />
           </div>
@@ -203,15 +228,30 @@ export const TrainingPrefsPanel: React.FC = () => {
 
           <div>
             <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5 tabular-nums">
-              朗读语速：<strong>{settings.ttsRate.toFixed(2)}x</strong>
+              朗读语速：<strong>{draftTtsRate.toFixed(2)}x</strong>
             </label>
             <input
               type="range"
               min={0.7}
               max={1.3}
               step={0.05}
-              value={settings.ttsRate}
-              onChange={(e) => void updateSettings({ ttsRate: Number(e.target.value) })}
+              value={draftTtsRate}
+              onChange={(e) => setDraftTtsRate(Number(e.target.value))}
+              onPointerUp={() => {
+                if (draftTtsRate !== settings.ttsRate) {
+                  void updateSettings({ ttsRate: draftTtsRate });
+                }
+              }}
+              onKeyUp={() => {
+                if (draftTtsRate !== settings.ttsRate) {
+                  void updateSettings({ ttsRate: draftTtsRate });
+                }
+              }}
+              onBlur={() => {
+                if (draftTtsRate !== settings.ttsRate) {
+                  void updateSettings({ ttsRate: draftTtsRate });
+                }
+              }}
               className="w-full accent-indigo-600"
             />
           </div>

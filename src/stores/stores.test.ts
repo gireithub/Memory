@@ -25,6 +25,8 @@ const storageMocks = vi.hoisted(() => ({
   saveCardAndLog: vi.fn().mockResolvedValue(undefined),
   saveDailyNote: vi.fn().mockResolvedValue(undefined),
   saveDailyQuest: vi.fn().mockResolvedValue(undefined),
+  saveDeletedReviewLogIds: vi.fn().mockResolvedValue(undefined),
+  saveGistDirtyFlags: vi.fn().mockResolvedValue(undefined),
   saveGistEtag: vi.fn().mockResolvedValue(undefined),
   saveGistSyncConfig: vi.fn().mockResolvedValue(undefined),
   saveLastSyncedAt: vi.fn().mockResolvedValue(undefined),
@@ -708,5 +710,40 @@ describe('Zustand domain stores', () => {
 
     // Unknown logId safely returns false
     expect(await useProgressStore.getState().undoReview('non-existent-id')).toBe(false);
+  });
+
+  it('resetPegOverride writes an LWW tombstone instead of deleting the override', async () => {
+    await usePegStore.getState().savePegOverride('09', { zhWord: '自定' });
+    vi.clearAllMocks();
+
+    await usePegStore.getState().resetPegOverride('09');
+    const override = usePegStore.getState().overrides['09'];
+    expect(override).toBeDefined();
+    expect(override?.num).toBe('09');
+    expect(override?.zhWord).toBeUndefined();
+    expect(typeof override?.updatedAt).toBe('number');
+    expect(storageMocks.saveOverride).toHaveBeenCalledWith(
+      expect.objectContaining({ num: '09', updatedAt: override?.updatedAt })
+    );
+    expect(storageMocks.deleteOverride).not.toHaveBeenCalled();
+  });
+
+  it('undoReview records and persists deletedReviewLogIds tombstone', async () => {
+    const log = await useProgressStore.getState().recordReview({
+      num: '09',
+      track: 'zh',
+      direction: 'forward',
+      rating: 4,
+      responseMs: 800,
+      mode: 'flashcard',
+    });
+    vi.clearAllMocks();
+
+    const ok = await useProgressStore.getState().undoReview(log.id);
+    expect(ok).toBe(true);
+    expect(useProgressStore.getState().deletedReviewLogIds).toContain(log.id);
+    expect(storageMocks.saveDeletedReviewLogIds).toHaveBeenCalledWith(
+      expect.arrayContaining([log.id])
+    );
   });
 });

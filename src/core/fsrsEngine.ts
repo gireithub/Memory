@@ -86,11 +86,6 @@ export function getPegResetTimestamp(
   return pegResetAt[makeResetKey(num, track)] ?? 0;
 }
 
-export function parseCardKey(cardKey: CardKey): { num: string; track: Track; direction: Direction } {
-  const [num, track, direction] = cardKey.split(':') as [string, Track, Direction];
-  return { num, track, direction };
-}
-
 export function toFsrsGrade(level: RatingLevel): Grade {
   switch (level) {
     case 1:
@@ -109,7 +104,7 @@ export function normalizeFsrsCard(card: FsrsCard): FsrsCard {
     ...card,
     due: card.due instanceof Date ? card.due : new Date(card.due),
     last_review:
-      card.last_review === undefined
+      card.last_review == null
         ? undefined
         : card.last_review instanceof Date
           ? card.last_review
@@ -304,6 +299,18 @@ function resolveEffectiveResetTimestamp(
   return pegReset > globalReset ? pegReset : globalReset;
 }
 
+function getLocalDayBucket(ts: number): number {
+  const d = new Date(ts);
+  return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+}
+
+function areLogsChronological(logs: readonly ReviewLogEvent[]): boolean {
+  for (let i = 1; i < logs.length; i += 1) {
+    if (logs[i].ts < logs[i - 1].ts) return false;
+  }
+  return true;
+}
+
 function applyLogToSummary(
   prev: CardLogSummary | undefined,
   log: ReviewLogEvent
@@ -313,24 +320,22 @@ function applyLogToSummary(
   }
 
   if (log.isContextFeedback) {
-    const base: CardLogSummary = prev
-      ? { ...prev, recentRatings: [...prev.recentRatings] }
-      : {
-          recentRatings: [],
-          lastRating: undefined,
-          slowDayCount: 0,
-          lastSlowDayBucket: -1,
-          contextMissAt: 0,
-        };
-    base.contextMissAt = Math.max(base.contextMissAt, log.ts);
-    return base;
+    if (!prev || prev.recentRatings.length === 0) {
+      // Unseen cards have no formal FSRS card state; ignore contextual feedback in index
+      return prev;
+    }
+    return {
+      ...prev,
+      recentRatings: [...prev.recentRatings],
+      contextMissAt: Math.max(prev.contextMissAt, log.ts),
+    };
   }
 
   const recentRatings = prev ? [...prev.recentRatings, log.rating].slice(-6) : [log.rating];
   let slowDayCount = prev?.slowDayCount ?? 0;
   let lastSlowDayBucket = prev?.lastSlowDayBucket ?? -1;
   if (log.rating <= 2) {
-    const dayBucket = Math.floor(log.ts / DAY_MS);
+    const dayBucket = getLocalDayBucket(log.ts);
     if (dayBucket !== lastSlowDayBucket) {
       slowDayCount += 1;
       lastSlowDayBucket = dayBucket;
@@ -357,11 +362,14 @@ export function buildCardLogIndex(
   pegResetAt?: Record<string, number>,
   progressResetAt = 0
 ): CardLogIndex {
+  const orderedLogs = areLogsChronological(logs)
+    ? logs
+    : [...logs].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
   const index: CardLogIndex = new Map();
   const globalReset = progressResetAt > 0 ? progressResetAt : 0;
 
-  for (let i = 0; i < logs.length; i += 1) {
-    const log = logs[i];
+  for (let i = 0; i < orderedLogs.length; i += 1) {
+    const log = orderedLogs[i];
     const pegReset = getPegResetTimestamp(pegResetAt, log.num, log.track);
     const effectiveResetTs = pegReset > globalReset ? pegReset : globalReset;
     if (effectiveResetTs > 0 && log.ts < effectiveResetTs) {
@@ -459,11 +467,18 @@ export function computePegMastery(
   if (logIndex) {
     summary = logIndex.get(key);
   } else {
+    const matching: ReviewLogEvent[] = [];
     for (let i = 0; i < logs.length; i += 1) {
       const l = logs[i];
       if (l.cardKey !== key) continue;
       if (effectiveResetTs > 0 && l.ts < effectiveResetTs) continue;
-      summary = applyLogToSummary(summary, l);
+      matching.push(l);
+    }
+    if (!areLogsChronological(matching)) {
+      matching.sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
+    }
+    for (let i = 0; i < matching.length; i += 1) {
+      summary = applyLogToSummary(summary, matching[i]);
     }
   }
 
@@ -488,7 +503,7 @@ export function computePegMastery(
       stabilityDays: null,
       daysSinceReview: null,
       isLeech: false,
-      contextMissAt,
+      contextMissAt: null,
     };
   }
 

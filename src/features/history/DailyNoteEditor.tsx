@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, NotebookPen } from 'lucide-react';
+import { useUiStore } from '../../stores';
 
 export interface DailyNoteEditorProps {
   date: string;
@@ -12,10 +13,22 @@ export const DailyNoteEditor: React.FC<DailyNoteEditorProps> = ({
   initialContent,
   onSave,
 }) => {
+  const toast = useUiStore((s) => s.toast);
   const [draft, setDraft] = useState(initialContent);
   const [savedNotice, setSavedNotice] = useState(false);
   const [saving, setSaving] = useState(false);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevInitialRef = useRef(initialContent);
+
+  useEffect(() => {
+    if (initialContent !== prevInitialRef.current) {
+      const hasUnsavedDraft = draft !== prevInitialRef.current;
+      prevInitialRef.current = initialContent;
+      if (!hasUnsavedDraft) {
+        setDraft(initialContent);
+      }
+    }
+  }, [draft, initialContent]);
 
   useEffect(() => {
     return () => {
@@ -39,6 +52,8 @@ export const DailyNoteEditor: React.FC<DailyNoteEditorProps> = ({
         noticeTimerRef.current = null;
         setSavedNotice(false);
       }, 2000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '保存当日笔记失败', 'error');
     } finally {
       setSaving(false);
     }

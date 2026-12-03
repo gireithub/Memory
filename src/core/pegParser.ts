@@ -99,7 +99,43 @@ export const PEG_GROUPS: readonly { id: string; label: string; shortLabel: strin
   { id: '91-00', label: '91～99, 00 组', shortLabel: '91–00', description: '两位数第 10 组（91～99, 00）' },
 ] as const;
 
-const PEG_LINE_REGEX = /^-\s+(\d{1,2})--(.+?)--([A-Za-z][A-Za-z0-9 -]*?)\s+\(([^,]+),\/([^/]+)\/,([a-z-]+)\)\s*$/;
+const PEG_LINE_REGEX = /^-\s+(\d{1,2})--(.+?)--([A-Za-z][A-Za-z0-9 '.-]*?)\s+\(([^/]*?),\/([^/]*)\/,([A-Za-z-]*)\)\s*$/;
+
+export function validatePegFieldsForMarkdown(fields: {
+  zhWord: string;
+  zhHint?: string;
+  enWord: string;
+  enMeaning: string;
+  enKK: string;
+  enCode: string;
+}): string | null {
+  const zhWord = fields.zhWord.trim();
+  const zhHint = (fields.zhHint ?? '').trim();
+  const enWord = fields.enWord.trim();
+  const enMeaning = fields.enMeaning.trim();
+  const enKK = fields.enKK.trim();
+  const enCode = fields.enCode.trim();
+
+  if (!zhWord || !enWord) {
+    return '中文桩与英文桩不能为空';
+  }
+  if (zhWord.includes('--') || zhHint.includes('--')) {
+    return '中文桩与提示不能包含 "--"';
+  }
+  if (!/^[A-Za-z][A-Za-z0-9 '.-]*$/.test(enWord)) {
+    return '英文桩需以英文字母开头，仅可包含字母、数字、空格、连字符、点或撇号';
+  }
+  if (enMeaning.includes('/')) {
+    return '英文释义不能包含 "/"';
+  }
+  if (enKK.includes('/')) {
+    return 'KK 音标不能包含 "/"';
+  }
+  if (enCode && !/^[A-Za-z-]+$/.test(enCode)) {
+    return 'Major System 编码仅可包含字母与 "-"';
+  }
+  return null;
+}
 
 /**
  * Canonical peg sort order across the entire app:
@@ -162,7 +198,7 @@ export function parsePegLine(line: string): PegItem | null {
   if (!match) return null;
 
   const [, num, zhRaw, enWord, enMeaning, enKK, enCode] = match;
-  const hintMatch = zhRaw.trim().match(/^(.+?)\(([^)]+)\)$/);
+  const hintMatch = zhRaw.trim().match(/^(.+?)\((.+)\)$/);
   const zhWord = hintMatch ? hintMatch[1].trim() : zhRaw.trim();
   const zhHint = hintMatch ? hintMatch[2].trim() : '';
 
@@ -179,8 +215,13 @@ export function parsePegLine(line: string): PegItem | null {
 }
 
 export function formatPegLine(peg: PegItem): string {
-  const zhPart = peg.zhHint.trim() ? `${peg.zhWord.trim()}(${peg.zhHint.trim()})` : peg.zhWord.trim();
-  return `- ${peg.num}--${zhPart}--${peg.enWord.trim()} (${peg.enMeaning.trim()},/${peg.enKK.trim()}/,${peg.enCode.trim().toLowerCase()})`;
+  const safeZhWord = peg.zhWord.trim().replace(/--/g, '-');
+  const safeZhHint = peg.zhHint.trim().replace(/--/g, '-');
+  const zhPart = safeZhHint ? `${safeZhWord}(${safeZhHint})` : safeZhWord;
+  const safeMeaning = peg.enMeaning.trim().replace(/\//g, '／');
+  const safeKK = peg.enKK.trim().replace(/\//g, '');
+  const safeCode = peg.enCode.trim().toLowerCase();
+  return `- ${peg.num}--${zhPart}--${peg.enWord.trim()} (${safeMeaning},/${safeKK}/,${safeCode})`;
 }
 
 export function parsePegsMarkdown(markdown: string): PegItem[] {
@@ -202,6 +243,7 @@ export function parsePegsMarkdown(markdown: string): PegItem[] {
 
 export function serializePegsMarkdown(originalMarkdown: string, pegs: PegItem[]): string {
   const map = new Map(pegs.map((p) => [p.num, p]));
+  const eol = originalMarkdown.includes('\r\n') ? '\r\n' : '\n';
   const lines = originalMarkdown.split(/\r?\n/);
 
   return lines
@@ -212,7 +254,7 @@ export function serializePegsMarkdown(originalMarkdown: string, pegs: PegItem[])
       const updated = map.get(parsed.num);
       return updated ? formatPegLine(updated) : line;
     })
-    .join('\n');
+    .join(eol);
 }
 
 export function resolveWeakTracks(ov?: PegOverride): Record<Track, boolean> {
@@ -229,10 +271,6 @@ export function resolveWeakTracks(ov?: PegOverride): Record<Track, boolean> {
   // Legacy fallback if unmigrated
   const legacy = Boolean(ov.flaggedWeak);
   return { zh: legacy, en: legacy, both: legacy };
-}
-
-export function isPegWeakInTrack(peg: Pick<MergedPeg, 'flaggedWeakTracks'>, track: Track): boolean {
-  return Boolean(peg.flaggedWeakTracks[track]);
 }
 
 /**
@@ -641,7 +679,7 @@ export function validateMajorCode(num: string, enCode: string): MajorValidationR
 }
 
 const SOUND_PATTERNS: Record<string, RegExp> = {
-  s: /^(?:ss|sc|ce|ci|cy|s|c|z)/i,
+  s: /^(?:ss|sc(?=[eiy])|ce|ci|cy|s|c|z)/i,
   z: /^(?:zz|se|z|s)/i,
   t: /^(?:tt|t)/i,
   d: /^(?:dd|d)/i,

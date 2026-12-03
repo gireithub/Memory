@@ -78,6 +78,7 @@ export function buildSyncBundle(params: {
   dailyQuests?: Record<string, DailyQuestCompletion>;
   pegResetAt?: Record<string, number>;
   progressResetAt?: number;
+  deletedReviewLogIds?: string[];
   embeddedMedia?: Record<string, MediaAssetRecord>;
   exportedAt?: number;
 }): SyncBundleV2 {
@@ -140,6 +141,11 @@ export function buildSyncBundle(params: {
     params.progressResetAt > 0
   ) {
     bundle.progressResetAt = params.progressResetAt;
+  }
+  if (params.deletedReviewLogIds && params.deletedReviewLogIds.length > 0) {
+    bundle.deletedReviewLogIds = Array.from(
+      new Set(params.deletedReviewLogIds.filter((id) => typeof id === 'string' && id.length > 0))
+    ).sort();
   }
   if (params.embeddedMedia && Object.keys(params.embeddedMedia).length > 0) {
     bundle.embeddedMedia = { ...params.embeddedMedia };
@@ -305,9 +311,20 @@ export function mergeSyncBundles(
   const mergedProgressResetAt = Math.max(localProgressResetAt, incomingProgressResetAt);
   const progressResetUpdated = mergedProgressResetAt > localProgressResetAt;
 
-  // Merge review logs (set union by id, discarding anything older than mergedProgressResetAt)
+  // Merge deletedReviewLogIds tombstones (set union) so undone reviews never resurrect across devices
+  const deletedIdSet = new Set<string>();
+  for (const id of localCore.deletedReviewLogIds ?? []) {
+    if (id) deletedIdSet.add(id);
+  }
+  for (const id of incomingCore.deletedReviewLogIds ?? []) {
+    if (id) deletedIdSet.add(id);
+  }
+  const mergedDeletedIds = Array.from(deletedIdSet).sort();
+
+  // Merge review logs (set union by id, discarding deleted tombstones & anything older than mergedProgressResetAt)
   const logMap = new Map<string, ReviewLogEvent>();
   for (const log of localCore.reviewLogs) {
+    if (deletedIdSet.has(log.id)) continue;
     if (mergedProgressResetAt === 0 || log.ts >= mergedProgressResetAt) {
       logMap.set(log.id, log);
     }
@@ -315,6 +332,7 @@ export function mergeSyncBundles(
 
   let addedLogs = 0;
   for (const log of incomingCore.reviewLogs) {
+    if (deletedIdSet.has(log.id)) continue;
     if (mergedProgressResetAt > 0 && log.ts < mergedProgressResetAt) {
       continue;
     }
@@ -426,8 +444,17 @@ export function mergeSyncBundles(
     }
   }
 
-  const settingsUpdated =
-    (incomingCore.settings.updatedAt ?? 0) > (localCore.settings.updatedAt ?? 0);
+  const localSettingsTs = localCore.settings.updatedAt ?? 0;
+  const incomingSettingsTs = incomingCore.settings.updatedAt ?? 0;
+  // Deterministic tie-break when both devices still have untouched default settings (updatedAt === 0)
+  // so differing installation planStartDates converge instead of ping-ponging across syncs.
+  const defaultPlanTieIncomingWins =
+    localSettingsTs === 0 &&
+    incomingSettingsTs === 0 &&
+    Boolean(incomingCore.settings.planStartDate) &&
+    Boolean(localCore.settings.planStartDate) &&
+    incomingCore.settings.planStartDate < localCore.settings.planStartDate;
+  const settingsUpdated = incomingSettingsTs > localSettingsTs || defaultPlanTieIncomingWins;
   const chosenSettings = settingsUpdated ? incomingCore.settings : localCore.settings;
   const mergedSettings: UserSettings = {
     ...localCore.settings,
@@ -528,9 +555,9 @@ export function mergeSyncBundles(
         for (const t of ch.tracks) {
           const rKey = makeResetKey(ch.num, t);
           // Preserve an existing reset timestamp recorded by the editing device (>= incomingMdTs)
-          // so post-edit reviews on that device are not wiped; otherwise fall back to now.
+          // and use deterministic incomingMdTs (never Date.now()) so post-edit reviews aren't wiped.
           if ((mergedPegResetAt[rKey] ?? 0) < incomingMdTs) {
-            mergedPegResetAt[rKey] = Math.max(incomingMdTs, Date.now());
+            mergedPegResetAt[rKey] = incomingMdTs;
           }
         }
       }
@@ -564,6 +591,7 @@ export function mergeSyncBundles(
     ...(Object.keys(mergedDailyQuests).length > 0 ? { dailyQuests: mergedDailyQuests } : {}),
     ...(Object.keys(mergedPegResetAt).length > 0 ? { pegResetAt: mergedPegResetAt } : {}),
     ...(mergedProgressResetAt > 0 ? { progressResetAt: mergedProgressResetAt } : {}),
+    ...(mergedDeletedIds.length > 0 ? { deletedReviewLogIds: mergedDeletedIds } : {}),
   };
 
   return {
@@ -736,7 +764,8 @@ export async function pushMacMedia(
  */
 export async function sendMacKeepaliveFlush(
   bundle: SyncBundleV2,
-  syncPath?: string
+  syncPath?: string,
+  expectedMtimeMs?: number | null
 ): Promise<boolean> {
   try {
     const coreOnly: SyncBundleV2 = { ...bundle };
@@ -745,13 +774,19 @@ export async function sendMacKeepaliveFlush(
       syncPath,
       bundle: coreOnly,
       mode: 'beacon' as const,
+      ...(typeof expectedMtimeMs === 'number' && Number.isFinite(expectedMtimeMs)
+        ? { expectedMtimeMs }
+        : {}),
     });
-    const useKeepalive = payload.length < 60_000;
+    const byteLength = new TextEncoder().encode(payload).length;
+    if (byteLength >= 60_000) {
+      return false;
+    }
     const res = await fetch('/api/local/icloud-sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: payload,
-      keepalive: useKeepalive,
+      keepalive: true,
     });
     return res.ok;
   } catch {
