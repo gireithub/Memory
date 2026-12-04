@@ -842,6 +842,7 @@ export const FlashcardView: React.FC = () => {
   );
 
   const isStageActive = !finished && Boolean(livePeg) && Boolean(currentItem);
+  const showCardActionButtons = Boolean(settings.showCardActionButtons);
 
   return (
     <div
@@ -1122,11 +1123,12 @@ export const FlashcardView: React.FC = () => {
                     {/* Response time auto-proficiency pill */}
                     <div className="mt-3.5 flex items-center justify-center gap-2 text-xs">
                       <span
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-mono font-semibold tabular-nums ${AUTO_RATING_META[autoPassRating].badgeCls}`}
+                        className={`inline-flex flex-wrap items-center justify-center gap-1 px-2.5 py-1 rounded-lg border font-mono font-semibold tabular-nums ${AUTO_RATING_META[autoPassRating].badgeCls}`}
                       >
                         <Sparkles className="w-3 h-3" />
                         耗时 {(responseMs / 1000).toFixed(2)}s · 自动判定：
                         {AUTO_RATING_META[autoPassRating].label}
+                        {!showCardActionButtons && intervals ? ` · 下次 ${intervals[autoPassRating]}` : ''}
                       </span>
                     </div>
                   </>
@@ -1142,52 +1144,54 @@ export const FlashcardView: React.FC = () => {
           </div>
 
           {/* Bottom viewport-locked controls — exact identical 68px height before & after reveal */}
-          <div className="shrink-0">
-            {!revealed ? (
-              <button
-                type="button"
-                onClick={handleReveal}
-                className="touch-btn w-full h-[68px] px-4 rounded-2xl border border-indigo-600 bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <span>翻面核对</span>
-                <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
-                  Space
-                </kbd>
-              </button>
-            ) : (
-              <div className="grid grid-cols-2 gap-2.5">
+          {showCardActionButtons && (
+            <div className="shrink-0">
+              {!revealed ? (
                 <button
                   type="button"
-                  onClick={() => void handleJudge(false)}
-                  className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+                  onClick={handleReveal}
+                  className="touch-btn w-full h-[68px] px-4 rounded-2xl border border-indigo-600 bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <span className="inline-flex items-center gap-1.5 text-base">
-                    <X className="w-5 h-5" /> 没想起
-                    <kbd className="desktop-kbd">1</kbd>
-                  </span>
-                  <span className="text-[11px] font-medium opacity-75 mt-0.5 tabular-nums">
-                    加入队尾重练{intervals ? ` · ${intervals[1]}` : ''}
-                  </span>
+                  <span>翻面核对</span>
+                  <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
+                    Space
+                  </kbd>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void handleJudge(true)}
-                  className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-emerald-600 text-white border border-emerald-600 hover:bg-emerald-700 font-bold active:scale-[0.98] transition-colors cursor-pointer"
-                >
-                  <span className="inline-flex items-center gap-1.5 text-base">
-                    <Check className="w-5 h-5" /> 想起来了
-                    <kbd className="desktop-kbd bg-emerald-500/40 border-emerald-300/40 text-white">
-                      Space
-                    </kbd>
-                  </span>
-                  <span className="text-[11px] font-medium text-emerald-100 mt-0.5 tabular-nums">
-                    {(responseMs / 1000).toFixed(2)}s {AUTO_RATING_META[autoPassRating].label}
-                    {intervals ? ` · 下次 ${intervals[autoPassRating]}` : ''}
-                  </span>
-                </button>
-              </div>
-            )}
-          </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleJudge(false)}
+                    className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-base">
+                      <X className="w-5 h-5" /> 没想起
+                      <kbd className="desktop-kbd">1</kbd>
+                    </span>
+                    <span className="text-[11px] font-medium opacity-75 mt-0.5 tabular-nums">
+                      加入队尾重练{intervals ? ` · ${intervals[1]}` : ''}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleJudge(true)}
+                    className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-emerald-600 text-white border border-emerald-600 hover:bg-emerald-700 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-base">
+                      <Check className="w-5 h-5" /> 想起来了
+                      <kbd className="desktop-kbd bg-emerald-500/40 border-emerald-300/40 text-white">
+                        Space
+                      </kbd>
+                    </span>
+                    <span className="text-[11px] font-medium text-emerald-100 mt-0.5 tabular-nums">
+                      {(responseMs / 1000).toFixed(2)}s {AUTO_RATING_META[autoPassRating].label}
+                      {intervals ? ` · 下次 ${intervals[autoPassRating]}` : ''}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

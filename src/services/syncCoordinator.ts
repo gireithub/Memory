@@ -1498,6 +1498,7 @@ export function createSyncCoordinator(overrides?: Partial<SyncCoordinatorDeps>):
       ...bundle.settings,
       icloudSyncPath: normalizeSyncPath(bundle.settings.icloudSyncPath),
       autoSaveEnabled: bundle.settings.autoSaveEnabled ?? snap.settings.autoSaveEnabled ?? true,
+      showCardActionButtons: bundle.settings.showCardActionButtons ?? false,
     };
 
     const migratedOvRaw = migrateLegacyWeakOverrides(

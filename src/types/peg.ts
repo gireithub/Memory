@@ -88,6 +88,7 @@ export interface UserSettings {
   ttsRate: number;
   ttsVoiceName: string;
   showTimerDuringCard: boolean;
+  showCardActionButtons: boolean;
   theme: 'system' | 'light' | 'dark';
   icloudSyncPath: string;
   autoSaveEnabled: boolean;

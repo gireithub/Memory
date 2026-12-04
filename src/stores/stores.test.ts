@@ -11,6 +11,7 @@ const storageMocks = vi.hoisted(() => ({
     ttsRate: 0.95,
     ttsVoiceName: '',
     showTimerDuringCard: true,
+    showCardActionButtons: false,
     theme: 'system' as const,
     icloudSyncPath: '~/Downloads/Code/Memory/sync.json',
     autoSaveEnabled: true,

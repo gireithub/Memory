@@ -300,6 +300,7 @@ export function createDefaultSettings(): UserSettings {
     ttsRate: 0.95,
     ttsVoiceName: '',
     showTimerDuringCard: true,
+    showCardActionButtons: false,
     theme: 'system',
     icloudSyncPath: DEFAULT_SYNC_PATH,
     autoSaveEnabled: true,
@@ -424,6 +425,7 @@ export async function loadAllLocalData(): Promise<{
   const settings: UserSettings = {
     ...createDefaultSettings(),
     ...(savedSettings ?? {}),
+    showCardActionButtons: Boolean(savedSettings?.showCardActionButtons ?? false),
   };
 
   const normalizedSyncPath = normalizeSyncPath(settings.icloudSyncPath);

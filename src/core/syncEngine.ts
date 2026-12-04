@@ -463,6 +463,8 @@ export function mergeSyncBundles(
       chosenSettings.icloudSyncPath ?? localCore.settings.icloudSyncPath
     ),
     autoSaveEnabled: chosenSettings.autoSaveEnabled ?? localCore.settings.autoSaveEnabled ?? true,
+    showCardActionButtons:
+      chosenSettings.showCardActionButtons ?? localCore.settings.showCardActionButtons ?? false,
   };
 
   // Migrate any legacy global flaggedWeak overrides into per-track flaggedWeakTracks

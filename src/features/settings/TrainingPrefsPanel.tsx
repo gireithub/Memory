@@ -175,6 +175,18 @@ export const TrainingPrefsPanel: React.FC = () => {
             className="w-4 h-4 accent-indigo-600"
           />
         </label>
+
+        <label className="flex items-center justify-between gap-3 pt-3 border-t border-slate-100 dark:border-slate-800 cursor-pointer">
+          <span className="text-sm">
+            显示训练卡片底部操作按钮（关闭后隐藏以扩大卡片，仍可点击卡片翻面与左右分区判定）
+          </span>
+          <input
+            type="checkbox"
+            checked={Boolean(settings.showCardActionButtons)}
+            onChange={(e) => void updateSettings({ showCardActionButtons: e.target.checked })}
+            className="w-4 h-4 accent-indigo-600 shrink-0"
+          />
+        </label>
       </div>
 
       {/* TTS & Theme */}

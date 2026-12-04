@@ -772,41 +772,43 @@ export const DigitPracticeView: React.FC = () => {
           </div>
         )}
 
-        <div className="shrink-0">
-          {!chunkRevealed ? (
-            <button
-              type="button"
-              onClick={handleRevealChunk}
-              className="touch-btn w-full h-[68px] px-4 rounded-2xl border border-indigo-600 bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <span>揭晓本段数字核对</span>
-              <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
-                Space
-              </kbd>
-            </button>
-          ) : (
-            <div className="grid grid-cols-2 gap-2.5">
+        {Boolean(settings.showCardActionButtons) && (
+          <div className="shrink-0">
+            {!chunkRevealed ? (
               <button
                 type="button"
-                onClick={() => markRecall(false)}
-                className="touch-btn h-[68px] px-3 rounded-2xl flex items-center justify-center gap-1.5 bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+                onClick={handleRevealChunk}
+                className="touch-btn w-full h-[68px] px-4 rounded-2xl border border-indigo-600 bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
               >
-                <X className="w-5 h-5" /> 没想起
-                <kbd className="desktop-kbd">1</kbd>
-              </button>
-              <button
-                type="button"
-                onClick={() => markRecall(true)}
-                className="touch-btn h-[68px] px-3 rounded-2xl flex items-center justify-center gap-1.5 bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
-              >
-                <Check className="w-5 h-5" /> 回忆正确
-                <kbd className="desktop-kbd bg-emerald-500/40 border-emerald-300/40 text-white">
+                <span>揭晓本段数字核对</span>
+                <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
                   Space
                 </kbd>
               </button>
-            </div>
-          )}
-        </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => markRecall(false)}
+                  className="touch-btn h-[68px] px-3 rounded-2xl flex items-center justify-center gap-1.5 bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" /> 没想起
+                  <kbd className="desktop-kbd">1</kbd>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => markRecall(true)}
+                  className="touch-btn h-[68px] px-3 rounded-2xl flex items-center justify-center gap-1.5 bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
+                >
+                  <Check className="w-5 h-5" /> 回忆正确
+                  <kbd className="desktop-kbd bg-emerald-500/40 border-emerald-300/40 text-white">
+                    Space
+                  </kbd>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   }

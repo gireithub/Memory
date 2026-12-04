@@ -918,54 +918,56 @@ export const SpeedDrillView: React.FC = () => {
         </div>
       )}
 
-      <div className="shrink-0">
-        {!revealed ? (
-          <button
-            type="button"
-            onClick={handleReveal}
-            className="touch-btn w-full h-[68px] px-4 rounded-2xl border border-indigo-600 bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <span>秒停计时并翻面</span>
-            <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
-              Space
-            </kbd>
-          </button>
-        ) : (
-          <div className="grid grid-cols-2 gap-2.5">
+      {Boolean(settings.showCardActionButtons) && (
+        <div className="shrink-0">
+          {!revealed ? (
             <button
               type="button"
-              onClick={() => void handleJudge(false)}
-              className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+              onClick={handleReveal}
+              className="touch-btn w-full h-[68px] px-4 rounded-2xl border border-indigo-600 bg-indigo-600 text-white font-semibold text-base hover:bg-indigo-700 active:scale-[0.99] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
             >
-              <span className="inline-flex items-center gap-1.5 text-base">
-                <X className="w-5 h-5" /> 卡壳
-                <kbd className="desktop-kbd">1</kbd>
-              </span>
-              <span className="text-[11px] font-medium opacity-75 mt-0.5">加入队尾重练</span>
+              <span>秒停计时并翻面</span>
+              <kbd className="desktop-kbd bg-indigo-500/40 border-indigo-300/40 text-white">
+                Space
+              </kbd>
             </button>
-            <button
-              type="button"
-              onClick={() => void handleJudge(true)}
-              className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
-            >
-              <span className="inline-flex items-center gap-1.5 text-base">
-                <Check className="w-5 h-5" /> 过关
-                <kbd className="desktop-kbd bg-emerald-500/40 border-emerald-300/40 text-white">
-                  Space
-                </kbd>
-              </span>
-              <span className="text-[11px] font-medium text-emerald-100 mt-0.5 tabular-nums">
-                {(responseMs / 1000).toFixed(2)}s{' '}
-                {responseMs <= settings.targetResponseMs
-                  ? '秒出'
-                  : responseMs <= settings.targetResponseMs * 2
-                    ? '想起'
-                    : '卡顿'}
-              </span>
-            </button>
-          </div>
-        )}
-      </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => void handleJudge(false)}
+                className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-rose-50/80 text-rose-700 border border-rose-200/90 hover:bg-rose-100/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900/70 dark:hover:bg-rose-950/70 font-bold active:scale-[0.98] transition-colors cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-1.5 text-base">
+                  <X className="w-5 h-5" /> 卡壳
+                  <kbd className="desktop-kbd">1</kbd>
+                </span>
+                <span className="text-[11px] font-medium opacity-75 mt-0.5">加入队尾重练</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleJudge(true)}
+                className="touch-btn h-[68px] px-3 rounded-2xl flex flex-col items-center justify-center bg-emerald-600 text-white border border-emerald-600 font-bold hover:bg-emerald-700 active:scale-[0.98] transition-colors cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-1.5 text-base">
+                  <Check className="w-5 h-5" /> 过关
+                  <kbd className="desktop-kbd bg-emerald-500/40 border-emerald-300/40 text-white">
+                    Space
+                  </kbd>
+                </span>
+                <span className="text-[11px] font-medium text-emerald-100 mt-0.5 tabular-nums">
+                  {(responseMs / 1000).toFixed(2)}s{' '}
+                  {responseMs <= settings.targetResponseMs
+                    ? '秒出'
+                    : responseMs <= settings.targetResponseMs * 2
+                      ? '想起'
+                      : '卡顿'}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

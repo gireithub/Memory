@@ -92,6 +92,48 @@ describe('syncEngine conflict-free merge', () => {
     expect(mergedBundle.settings.autoSaveEnabled).toBe(true);
   });
 
+  it('defaults showCardActionButtons to false, preserves legacy bundles, and syncs via LWW', () => {
+    const defaultSettings = createDefaultSettings();
+    expect(defaultSettings.showCardActionButtons).toBe(false);
+
+    // Incoming legacy bundle missing showCardActionButtons preserves local setting
+    const legacyIncoming = { ...defaultSettings, updatedAt: 5000 } as Record<string, unknown>;
+    delete legacyIncoming.showCardActionButtons;
+
+    const localTrueBundle = buildSyncBundle({
+      deviceId: 'mac-1',
+      reviewLogs: [],
+      overrides: {},
+      settings: { ...defaultSettings, showCardActionButtons: true, updatedAt: 1000 },
+    });
+    const legacyBundle = buildSyncBundle({
+      deviceId: 'iphone-legacy',
+      reviewLogs: [],
+      overrides: {},
+      settings: legacyIncoming as unknown as typeof defaultSettings,
+    });
+    expect(mergeSyncBundles(localTrueBundle, legacyBundle).mergedBundle.settings.showCardActionButtons).toBe(
+      true
+    );
+
+    // Newer incoming bundle with showCardActionButtons: true updates local default false via LWW
+    const localFalseBundle = buildSyncBundle({
+      deviceId: 'mac-2',
+      reviewLogs: [],
+      overrides: {},
+      settings: { ...defaultSettings, showCardActionButtons: false, updatedAt: 1000 },
+    });
+    const newerTrueBundle = buildSyncBundle({
+      deviceId: 'iphone-new',
+      reviewLogs: [],
+      overrides: {},
+      settings: { ...defaultSettings, showCardActionButtons: true, updatedAt: 4000 },
+    });
+    expect(mergeSyncBundles(localFalseBundle, newerTrueBundle).mergedBundle.settings.showCardActionButtons).toBe(
+      true
+    );
+  });
+
   it('syncs private pegsMarkdown by pegsMarkdownUpdatedAt and adopts it on empty devices', () => {
     const baseSettings = createDefaultSettings();
     const emptyPhone = buildSyncBundle({
